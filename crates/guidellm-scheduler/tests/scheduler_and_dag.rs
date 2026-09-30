@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use guidellm_backend::ScriptedBackend;
 use guidellm_config::{ConstraintArgs, ConstraintValue, ProfileArgs, StoppingScope};
-use guidellm_scheduler::{DAGExecutionState, Scheduler, StrategyConfig, StrategyStopReason};
+use guidellm_scheduler::{
+    ArrivalPlan, DAGExecutionState, Scheduler, StrategyConfig, StrategyStopReason,
+};
 use guidellm_schemas::{
     ConversationEdge, ConversationGraph, ConversationNode, GenerationRequest, HistoryContext,
     RequestSettings,
@@ -47,6 +49,7 @@ async fn max_requests_exact_count() {
         strategy_index: 0,
         warmup: None,
         cooldown: None,
+        arrival: ArrivalPlan::ClosedLoop,
     };
     let scheduler = Scheduler::new(backend, &constraints, &strategy, CancellationToken::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -87,6 +90,7 @@ async fn scope_all_stop_reason() {
         strategy_index: 0,
         warmup: None,
         cooldown: None,
+        arrival: ArrivalPlan::ClosedLoop,
     };
     let scheduler = Scheduler::new(backend, &constraints, &strategy, CancellationToken::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -112,6 +116,7 @@ fn chain() -> ConversationGraph {
                 settings: RequestSettings {
                     requeue_delay: delay,
                     relative_timestamp: None,
+                    trace_duration: None,
                 },
             },
         );

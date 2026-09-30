@@ -8,7 +8,8 @@ mod response;
 
 pub use conversation::*;
 pub use metrics::{
-    DistributionStats, GenerativeMetrics, MetricsAccumulator, ProgressSnapshot, StatusMetrics,
+    DistributionStats, GenerativeMetrics, MetricsAccumulator, ProgressSnapshot, PyDistribution,
+    StatusMetrics,
 };
 pub use request::*;
 pub use request_stats::{BenchmarkRequests, GenerativeRequestStats};

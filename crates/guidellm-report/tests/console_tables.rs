@@ -77,6 +77,7 @@ fn sample_report() -> GenerativeBenchmarksReport {
         warmup_duration: Some(0.0),
         cooldown_duration: Some(0.0),
         requests: Default::default(),
+        scheduler_metrics: Default::default(),
         metrics: GenerativeMetrics {
             successful: StatusMetrics {
                 request_count: 10,

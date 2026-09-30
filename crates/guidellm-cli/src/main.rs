@@ -9,8 +9,7 @@ use guidellm_benchmark::{
     benchmark_generative_text, export_report, AboveBarsWriter, ConsoleOptions, InteractiveConsole,
 };
 use guidellm_config::{
-    cli_field_list, require_kind_config, BenchmarkScenario, OutputArgs, RunSpec, ScenarioError,
-    OUTPUT_KINDS,
+    cli_field_list, require_output_kind, BenchmarkScenario, OutputArgs, RunSpec, ScenarioError,
 };
 use indicatif::MultiProgress;
 use tracing::info;
@@ -204,9 +203,7 @@ async fn export(args: ExportArgs) -> Result<()> {
         let (_k, v) = cli_field_list("outputs", &args.outputs)?;
         if let Some(items) = v.as_array() {
             for item in items {
-                if let Err(ScenarioError::KindConfig(msg)) =
-                    require_kind_config("--output", item, OUTPUT_KINDS)
-                {
+                if let Err(ScenarioError::KindConfig(msg)) = require_output_kind("--output", item) {
                     bail!("{msg}");
                 }
             }

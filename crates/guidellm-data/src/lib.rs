@@ -2,6 +2,8 @@
 
 mod sampler;
 mod synthetic;
+mod trace;
 
 pub use sampler::*;
 pub use synthetic::*;
+pub use trace::load_trace_graphs;

@@ -15,8 +15,8 @@ pub struct OpenaiHttpBackendArgs {
     pub target: String,
     #[serde(default)]
     pub model: String,
-    #[serde(default = "default_chat_format")]
-    pub request_format: String,
+    #[serde(default)]
+    pub request_format: RequestFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,8 +37,33 @@ pub struct OpenaiHttpBackendArgs {
     pub max_tokens: Option<u64>,
 }
 
-fn default_chat_format() -> String {
-    "/v1/chat/completions".into()
+/// OpenAI-compatible paths this port implements.
+///
+/// The serde name is the path string, so CLI `request_format=` and scenario
+/// JSON stay the same shape. Adding a format is this enum plus the backend
+/// body builder that matches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RequestFormat {
+    #[default]
+    #[serde(rename = "/v1/chat/completions")]
+    ChatCompletions,
+    #[serde(rename = "/v1/completions")]
+    Completions,
+}
+
+impl RequestFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "/v1/chat/completions",
+            Self::Completions => "/v1/completions",
+        }
+    }
+}
+
+impl std::fmt::Display for RequestFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 fn default_timeout_connect() -> Option<f64> {
     Some(10.0)
@@ -52,7 +77,7 @@ impl Default for OpenaiHttpBackendArgs {
         Self {
             target: "http://localhost:8000".into(),
             model: String::new(),
-            request_format: default_chat_format(),
+            request_format: RequestFormat::default(),
             api_key: None,
             timeout: None,
             timeout_connect: default_timeout_connect(),
@@ -118,6 +143,28 @@ pub enum ProfileArgs {
         #[serde(default)]
         rampup_duration: Option<f64>,
     },
+    /// Trace replay. Arrival times come from the dataset, not a stream count.
+    Replay {
+        #[serde(default = "default_time_scale")]
+        time_scale: f64,
+        #[serde(default)]
+        schedule_turn: ScheduleTurn,
+    },
+}
+
+/// How a replay profile turns trace timestamps into request targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleTurn {
+    /// Keep the idle gap after each predecessor's recorded duration.
+    #[default]
+    IdleGap,
+    /// Target `start + time_scale * relative_timestamp`.
+    Timestamp,
+}
+
+fn default_time_scale() -> f64 {
+    1.0
 }
 
 fn deserialize_streams<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
@@ -158,7 +205,7 @@ fn coerce_streams_value(value: Value) -> Result<Vec<u64>, String> {
 impl ProfileArgs {
     pub fn streams_list(&self) -> Vec<u64> {
         match self {
-            Self::Synchronous { .. } => vec![1],
+            Self::Synchronous { .. } | Self::Replay { .. } => vec![1],
             Self::Concurrent { streams, .. } => streams.clone(),
         }
     }
@@ -166,13 +213,19 @@ impl ProfileArgs {
     pub fn warmup(&self) -> Option<f64> {
         match self {
             Self::Synchronous { warmup, .. } | Self::Concurrent { warmup, .. } => *warmup,
+            Self::Replay { .. } => None,
         }
     }
 
     pub fn cooldown(&self) -> Option<f64> {
         match self {
             Self::Synchronous { cooldown, .. } | Self::Concurrent { cooldown, .. } => *cooldown,
+            Self::Replay { .. } => None,
         }
+    }
+
+    pub fn defines_arrival_schedule(&self) -> bool {
+        matches!(self, Self::Replay { .. })
     }
 }
 
@@ -374,6 +427,191 @@ fn default_worker() -> String {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DataArgs {
     SyntheticText(SyntheticTextDataArgs),
+    /// Local JSON array or JSONL file. Nested `source` for traces.
+    #[serde(rename = "json_file")]
+    JsonFile {
+        path: String,
+    },
+    /// Local Parquet file. Rows become the same JSON objects as JSONL.
+    #[serde(rename = "parquet_file")]
+    ParquetFile {
+        path: String,
+    },
+    /// Hugging Face dataset repo. JSON/JSONL snapshots only (no Parquet).
+    #[serde(rename = "huggingface", alias = "hf")]
+    HuggingFace {
+        #[serde(alias = "src", alias = "from", alias = "path", alias = "name")]
+        source: String,
+        #[serde(default)]
+        load_kwargs: serde_json::Map<String, Value>,
+    },
+    #[serde(rename = "trace_synthetic")]
+    TraceSynthetic(TraceDataArgs),
+    Mooncake(MooncakeTraceArgs),
+    Weka(WekaTraceArgs),
+    #[serde(alias = "opentelemetry")]
+    Otel(OtelTraceArgs),
+}
+
+/// Shared trace timing and column options. Format-specific defaults are applied
+/// by the loader when a column name is omitted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceDataArgs {
+    pub source: Box<DataArgs>,
+    #[serde(default)]
+    pub timestamp_column: Option<String>,
+    #[serde(default)]
+    pub prompt_tokens_column: Option<String>,
+    #[serde(default)]
+    pub output_tokens_column: Option<String>,
+    #[serde(default)]
+    pub duration_column: Option<String>,
+    #[serde(default)]
+    pub conversation_id_column: Option<String>,
+    #[serde(default)]
+    pub max_wait: Option<f64>,
+    #[serde(default)]
+    pub max_session_wait: Option<f64>,
+    #[serde(default)]
+    pub min_concurrent_sessions: Option<u64>,
+    #[serde(default = "default_time_scale")]
+    pub time_scale: f64,
+    #[serde(default = "default_copies")]
+    pub copies: u32,
+    #[serde(default = "default_copy_offset")]
+    pub copy_offset: f64,
+    #[serde(default)]
+    pub load_kwargs: serde_json::Map<String, Value>,
+}
+
+fn default_copies() -> u32 {
+    1
+}
+fn default_copy_offset() -> f64 {
+    1.0
+}
+
+impl TraceDataArgs {
+    pub fn timestamp_column(&self, default: &str) -> String {
+        self.timestamp_column
+            .clone()
+            .unwrap_or_else(|| default.to_string())
+    }
+    pub fn prompt_tokens_column(&self, default: &str) -> String {
+        self.prompt_tokens_column
+            .clone()
+            .unwrap_or_else(|| default.to_string())
+    }
+    pub fn output_tokens_column(&self, default: &str) -> String {
+        self.output_tokens_column
+            .clone()
+            .unwrap_or_else(|| default.to_string())
+    }
+    pub fn duration_column(&self) -> String {
+        self.duration_column
+            .clone()
+            .unwrap_or_else(|| "duration".to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MooncakeTraceArgs {
+    #[serde(flatten)]
+    pub trace: TraceDataArgs,
+    #[serde(default = "default_hash_ids_column")]
+    pub hash_ids_column: String,
+    #[serde(default = "default_mooncake_block")]
+    pub hash_id_block_size: u64,
+}
+
+fn default_hash_ids_column() -> String {
+    "hash_ids".into()
+}
+fn default_mooncake_block() -> u64 {
+    512
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HashIdScope {
+    #[default]
+    Global,
+    Local,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WekaTraceArgs {
+    #[serde(flatten)]
+    pub trace: TraceDataArgs,
+    #[serde(default = "default_hash_ids_column")]
+    pub hash_ids_column: String,
+    #[serde(default = "default_weka_block")]
+    pub hash_id_block_size: u64,
+    #[serde(default)]
+    pub hash_id_scope: HashIdScope,
+    #[serde(default)]
+    pub max_context_len: Option<u64>,
+    #[serde(default)]
+    pub tools: Option<Value>,
+    #[serde(default)]
+    pub tool_response_tokens: Option<u64>,
+}
+
+fn default_weka_block() -> u64 {
+    64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OtelHistory {
+    #[default]
+    Trace,
+    Runtime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtelTraceArgs {
+    #[serde(flatten)]
+    pub trace: TraceDataArgs,
+    #[serde(default = "default_spans_column")]
+    pub spans_column: String,
+    #[serde(default = "default_trace_id_column")]
+    pub trace_id_column: String,
+    #[serde(default = "default_span_timestamp")]
+    pub span_timestamp_field: String,
+    #[serde(default = "default_input_token_attrs")]
+    pub input_tokens_attributes: Vec<String>,
+    #[serde(default = "default_output_token_attrs")]
+    pub output_tokens_attributes: Vec<String>,
+    #[serde(default)]
+    pub history: OtelHistory,
+    #[serde(default = "default_tool_choice")]
+    pub tool_choice: String,
+}
+
+fn default_spans_column() -> String {
+    "spans".into()
+}
+fn default_trace_id_column() -> String {
+    "trace_id".into()
+}
+fn default_span_timestamp() -> String {
+    "start_time".into()
+}
+fn default_tool_choice() -> String {
+    "required".into()
+}
+fn default_input_token_attrs() -> Vec<String> {
+    vec![
+        "gen_ai.usage.input_tokens".into(),
+        "gen_ai.usage.prompt_tokens".into(),
+    ]
+}
+fn default_output_token_attrs() -> Vec<String> {
+    vec![
+        "gen_ai.usage.output_tokens".into(),
+        "gen_ai.usage.completion_tokens".into(),
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +718,20 @@ pub struct GenerativeMetricsArgs {
     pub sample_size: Option<usize>,
     #[serde(default = "default_true")]
     pub prefer_response_metrics: bool,
+    /// Two-sided confidence for schedule-metric intervals. `null` disables them.
+    #[serde(
+        default = "default_confidence",
+        skip_serializing_if = "is_default_confidence"
+    )]
+    pub confidence: Option<f64>,
+}
+
+fn is_default_confidence(value: &Option<f64>) -> bool {
+    matches!(value, Some(level) if (*level - 0.95).abs() < 1e-12)
+}
+
+fn default_confidence() -> Option<f64> {
+    Some(0.95)
 }
 
 fn default_generative_kind() -> String {
@@ -492,6 +744,7 @@ impl Default for GenerativeMetricsArgs {
             kind: default_generative_kind(),
             sample_size: None,
             prefer_response_metrics: true,
+            confidence: Some(0.95),
         }
     }
 }
@@ -533,26 +786,41 @@ impl BenchmarkArgs {
         for d in &self.data {
             match d {
                 DataArgs::SyntheticText(s) => s.validate()?,
-            }
-        }
-        match &self.backend {
-            BackendArgs::OpenaiHttp(b) => {
-                if b.request_format != "/v1/chat/completions"
-                    && b.request_format != "/v1/completions"
-                {
-                    return Err(format!(
-                        "unsupported request_format '{}' (v1 supports chat/completions and completions only)",
-                        b.request_format
-                    ));
+                DataArgs::JsonFile { path } if path.is_empty() => {
+                    return Err("json_file path is required".into());
                 }
+                DataArgs::ParquetFile { path } if path.is_empty() => {
+                    return Err("parquet_file path is required".into());
+                }
+                DataArgs::HuggingFace { source, .. } if source.is_empty() => {
+                    return Err("huggingface source is required".into());
+                }
+                DataArgs::TraceSynthetic(t)
+                | DataArgs::Mooncake(MooncakeTraceArgs { trace: t, .. })
+                | DataArgs::Weka(WekaTraceArgs { trace: t, .. })
+                | DataArgs::Otel(OtelTraceArgs { trace: t, .. }) => {
+                    if t.copies < 1 {
+                        return Err("trace copies must be >= 1".into());
+                    }
+                    if t.time_scale <= 0.0 || t.copy_offset < 0.0 {
+                        return Err("trace time_scale must be > 0 and copy_offset >= 0".into());
+                    }
+                }
+                DataArgs::JsonFile { .. }
+                | DataArgs::ParquetFile { .. }
+                | DataArgs::HuggingFace { .. } => {}
             }
         }
-        if let ProfileArgs::Concurrent { streams, .. } = &self.profile {
-            if streams.is_empty() {
+        match &self.profile {
+            ProfileArgs::Concurrent { streams, .. } if streams.is_empty() => {
                 return Err(
                     "concurrent profile requires streams (via profile or --override)".into(),
                 );
             }
+            ProfileArgs::Replay { time_scale, .. } if *time_scale <= 0.0 => {
+                return Err("replay profile time_scale must be > 0".into());
+            }
+            _ => {}
         }
         for (i, c) in self.constraints.iter().enumerate() {
             match c {

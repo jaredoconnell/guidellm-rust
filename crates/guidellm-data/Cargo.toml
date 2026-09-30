@@ -9,6 +9,9 @@ description = "Synthetic text and conversation graph data for GuideLLM Rust"
 guidellm-config = { workspace = true }
 guidellm-schemas = { workspace = true }
 guidellm-tokenizer = { workspace = true }
+arrow-json = { workspace = true }
+hf-hub = { workspace = true }
+parquet = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
 serde = { workspace = true }
@@ -18,4 +21,5 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+arrow = { workspace = true }
 tokio = { workspace = true }

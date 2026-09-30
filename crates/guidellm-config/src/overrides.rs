@@ -125,6 +125,7 @@ pub fn resolve_to_single_benchmark(
                 }
             }
             (ProfileArgs::Synchronous { .. }, ProfileArgs::Synchronous { .. }) => {}
+            (ProfileArgs::Replay { .. }, ProfileArgs::Replay { .. }) => {}
             _ => {
                 return Err(OverrideError::Message(
                     "profile kind must match across overrides".into(),

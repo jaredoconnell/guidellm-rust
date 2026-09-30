@@ -50,6 +50,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 indicatif = "0.17"
+arrow = { version = "56", default-features = false }
+arrow-json = "56"
+parquet = { version = "56", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "brotli"] }
 async-trait = "0.1"
 parking_lot = "0.12"
 pin-project-lite = "0.2"

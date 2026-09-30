@@ -56,6 +56,9 @@ impl SyntheticTextGenerator {
     ) -> Result<Self, DataError> {
         match data {
             DataArgs::SyntheticText(cfg) => Self::new(cfg.clone(), tokenizer, seed),
+            _ => Err(DataError::Message(
+                "synthetic generator only accepts kind=synthetic_text".into(),
+            )),
         }
     }
 
@@ -116,6 +119,7 @@ impl SyntheticTextGenerator {
         let turn_settings = delay.map(|d| RequestSettings {
             requeue_delay: Some(d),
             relative_timestamp: None,
+            trace_duration: None,
         });
 
         // One RNG per conversation (like Python's Faker.seed_instance), advanced

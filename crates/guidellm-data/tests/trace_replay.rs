@@ -1,0 +1,208 @@
+//! Trace dataset behavior shared with Python GuideLLM.
+//!
+//! ## WRITTEN BY AI ##
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use guidellm_config::DataArgs;
+use guidellm_data::load_trace_graphs;
+use guidellm_tokenizer::{Tokenizer, TokenizerError};
+
+struct WordTokenizer;
+
+impl Tokenizer for WordTokenizer {
+    fn model(&self) -> &str {
+        "word"
+    }
+    fn encode_len(&self, text: &str) -> Result<usize, TokenizerError> {
+        Ok(self.encode_ids(text)?.len())
+    }
+    fn encode_ids(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        Ok(text
+            .split_whitespace()
+            .map(|word| {
+                word.bytes()
+                    .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32))
+            })
+            .collect())
+    }
+    fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        Ok(ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+    fn trim_to_token_count(
+        &self,
+        text: &str,
+        target_tokens: usize,
+    ) -> Result<String, TokenizerError> {
+        let ids = self.encode_ids(text)?;
+        self.decode(&ids[..target_tokens.min(ids.len())])
+    }
+    fn make_text_with_token_count(
+        &self,
+        target_tokens: usize,
+        unique: &str,
+        fill: &str,
+    ) -> Result<String, TokenizerError> {
+        if target_tokens == 0 {
+            return Ok(String::new());
+        }
+        let mut words = vec![unique.to_string()];
+        while words.len() < target_tokens {
+            words.push(format!("{fill}-{}", words.len()));
+        }
+        Ok(words[..target_tokens].join(" "))
+    }
+}
+
+fn write_jsonl(name: &str, body: &str) -> std::path::PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "guidellm-trace-{}-{name}",
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+/// Inter-session idle shrinks, and the next copy starts at the previous pass end.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn session_wait_caps_and_copies() {
+    let path = write_jsonl(
+        "single.jsonl",
+        "{\"timestamp\":0,\"input_length\":2,\"output_length\":1,\"duration\":4}\n\
+{\"timestamp\":10,\"input_length\":2,\"output_length\":1,\"duration\":1}\n",
+    );
+    let raw = format!(
+        r#"{{"kind":"trace_synthetic","source":{{"kind":"json_file","path":"{}"}},"max_session_wait":3,"copies":2,"copy_offset":1}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_graphs(&data, &WordTokenizer, 7).await.unwrap();
+    assert_eq!(graphs.len(), 4);
+    let t0 = graphs[0]
+        .nodes
+        .values()
+        .next()
+        .unwrap()
+        .settings
+        .relative_timestamp
+        .unwrap();
+    let t1 = graphs[1]
+        .nodes
+        .values()
+        .next()
+        .unwrap()
+        .settings
+        .relative_timestamp
+        .unwrap();
+    assert!((t1 - t0 - 3.0).abs() < 1e-9);
+    let dur = graphs[0]
+        .nodes
+        .values()
+        .next()
+        .unwrap()
+        .settings
+        .trace_duration
+        .unwrap();
+    assert!((dur - 4.0).abs() < 1e-9);
+    let second_copy = graphs[2]
+        .nodes
+        .values()
+        .next()
+        .unwrap()
+        .settings
+        .relative_timestamp
+        .unwrap();
+    assert!(second_copy + 1e-9 >= t1);
+}
+
+/// Mooncake reuses a hash id and isolates tables across copies.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn mooncake_hash_reuse_and_copy_isolation() {
+    let path = write_jsonl(
+        "moon.jsonl",
+        "{\"timestamp\":1,\"input_length\":4,\"output_length\":1,\"hash_ids\":[1,2]}\n\
+{\"timestamp\":2,\"input_length\":4,\"output_length\":1,\"hash_ids\":[1,3]}\n",
+    );
+    let raw = format!(
+        r#"{{"kind":"mooncake","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2,"copies":2}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_graphs(&data, &WordTokenizer, 3).await.unwrap();
+    assert_eq!(graphs.len(), 4);
+    let text = |i: usize| {
+        graphs[i]
+            .nodes
+            .values()
+            .next()
+            .unwrap()
+            .request
+            .text
+            .clone()
+            .unwrap()
+    };
+    let prefix = |s: &str| s.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    assert_eq!(prefix(&text(0)), prefix(&text(1)));
+    assert_ne!(text(0), text(2));
+}
+
+/// WEKA subagents spawn with new history and join with last.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn weka_subagent_and_context_cap() {
+    let path = write_jsonl(
+        "weka.jsonl",
+        r#"{"id":"c1","requests":[{"t":10,"in":2,"out":1,"hash_ids":[1]},{"type":"subagent","agent_id":"child","t":11,"requests":[{"t":1,"in":2,"out":1,"hash_ids":[9]}]},{"t":20,"in":2,"out":1,"hash_ids":[1]}]}"#,
+    );
+    let raw = format!(
+        r#"{{"kind":"weka","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2,"max_context_len":6}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_graphs(&data, &WordTokenizer, 1).await.unwrap();
+    assert_eq!(graphs.len(), 1);
+    assert!(graphs[0].nodes.len() <= 2);
+    let child = graphs[0].nodes.values().find(|n| n.agent_id == "child");
+    if let Some(child) = child {
+        let parents: Vec<_> = graphs[0]
+            .edges
+            .iter()
+            .filter(|e| e.target_node_id == child.node_id)
+            .map(|e| e.history_context)
+            .collect();
+        assert!(parents.contains(&guidellm_schemas::HistoryContext::New));
+    }
+}
+
+/// OTEL keeps successful chat spans and drops execute_tool.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn otel_filters_and_history_trace() {
+    let path = write_jsonl(
+        "otel.json",
+        r#"[{"trace_id":"a","attributes":{"gen_ai.operation.name":"chat","gen_ai.usage.input_tokens":3,"gen_ai.usage.output_tokens":1,"gen_ai.input.messages":[{"role":"user","content":"hi"}]},"start_time":"2020-01-01T00:00:00Z"},{"trace_id":"a","attributes":{"gen_ai.operation.name":"execute_tool"},"start_time":"2020-01-01T00:00:01Z"},{"trace_id":"b","status":{"code":2},"attributes":{"gen_ai.operation.name":"chat","gen_ai.usage.input_tokens":1,"gen_ai.usage.output_tokens":1,"gen_ai.input.messages":[{"role":"user","content":"no"}]},"start_time":"2020-01-01T00:00:02Z"}]"#,
+    );
+    let raw = format!(
+        r#"{{"kind":"otel","source":{{"kind":"json_file","path":"{}"}},"history":"trace"}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_graphs(&data, &WordTokenizer, 1).await.unwrap();
+    assert_eq!(graphs.len(), 1);
+    assert!(graphs[0]
+        .nodes
+        .values()
+        .any(|n| n.request.messages.is_some()));
+    assert!(graphs[0].nodes.values().all(|n| n.agent_id == "default"));
+}

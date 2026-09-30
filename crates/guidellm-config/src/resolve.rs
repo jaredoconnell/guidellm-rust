@@ -1,73 +1,116 @@
 //! CLI flag strings → [`BenchmarkScenario`], shared by the binary and tests.
+//!
+//! Accepted `kind` values are the serde enums in `args`. There is no parallel
+//! allow-list: a fragment is accepted when that enum deserializes it, and the
+//! "valid kinds" line is the variant list serde reports for an unknown tag.
 
+use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
+use crate::args::{BackendArgs, ConstraintArgs, DataArgs, OutputArgs, ProfileArgs, TokenizerArgs};
 use crate::overrides::parse_overrides;
 use crate::scenario::{cli_field, cli_field_list, BenchmarkScenario, ScenarioError};
 
-const BACKEND_KINDS: &[&str] = &["openai_http"];
-const TOKENIZER_KINDS: &[&str] = &["huggingface_auto"];
-const PROFILE_KINDS: &[&str] = &["synchronous", "concurrent"];
-const CONSTRAINT_KINDS: &[&str] = &[
-    "max_errors",
-    "max_error_rate",
-    "max_global_error_rate",
-    "max_duration",
-    "max_requests",
-    "over_saturation",
-];
-const DATA_KINDS: &[&str] = &["synthetic_text"];
-/// Serde names for [`crate::OutputArgs`].
-pub const OUTPUT_KINDS: &[&str] = &["console", "json", "yaml"];
+/// Require an output config whose `kind` is an [`OutputArgs`] variant.
+pub fn require_output_kind(flag: &str, value: &Value) -> Result<(), ScenarioError> {
+    accept_kind::<OutputArgs>(flag, value)
+}
 
-/// Require a registry config object with a known `kind`.
+/// Accept `value` when `T` can deserialize it.
 ///
-/// Message shape matches Python `_parse_and_check_kind_config`.
-pub fn require_kind_config(flag: &str, value: &Value, kinds: &[&str]) -> Result<(), ScenarioError> {
-    let usage = format!(
-        "Expected format: kind=<type>,key=value,... or JSON/YAML object with a 'kind' field\n  Valid kinds: {}",
-        kinds.join(", ")
-    );
+/// Error text matches Python `_parse_and_check_kind_config` for a missing or
+/// unknown `kind`. Other serde failures (missing fields, bad types) pass
+/// through so they are not misreported as an unknown kind.
+fn accept_kind<T: DeserializeOwned>(flag: &str, value: &Value) -> Result<(), ScenarioError> {
+    let usage = usage_line::<T>();
     let Some(obj) = value.as_object() else {
         return Err(ScenarioError::KindConfig(format!(
             "Invalid value for '{flag}': invalid config value (expected key=value pairs or JSON/YAML object).\n{usage}"
         )));
     };
-    match obj.get("kind").and_then(Value::as_str) {
-        Some(kind) if kinds.contains(&kind) => Ok(()),
-        Some(kind) => Err(ScenarioError::KindConfig(format!(
-            "Invalid value for '{flag}': invalid kind '{kind}'.\n{usage}"
-        ))),
-        None => Err(ScenarioError::KindConfig(format!(
+    if obj.get("kind").is_none() {
+        return Err(ScenarioError::KindConfig(format!(
             "Invalid value for '{flag}': missing required key 'kind'.\n{usage}"
-        ))),
+        )));
+    }
+    match T::deserialize(value.clone()) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let msg = err.to_string();
+            if let Some(kind) = obj.get("kind").and_then(Value::as_str) {
+                // Only the tagged `kind` field. A nested unknown variant
+                // (for example `request_format`) must keep the serde message.
+                if msg.contains(&format!("unknown variant `{kind}`")) {
+                    return Err(ScenarioError::KindConfig(format!(
+                        "Invalid value for '{flag}': invalid kind '{kind}'.\n{usage}"
+                    )));
+                }
+            }
+            Err(ScenarioError::Parse(format!(
+                "Invalid value for '{flag}': {msg}"
+            )))
+        }
     }
 }
 
-fn insert_registry(
+fn usage_line<T: DeserializeOwned>() -> String {
+    format!(
+        "Expected format: kind=<type>,key=value,... or JSON/YAML object with a 'kind' field\n  Valid kinds: {}",
+        registered_kinds::<T>().join(", ")
+    )
+}
+
+/// Variant names serde itself expects for `T`'s `kind` tag.
+fn registered_kinds<T: DeserializeOwned>() -> Vec<String> {
+    let probe = json!({"kind": "\u{0}not-a-kind"});
+    let err = match T::deserialize(probe) {
+        Ok(_) => return Vec::new(),
+        Err(err) => err.to_string(),
+    };
+    expected_variants(&err).unwrap_or_default()
+}
+
+/// Parse ``expected `a` or `b` `` / ``expected one of `a`, `b` `` from a serde error.
+fn expected_variants(message: &str) -> Option<Vec<String>> {
+    let rest = message.split("expected ").nth(1)?;
+    let rest = rest.split(" at line").next().unwrap_or(rest);
+    let body = rest.trim().trim_start_matches("one of ");
+    let kinds: Vec<String> = body
+        .split('`')
+        .enumerate()
+        .filter(|(index, _)| index % 2 == 1)
+        .map(|(_, kind)| kind.to_string())
+        .filter(|kind| !kind.is_empty())
+        .collect();
+    if kinds.is_empty() {
+        None
+    } else {
+        Some(kinds)
+    }
+}
+
+fn insert_registry<T: DeserializeOwned>(
     fields: &mut Map<String, Value>,
     field: &str,
     flag: &str,
     raw: &str,
-    kinds: &[&str],
 ) -> Result<(), ScenarioError> {
     let (k, v) = cli_field(field, raw)?;
-    require_kind_config(flag, &v, kinds)?;
+    accept_kind::<T>(flag, &v)?;
     fields.insert(k, v);
     Ok(())
 }
 
-fn insert_registry_list(
+fn insert_registry_list<T: DeserializeOwned>(
     fields: &mut Map<String, Value>,
     field: &str,
     flag: &str,
     raws: &[String],
-    kinds: &[&str],
 ) -> Result<(), ScenarioError> {
     let (k, v) = cli_field_list(field, raws)?;
     if let Some(items) = v.as_array() {
         for item in items {
-            require_kind_config(flag, item, kinds)?;
+            accept_kind::<T>(flag, item)?;
         }
     }
     fields.insert(k, v);
@@ -92,20 +135,14 @@ pub struct RunSpec {
 pub fn build_run_scenario(spec: &RunSpec) -> Result<BenchmarkScenario, ScenarioError> {
     let mut fields = Map::new();
     if let Some(raw) = &spec.backend {
-        insert_registry(&mut fields, "backend", "--backend", raw, BACKEND_KINDS)?;
+        insert_registry::<BackendArgs>(&mut fields, "backend", "--backend", raw)?;
     }
     if let Some(raw) = &spec.tokenizer {
-        insert_registry(
-            &mut fields,
-            "tokenizer",
-            "--tokenizer",
-            raw,
-            TOKENIZER_KINDS,
-        )?;
+        insert_registry::<TokenizerArgs>(&mut fields, "tokenizer", "--tokenizer", raw)?;
     }
     if let Some(raw) = &spec.profile {
         let (k, mut v) = cli_field("profile", raw)?;
-        require_kind_config("--profile", &v, PROFILE_KINDS)?;
+        accept_kind::<ProfileArgs>("--profile", &v)?;
         if let Some(obj) = v.as_object_mut() {
             if let Some(streams) = obj.get("streams").cloned() {
                 if streams.is_number() {
@@ -116,25 +153,18 @@ pub fn build_run_scenario(spec: &RunSpec) -> Result<BenchmarkScenario, ScenarioE
         fields.insert(k, v);
     }
     if !spec.constraints.is_empty() {
-        insert_registry_list(
+        insert_registry_list::<ConstraintArgs>(
             &mut fields,
             "constraints",
             "--constraint",
             &spec.constraints,
-            CONSTRAINT_KINDS,
         )?;
     }
     if !spec.data.is_empty() {
-        insert_registry_list(&mut fields, "data", "--data", &spec.data, DATA_KINDS)?;
+        insert_registry_list::<DataArgs>(&mut fields, "data", "--data", &spec.data)?;
     }
     if !spec.outputs.is_empty() {
-        insert_registry_list(
-            &mut fields,
-            "outputs",
-            "--output",
-            &spec.outputs,
-            OUTPUT_KINDS,
-        )?;
+        insert_registry_list::<OutputArgs>(&mut fields, "outputs", "--output", &spec.outputs)?;
     } else if spec.config.is_none() {
         fields.insert(
             "outputs".into(),
@@ -164,4 +194,27 @@ pub fn build_run_scenario(spec: &RunSpec) -> Result<BenchmarkScenario, ScenarioE
     }
 
     BenchmarkScenario::merge_cli(spec.config.clone(), fields, override_maps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expected_variants;
+
+    /// Serde's unknown-variant text is the kind registry.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn expected_variants_reads_serde_list() {
+        let msg =
+            "unknown variant `replay`, expected `synchronous` or `concurrent` at line 1 column 2";
+        assert_eq!(
+            expected_variants(msg).unwrap(),
+            vec!["synchronous".to_string(), "concurrent".to_string()]
+        );
+        let many = "unknown variant `x`, expected one of `a`, `b`, `c`";
+        assert_eq!(
+            expected_variants(many).unwrap(),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+    }
 }

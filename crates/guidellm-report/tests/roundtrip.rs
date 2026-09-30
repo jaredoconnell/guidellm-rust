@@ -73,6 +73,7 @@ fn json_yaml_roundtrip() {
         warmup_duration: None,
         cooldown_duration: None,
         requests: Default::default(),
+        scheduler_metrics: Default::default(),
         metrics: GenerativeMetrics {
             requests_per_second: 1.5,
             ..Default::default()

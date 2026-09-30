@@ -51,6 +51,7 @@ fn parse_sync_dag_example() {
             assert_eq!(d.branches[0].at_turn, 3);
             assert_eq!(d.branches[0].merge_after, 3);
         }
+        _ => panic!("expected synthetic_text"),
     }
 }
 
@@ -328,7 +329,8 @@ fn constraint_spec(constraint: &str) -> RunSpec {
     }
 }
 
-const CONSTRAINT_USAGE: &str = "Expected format: kind=<type>,key=value,... or JSON/YAML object with a 'kind' field\n  Valid kinds: max_errors, max_error_rate, max_global_error_rate, max_duration, max_requests, over_saturation";
+/// Order is the `ConstraintArgs` serde variant order, not a separate registry.
+const CONSTRAINT_USAGE: &str = "Expected format: kind=<type>,key=value,... or JSON/YAML object with a 'kind' field\n  Valid kinds: max_requests, max_duration, max_errors, max_error_rate, max_global_error_rate, over_saturation";
 
 /// A bare constraint type is not a config object.
 ///
@@ -384,5 +386,49 @@ fn kind_max_duration_still_parses() {
             assert_eq!(seconds.at(0), 15.0);
         }
         _ => panic!("expected max_duration"),
+    }
+}
+
+/// Replay profile and nested trace data use the Python kind names.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn replay_profile_and_trace_data_parse() {
+    let mut fields = Map::new();
+    let (k, v) = cli_field(
+        "profile",
+        "kind=replay,schedule_turn=timestamp,time_scale=0.5",
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field("backend", "kind=openai_http,target=http://localhost:8000").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list(
+        "data",
+        &[r#"kind=trace_synthetic,source.kind=json_file,source.path=replay.jsonl,time_scale=2,copies=3,copy_offset=0"#.into()],
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list("constraints", &["kind=max_requests,count=1".into()]).unwrap();
+    fields.insert(k, v);
+    let scenario = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap();
+    scenario.spec.validate().unwrap();
+    match scenario.spec.profile {
+        ProfileArgs::Replay {
+            time_scale,
+            schedule_turn,
+        } => {
+            assert!((time_scale - 0.5).abs() < 1e-9);
+            assert_eq!(schedule_turn, guidellm_config::ScheduleTurn::Timestamp);
+        }
+        _ => panic!("expected replay"),
+    }
+    match &scenario.spec.data[0] {
+        guidellm_config::DataArgs::TraceSynthetic(trace) => {
+            assert_eq!(trace.copies, 3);
+            assert!((trace.time_scale - 2.0).abs() < 1e-9);
+            assert!((trace.copy_offset - 0.0).abs() < 1e-9);
+        }
+        other => panic!("expected trace_synthetic, got {other:?}"),
     }
 }

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use guidellm_backend::{Backend, OpenaiHttpBackend};
 use guidellm_config::{BackendArgs, BenchmarkScenario, DataArgs, TokenizerArgs};
-use guidellm_data::SyntheticTextGenerator;
+use guidellm_data::{load_trace_graphs, SyntheticTextGenerator};
 use guidellm_report::{
     load_report_for_export, write_outputs, GenerativeBenchmark, GenerativeBenchmarksReport,
 };
@@ -215,12 +215,32 @@ pub async fn benchmark_with_deps(
             .data
             .first()
             .ok_or_else(|| BenchmarkError::Message("no data configured".into()))?;
-        let mut generator =
-            SyntheticTextGenerator::from_data_args(data, tokenizer.clone(), scenario.spec.seed)?;
+        let trace_graphs = if data_is_trace(data) {
+            Some(
+                load_trace_graphs(data, tokenizer.as_ref(), scenario.spec.seed)
+                    .await
+                    .map_err(|e| BenchmarkError::Message(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let mut generator = if trace_graphs.is_none() {
+            Some(SyntheticTextGenerator::from_data_args(
+                data,
+                tokenizer.clone(),
+                scenario.spec.seed,
+            )?)
+        } else {
+            None
+        };
 
         let (tx, rx) = mpsc::unbounded_channel();
         let accumulator = MetricsAccumulator::new(scenario.spec.metrics.prefer_response_metrics)
-            .with_sample_size(scenario.spec.metrics.sample_size);
+            .with_sample_size(scenario.spec.metrics.sample_size)
+            .with_schedule(
+                scenario.spec.profile.defines_arrival_schedule(),
+                scenario.spec.metrics.confidence,
+            );
 
         let scheduler = Scheduler::new(
             Arc::clone(&backend),
@@ -265,8 +285,23 @@ pub async fn benchmark_with_deps(
         // Infinite synthetic supply until constraints stop the run.
         // Tokenizer encode loops are CPU-heavy; block_in_place keeps the
         // multi-threaded runtime responsive for HTTP streams.
-        let next_graph = move || tokio::task::block_in_place(|| generator.next_graph().ok());
+        let next_graph = {
+            let mut trace_iter = trace_graphs.map(|graphs| graphs.into_iter());
+            move || {
+                if let Some(iter) = trace_iter.as_mut() {
+                    iter.next()
+                } else {
+                    tokio::task::block_in_place(|| {
+                        generator.as_mut().and_then(|gen| gen.next_graph().ok())
+                    })
+                }
+            }
+        };
         let stop_reason = scheduler.run(next_graph, tx).await;
+        let generation_delay = guidellm_schemas::PyDistribution::from_samples(
+            &scheduler.generation_delays(),
+            scenario.spec.metrics.confidence,
+        );
 
         let strategy_metrics = consumer
             .await
@@ -300,6 +335,7 @@ pub async fn benchmark_with_deps(
                 "kind": match &scenario.spec.profile {
                     guidellm_config::ProfileArgs::Synchronous { .. } => "synchronous",
                     guidellm_config::ProfileArgs::Concurrent { .. } => "concurrent",
+                    guidellm_config::ProfileArgs::Replay { .. } => "replay",
                 },
                 "streams": strategy.streams,
             }),
@@ -310,6 +346,7 @@ pub async fn benchmark_with_deps(
             cooldown_duration: strategy.cooldown.or(Some(0.0)),
             metrics,
             requests: strategy_metrics.requests,
+            scheduler_metrics: guidellm_report::SchedulerMetrics { generation_delay },
         });
 
         if parent_cancel.is_cancelled() || stop_reason == StrategyStopReason::Cancelled {
@@ -364,7 +401,18 @@ fn strategy_label(profile: &guidellm_config::ProfileArgs, index: usize) -> Strin
             let strategy = StrategyConfig::from_profile(profile, index);
             format!("concurrent@{}", strategy.streams)
         }
+        guidellm_config::ProfileArgs::Replay {
+            time_scale,
+            schedule_turn,
+        } => format!("replay@{time_scale:.2}/{schedule_turn:?}"),
     }
+}
+
+fn data_is_trace(data: &DataArgs) -> bool {
+    matches!(
+        data,
+        DataArgs::TraceSynthetic(_) | DataArgs::Mooncake(_) | DataArgs::Weka(_) | DataArgs::Otel(_)
+    )
 }
 
 /// Tightest finite request-count and duration limits for this strategy index.
@@ -400,5 +448,12 @@ fn finite_targets(
 pub fn _data_kind(data: &DataArgs) -> &'static str {
     match data {
         DataArgs::SyntheticText(_) => "synthetic_text",
+        DataArgs::JsonFile { .. } => "json_file",
+        DataArgs::ParquetFile { .. } => "parquet_file",
+        DataArgs::HuggingFace { .. } => "huggingface",
+        DataArgs::TraceSynthetic(_) => "trace_synthetic",
+        DataArgs::Mooncake(_) => "mooncake",
+        DataArgs::Weka(_) => "weka",
+        DataArgs::Otel(_) => "otel",
     }
 }

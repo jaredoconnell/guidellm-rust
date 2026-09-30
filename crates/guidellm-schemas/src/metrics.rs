@@ -139,6 +139,18 @@ pub struct GenerativeMetrics {
     pub tokens_per_second: f64,
     #[serde(default)]
     pub duration_seconds: f64,
+    /// Null for closed-loop profiles (sync/concurrent).
+    #[serde(default)]
+    pub request_dispatch_delay: Option<StatusDistribution>,
+    #[serde(default)]
+    pub request_scheduled_latency: Option<StatusDistribution>,
+    #[serde(default)]
+    pub turn_predecessor_delay: Option<StatusDistribution>,
+    #[serde(default)]
+    pub turn_scheduling_delay: Option<StatusDistribution>,
+    /// Null when every request is turn 0.
+    #[serde(default)]
+    pub turns: Option<Vec<TurnMetrics>>,
 }
 
 #[derive(Debug, Default)]
@@ -276,6 +288,9 @@ pub struct MetricsAccumulator {
     prefer_response_metrics: bool,
     /// `None` keeps all requests; `Some(0)` keeps none; otherwise caps each bucket.
     sample_size: Option<usize>,
+    defines_arrival_schedule: bool,
+    confidence: Option<f64>,
+    schedule_samples: Vec<ScheduleSample>,
     successful: BucketAcc,
     incomplete: BucketAcc,
     errored: BucketAcc,
@@ -296,6 +311,16 @@ impl MetricsAccumulator {
 
     pub fn with_sample_size(mut self, sample_size: Option<usize>) -> Self {
         self.sample_size = sample_size;
+        self
+    }
+
+    pub fn with_schedule(
+        mut self,
+        defines_arrival_schedule: bool,
+        confidence: Option<f64>,
+    ) -> Self {
+        self.defines_arrival_schedule = defines_arrival_schedule;
+        self.confidence = confidence;
         self
     }
 
@@ -400,6 +425,21 @@ impl MetricsAccumulator {
         }
 
         let stats = GenerativeRequestStats::from_result(result, self.prefer_response_metrics);
+        self.schedule_samples.push(ScheduleSample {
+            successful: result.info.status == RequestStatus::Completed,
+            errored: result.info.status == RequestStatus::Errored,
+            incomplete: result.info.status == RequestStatus::Cancelled
+                && result.info.timings.resolve_start.is_some(),
+            dispatch: stats.request_dispatch_delay,
+            scheduled: stats.request_scheduled_latency,
+            predecessor: stats.turn_predecessor_delay,
+            scheduling: stats.turn_scheduling_delay,
+            turn_index: result.info.turn_index,
+            latency_ms: stats.request_latency.map(|s| s * 1000.0),
+            prompt_tokens: stats.prompt_tokens.map(|n| n as f64),
+            ttft_ms: stats.time_to_first_token_ms,
+            itl_ms: stats.inter_token_latency_ms,
+        });
         match result.info.status {
             RequestStatus::Completed => {
                 self.successful.update(&input, &output, &result.info);
@@ -460,6 +500,37 @@ impl MetricsAccumulator {
             input_tokens_per_second: itps,
             tokens_per_second: itps + otps,
             duration_seconds: duration,
+            request_dispatch_delay: None,
+            request_scheduled_latency: None,
+            turn_predecessor_delay: None,
+            turn_scheduling_delay: None,
+            turns: compile_turns(&self.schedule_samples),
+        };
+        let metrics = if self.defines_arrival_schedule {
+            let confidence = self.confidence;
+            GenerativeMetrics {
+                request_dispatch_delay: Some(status_dist(
+                    &self.schedule_samples,
+                    confidence,
+                    |s| s.dispatch,
+                )),
+                request_scheduled_latency: Some(status_dist(
+                    &self.schedule_samples,
+                    confidence,
+                    |s| s.scheduled,
+                )),
+                turn_predecessor_delay: Some(status_dist(
+                    &self.schedule_samples,
+                    confidence,
+                    |s| s.predecessor,
+                )),
+                turn_scheduling_delay: Some(status_dist(&self.schedule_samples, confidence, |s| {
+                    s.scheduling
+                })),
+                ..metrics
+            }
+        } else {
+            metrics
         };
         let requests = BenchmarkRequests {
             successful: self.successful_requests,
@@ -469,4 +540,374 @@ impl MetricsAccumulator {
         };
         (metrics, requests)
     }
+}
+
+#[derive(Clone, Debug)]
+struct ScheduleSample {
+    successful: bool,
+    errored: bool,
+    incomplete: bool,
+    dispatch: Option<f64>,
+    scheduled: Option<f64>,
+    predecessor: Option<f64>,
+    scheduling: Option<f64>,
+    turn_index: u64,
+    latency_ms: Option<f64>,
+    prompt_tokens: Option<f64>,
+    ttft_ms: Option<f64>,
+    itl_ms: Option<f64>,
+}
+
+/// Python `DistributionSummary` shape for schedule-relative metrics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PyDistribution {
+    pub mean: f64,
+    pub median: f64,
+    pub mode: f64,
+    pub variance: f64,
+    pub std_dev: f64,
+    pub min: f64,
+    pub max: f64,
+    pub count: u64,
+    pub total_sum: f64,
+    pub percentiles: PyPercentiles,
+    pub pdf: Option<()>,
+    pub mean_ci: Option<ConfidenceInterval>,
+    pub percentile_cis: Option<PyPercentileIntervals>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PyPercentiles {
+    pub p001: f64,
+    pub p01: f64,
+    pub p05: f64,
+    pub p10: f64,
+    pub p25: f64,
+    pub p50: f64,
+    pub p75: f64,
+    pub p90: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub p999: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfidenceInterval {
+    pub lower: f64,
+    pub upper: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PyPercentileIntervals {
+    pub p001: Option<ConfidenceInterval>,
+    pub p01: Option<ConfidenceInterval>,
+    pub p05: Option<ConfidenceInterval>,
+    pub p10: Option<ConfidenceInterval>,
+    pub p25: Option<ConfidenceInterval>,
+    pub p50: Option<ConfidenceInterval>,
+    pub p75: Option<ConfidenceInterval>,
+    pub p90: Option<ConfidenceInterval>,
+    pub p95: Option<ConfidenceInterval>,
+    pub p99: Option<ConfidenceInterval>,
+    pub p999: Option<ConfidenceInterval>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StatusDistribution {
+    pub successful: Option<PyDistribution>,
+    pub incomplete: Option<PyDistribution>,
+    pub errored: Option<PyDistribution>,
+    pub total: Option<PyDistribution>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnMetrics {
+    pub turn_index: u64,
+    pub request_totals: TurnTotals,
+    pub request_latency: StatusDistribution,
+    pub prompt_token_count: StatusDistribution,
+    pub time_to_first_token_ms: StatusDistribution,
+    pub inter_token_latency_ms: StatusDistribution,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TurnTotals {
+    pub successful: u64,
+    pub incomplete: u64,
+    pub errored: u64,
+    pub total: u64,
+}
+
+fn status_dist(
+    samples: &[ScheduleSample],
+    confidence: Option<f64>,
+    pick: impl Fn(&ScheduleSample) -> Option<f64>,
+) -> StatusDistribution {
+    let ok: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.successful)
+        .filter_map(&pick)
+        .collect();
+    let inc: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.incomplete)
+        .filter_map(&pick)
+        .collect();
+    let err: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.errored)
+        .filter_map(&pick)
+        .collect();
+    let mut all = ok.clone();
+    all.extend(inc.iter().copied());
+    all.extend(err.iter().copied());
+    StatusDistribution {
+        successful: Some(py_distribution(&ok, confidence)),
+        incomplete: Some(py_distribution(&inc, confidence)),
+        errored: Some(py_distribution(&err, confidence)),
+        total: Some(py_distribution(&all, confidence)),
+    }
+}
+
+fn py_distribution(values: &[f64], confidence: Option<f64>) -> PyDistribution {
+    if values.is_empty() {
+        return PyDistribution {
+            mean: 0.0,
+            median: 0.0,
+            mode: 0.0,
+            variance: 0.0,
+            std_dev: 0.0,
+            min: 0.0,
+            max: 0.0,
+            count: 0,
+            total_sum: 0.0,
+            percentiles: PyPercentiles::default(),
+            pdf: None,
+            mean_ci: None,
+            percentile_cis: None,
+        };
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let count = sorted.len() as u64;
+    let total_sum: f64 = sorted.iter().sum();
+    let mean = total_sum / count as f64;
+    let variance = sorted.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / count as f64;
+    let std_dev = variance.sqrt();
+    let percentiles = PyPercentiles {
+        p001: percentile_sorted(&sorted, 0.1),
+        p01: percentile_sorted(&sorted, 1.0),
+        p05: percentile_sorted(&sorted, 5.0),
+        p10: percentile_sorted(&sorted, 10.0),
+        p25: percentile_sorted(&sorted, 25.0),
+        p50: percentile_sorted(&sorted, 50.0),
+        p75: percentile_sorted(&sorted, 75.0),
+        p90: percentile_sorted(&sorted, 90.0),
+        p95: percentile_sorted(&sorted, 95.0),
+        p99: percentile_sorted(&sorted, 99.0),
+        p999: percentile_sorted(&sorted, 99.9),
+    };
+    let (mean_ci, percentile_cis) = match confidence {
+        Some(level) if count >= 2 => (
+            mean_confidence_interval(count, mean, std_dev, level),
+            Some(percentile_intervals(&sorted, level)),
+        ),
+        _ => (None, None),
+    };
+    PyDistribution {
+        mean,
+        median: percentiles.p50,
+        mode: mode_of(&sorted),
+        variance,
+        std_dev,
+        min: sorted[0],
+        max: *sorted.last().unwrap_or(&0.0),
+        count,
+        total_sum,
+        percentiles,
+        pdf: None,
+        mean_ci,
+        percentile_cis,
+    }
+}
+
+impl Default for PyDistribution {
+    fn default() -> Self {
+        py_distribution(&[], None)
+    }
+}
+
+impl PyDistribution {
+    pub fn from_samples(values: &[f64], confidence: Option<f64>) -> Self {
+        py_distribution(values, confidence)
+    }
+}
+
+fn mode_of(sorted: &[f64]) -> f64 {
+    let mut best = sorted[0];
+    let mut best_n = 0usize;
+    let mut current = sorted[0];
+    let mut current_n = 0usize;
+    for value in sorted {
+        if (*value - current).abs() <= f64::EPSILON {
+            current_n += 1;
+        } else {
+            current = *value;
+            current_n = 1;
+        }
+        if current_n > best_n {
+            best_n = current_n;
+            best = current;
+        }
+    }
+    best
+}
+
+fn mean_confidence_interval(
+    count: u64,
+    mean: f64,
+    std_dev: f64,
+    confidence: f64,
+) -> Option<ConfidenceInterval> {
+    if count < 2 {
+        return None;
+    }
+    let confidence = confidence.clamp(0.5, 0.999);
+    let unbiased = std_dev * (count as f64 / (count as f64 - 1.0)).sqrt();
+    let t = t_ppf((1.0 + confidence) / 2.0, (count - 1) as f64);
+    let half = t * unbiased / (count as f64).sqrt();
+    Some(ConfidenceInterval {
+        lower: mean - half,
+        upper: mean + half,
+    })
+}
+
+/// Student's t quantile via the normal quantile and a Cornish-Fisher correction.
+fn t_ppf(probability: f64, df: f64) -> f64 {
+    let z = normal_ppf(probability);
+    if df >= 1000.0 {
+        return z;
+    }
+    let g1 = (z.powi(3) + z) / (4.0 * df);
+    let g2 = (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * df * df);
+    z + g1 + g2
+}
+
+#[allow(clippy::excessive_precision)]
+fn normal_ppf(p: f64) -> f64 {
+    // Acklam approximation.
+    let a = [
+        -3.969683028665376e+01,
+        2.209460984245205e+02,
+        -2.759285104469687e+02,
+        1.383577518672690e+02,
+        -3.066479806614716e+01,
+        2.506628277459239e+00,
+    ];
+    let b = [
+        -5.447609879822406e+01,
+        1.615858368580409e+02,
+        -1.556989798598866e+02,
+        6.680131188771972e+01,
+        -1.328068155288572e+01,
+    ];
+    let c = [
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e+00,
+        -2.549732539343734e+00,
+        4.374664141464968e+00,
+        2.938163982698783e+00,
+    ];
+    let d = [
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e+00,
+        3.754408661907416e+00,
+    ];
+    let plow = 0.02425;
+    let phigh = 1.0 - plow;
+    if p < plow {
+        let q = (-2.0 * p.ln()).sqrt();
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0);
+    }
+    if p > phigh {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0);
+    }
+    let q = p - 0.5;
+    let r = q * q;
+    (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
+        / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+}
+
+fn percentile_intervals(sorted: &[f64], confidence: f64) -> PyPercentileIntervals {
+    PyPercentileIntervals {
+        p001: quantile_ci(sorted, 0.001, confidence),
+        p01: quantile_ci(sorted, 0.01, confidence),
+        p05: quantile_ci(sorted, 0.05, confidence),
+        p10: quantile_ci(sorted, 0.10, confidence),
+        p25: quantile_ci(sorted, 0.25, confidence),
+        p50: quantile_ci(sorted, 0.50, confidence),
+        p75: quantile_ci(sorted, 0.75, confidence),
+        p90: quantile_ci(sorted, 0.90, confidence),
+        p95: quantile_ci(sorted, 0.95, confidence),
+        p99: quantile_ci(sorted, 0.99, confidence),
+        p999: quantile_ci(sorted, 0.999, confidence),
+    }
+}
+
+fn quantile_ci(sorted: &[f64], quantile: f64, confidence: f64) -> Option<ConfidenceInterval> {
+    let n = sorted.len();
+    if n < 2 {
+        return None;
+    }
+    let z = normal_ppf((1.0 + confidence.clamp(0.5, 0.999)) / 2.0);
+    let mean = quantile * n as f64;
+    let sd = (n as f64 * quantile * (1.0 - quantile)).sqrt();
+    let lo = (mean - z * sd).floor() as isize;
+    let hi = (mean + z * sd).ceil() as isize;
+    if lo < 0 || hi as usize >= n {
+        return None;
+    }
+    Some(ConfidenceInterval {
+        lower: sorted[lo as usize],
+        upper: sorted[hi as usize],
+    })
+}
+
+fn compile_turns(samples: &[ScheduleSample]) -> Option<Vec<TurnMetrics>> {
+    let mut indexes: Vec<u64> = samples.iter().map(|s| s.turn_index).collect();
+    indexes.sort_unstable();
+    indexes.dedup();
+    if indexes.is_empty() || indexes == [0] {
+        return None;
+    }
+    Some(
+        indexes
+            .into_iter()
+            .map(|turn_index| {
+                let at: Vec<ScheduleSample> = samples
+                    .iter()
+                    .filter(|s| s.turn_index == turn_index)
+                    .cloned()
+                    .collect();
+                TurnMetrics {
+                    turn_index,
+                    request_totals: TurnTotals {
+                        successful: at.iter().filter(|s| s.successful).count() as u64,
+                        incomplete: at.iter().filter(|s| s.incomplete).count() as u64,
+                        errored: at.iter().filter(|s| s.errored).count() as u64,
+                        total: at.len() as u64,
+                    },
+                    request_latency: status_dist(&at, None, |s| s.latency_ms),
+                    prompt_token_count: status_dist(&at, None, |s| s.prompt_tokens),
+                    time_to_first_token_ms: status_dist(&at, None, |s| s.ttft_ms),
+                    inter_token_latency_ms: status_dist(&at, None, |s| s.itl_ms),
+                }
+            })
+            .collect(),
+    )
 }

@@ -105,6 +105,13 @@ pub struct GenerationRequest {
     /// Optional system/prefix content for the first turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+    /// Full chat messages. When set, the HTTP backend sends these instead of
+    /// synthesizing a single user turn from `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Value>>,
+    /// Local DAG step (tool injection pacing). Not sent to the backend.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_backend: bool,
 }
 
 fn new_request_id() -> String {
@@ -123,6 +130,8 @@ impl GenerationRequest {
                 .unwrap_or_default(),
             text: Some(text.into()),
             prefix: None,
+            messages: None,
+            skip_backend: false,
         }
     }
 }
@@ -133,6 +142,10 @@ pub struct RequestSettings {
     pub relative_timestamp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requeue_delay: Option<f64>,
+    /// Recorded request duration from the trace, in the same units as
+    /// `relative_timestamp`. Missing means idle-gap treats the request as instantaneous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_duration: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -169,6 +182,9 @@ pub struct RequestTimings {
     pub resolve_end: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finalized: Option<f64>,
+    /// When the last predecessor finished, excluding think time (`requeue_delay`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_completed: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

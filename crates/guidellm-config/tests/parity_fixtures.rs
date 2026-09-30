@@ -145,13 +145,14 @@ spec:
     let scenario = guidellm_config::BenchmarkScenario::load_file(&path).unwrap();
     assert_eq!(
         scenario.spec.backend.as_openai().request_format,
-        "/v1/completions"
+        guidellm_config::RequestFormat::Completions
     );
     match &scenario.spec.data[0] {
         guidellm_config::DataArgs::SyntheticText(s) => {
             assert_eq!(s.prompt_tokens, 4);
             assert_eq!(s.output_tokens, Some(2));
         }
+        _ => panic!("expected synthetic_text"),
     }
 }
 
@@ -208,7 +209,7 @@ fn validation_matrix() {
     assert!(build_run_scenario(&fmt)
         .unwrap_err()
         .to_string()
-        .contains("request_format"));
+        .contains("/v1/embeddings"));
     let window = base(
         None,
         &["kind=max_error_rate,rate=0.05,window=0"],

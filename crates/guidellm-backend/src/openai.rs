@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use guidellm_config::OpenaiHttpBackendArgs;
+use guidellm_config::{OpenaiHttpBackendArgs, RequestFormat};
 use guidellm_schemas::{
     GenerationRequest, GenerationResponse, RequestInfo, RequestStatus, UsageMetrics,
 };
@@ -37,7 +37,7 @@ impl OpenaiHttpBackend {
 
     fn endpoint(&self) -> String {
         let base = self.args.target.trim_end_matches('/');
-        let path = self.args.request_format.trim_start_matches('/');
+        let path = self.args.request_format.as_str().trim_start_matches('/');
         format!("{base}/{path}")
     }
 
@@ -46,10 +46,9 @@ impl OpenaiHttpBackend {
         request: &GenerationRequest,
         history: &[HistoryMessage],
     ) -> Result<Value, BackendError> {
-        match self.args.request_format.as_str() {
-            "/v1/chat/completions" => Ok(build_chat_body(&self.args, request, history)),
-            "/v1/completions" => Ok(build_completions_body(&self.args, request, history)),
-            other => Err(BackendError::UnsupportedFormat(other.into())),
+        match self.args.request_format {
+            RequestFormat::ChatCompletions => Ok(build_chat_body(&self.args, request, history)),
+            RequestFormat::Completions => Ok(build_completions_body(&self.args, request, history)),
         }
     }
 }
@@ -117,6 +116,31 @@ fn build_chat_body(
     request: &GenerationRequest,
     history: &[HistoryMessage],
 ) -> Value {
+    if let Some(recorded) = &request.messages {
+        let mut body = Map::new();
+        if !args.model.is_empty() {
+            body.insert("model".into(), json!(args.model));
+        }
+        body.insert("messages".into(), Value::Array(recorded.clone()));
+        body.insert("stream".into(), json!(args.stream));
+        if args.stream {
+            body.insert(
+                "stream_options".into(),
+                json!({
+                    "include_usage": true,
+                    "continuous_usage_stats": true,
+                }),
+            );
+        }
+        if let Some(max) = request.output_metrics.text_tokens.or(args.max_tokens) {
+            body.insert("max_completion_tokens".into(), json!(max));
+            body.insert("max_tokens".into(), json!(max));
+            body.insert("ignore_eos".into(), json!(true));
+            body.insert("stop".into(), Value::Null);
+        }
+        return Value::Object(body);
+    }
+
     let mut messages = Vec::new();
     if let Some(prefix) = &request.prefix {
         if history.is_empty() {
@@ -400,7 +424,7 @@ impl Backend for OpenaiHttpBackend {
             req = req.bearer_auth(key);
         }
 
-        let is_chat = self.args.request_format.contains("chat");
+        let is_chat = matches!(self.args.request_format, RequestFormat::ChatCompletions);
 
         if !self.args.stream {
             let send = req.send();

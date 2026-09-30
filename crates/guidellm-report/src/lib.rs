@@ -76,6 +76,15 @@ pub struct GenerativeBenchmark {
     pub warmup_duration: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_duration: Option<f64>,
+    #[serde(default)]
+    pub scheduler_metrics: SchedulerMetrics,
+}
+
+/// Scheduler-level samples. `generation_delay` is one observation per conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SchedulerMetrics {
+    #[serde(default)]
+    pub generation_delay: guidellm_schemas::PyDistribution,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

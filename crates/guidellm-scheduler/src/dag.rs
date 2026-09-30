@@ -158,6 +158,11 @@ impl DAGExecutionState {
             let rem = self.remaining_parents.get_mut(&child).unwrap();
             *rem -= 1;
             if *rem == 0 && !self.completed.contains_key(&child) {
+                let completed_at = now();
+                if let Some(info) = self.graph.request_infos.get_mut(&child) {
+                    // Think time stays on available_after and is not predecessor delay.
+                    info.timings.predecessor_completed = Some(completed_at);
+                }
                 let entry = self.available_after.get_mut(&child).unwrap();
                 *entry = (*entry).max(unlock_at);
                 newly_ready.push(child);

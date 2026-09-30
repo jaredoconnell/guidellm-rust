@@ -53,6 +53,18 @@ pub struct GenerativeRequestStats {
     pub iter_tokens_per_iteration: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens_per_iteration: Option<f64>,
+    /// `request_start - targeted_start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_dispatch_delay: Option<f64>,
+    /// Wait caused by a predecessor that was still running at the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_predecessor_delay: Option<f64>,
+    /// Dispatch delay that is not predecessor delay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_scheduling_delay: Option<f64>,
+    /// `request_end - targeted_start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_scheduled_latency: Option<f64>,
 }
 
 /// Status-bucketed request samples, matching Python `benchmark.requests`.
@@ -166,6 +178,24 @@ impl GenerativeRequestStats {
             (Some(out), iters) if iters >= 1 => Some(out as f64 / iters as f64),
             _ => None,
         };
+        let targeted = result.info.timings.targeted_start;
+        let request_dispatch_delay = match (start, targeted) {
+            (Some(s), Some(t)) => Some(s - t),
+            _ => None,
+        };
+        let turn_predecessor_delay =
+            request_dispatch_delay.map(|_| match result.info.timings.predecessor_completed {
+                None => 0.0,
+                Some(pred) => (start.unwrap_or(pred).min(pred) - targeted.unwrap_or(pred)).max(0.0),
+            });
+        let turn_scheduling_delay = match (request_dispatch_delay, turn_predecessor_delay) {
+            (Some(dispatch), Some(pred)) => Some(dispatch - pred),
+            _ => None,
+        };
+        let request_scheduled_latency = match (end, targeted) {
+            (Some(e), Some(t)) => Some(e - t),
+            _ => None,
+        };
 
         let response_id = result
             .response
@@ -201,6 +231,10 @@ impl GenerativeRequestStats {
             time_to_first_output_token_ms,
             iter_tokens_per_iteration,
             output_tokens_per_iteration,
+            request_dispatch_delay,
+            turn_predecessor_delay,
+            turn_scheduling_delay,
+            request_scheduled_latency,
         }
     }
 }

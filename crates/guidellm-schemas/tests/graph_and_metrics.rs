@@ -2,8 +2,9 @@
 
 use guidellm_schemas::{
     ConversationEdge, ConversationGraph, ConversationNode, ConversationParentRef,
-    ConversationTurnData, GenerationRequest, GenerationResponse, HistoryContext,
-    MetricsAccumulator, RequestInfo, RequestResult, RequestStatus, RequestTimings, UsageMetrics,
+    ConversationTurnData, GenerationRequest, GenerationResponse, GenerativeRequestStats,
+    HistoryContext, MetricsAccumulator, RequestInfo, RequestResult, RequestStatus, RequestTimings,
+    UsageMetrics,
 };
 use indexmap::IndexMap;
 
@@ -167,4 +168,36 @@ fn compile_stats_prefers_response_metrics() {
     let (input, output) = resp.compile_stats(&req, false, true, 0);
     assert_eq!(input.total_tokens, Some(10));
     assert_eq!(output.total_tokens, Some(10));
+}
+
+/// Predecessor delay plus scheduling delay equals dispatch delay.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn schedule_delays_partition_dispatch() {
+    let mut result = completed(4, 2, RequestStatus::Completed);
+    result.info.timings.targeted_start = Some(9.0);
+    result.info.timings.request_start = Some(12.0);
+    result.info.timings.request_end = Some(14.0);
+    result.info.timings.predecessor_completed = Some(11.0);
+    let stats = GenerativeRequestStats::from_result(&result, true);
+    let dispatch = stats.request_dispatch_delay.unwrap();
+    let pred = stats.turn_predecessor_delay.unwrap();
+    let sched = stats.turn_scheduling_delay.unwrap();
+    assert!((dispatch - 3.0).abs() < 1e-9);
+    assert!((pred - 2.0).abs() < 1e-9);
+    assert!((pred + sched - dispatch).abs() < 1e-9);
+    assert!((stats.request_scheduled_latency.unwrap() - 5.0).abs() < 1e-9);
+
+    let mut closed = MetricsAccumulator::new(true);
+    closed.update(&result);
+    let (metrics, _) = closed.compile();
+    assert!(metrics.request_dispatch_delay.is_none());
+
+    let mut open = MetricsAccumulator::new(true).with_schedule(true, Some(0.95));
+    open.update(&result);
+    let (metrics, _) = open.compile();
+    let delay = metrics.request_dispatch_delay.unwrap();
+    assert!((delay.successful.unwrap().mean - 3.0).abs() < 1e-9);
+    assert!(metrics.turns.is_none());
 }

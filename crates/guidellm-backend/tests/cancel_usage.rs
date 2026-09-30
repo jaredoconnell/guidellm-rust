@@ -40,7 +40,7 @@ async fn cancel_compiles_partial_usage() {
     let args = OpenaiHttpBackendArgs {
         target: base,
         model: "test".into(),
-        request_format: "/v1/chat/completions".into(),
+        request_format: guidellm_config::RequestFormat::ChatCompletions,
         validate_backend: false,
         stream: true,
         http2: false,

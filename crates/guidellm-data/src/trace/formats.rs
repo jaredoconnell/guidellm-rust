@@ -1,0 +1,792 @@
+//! Format plugins. Each one turns raw rows into conversation graphs.
+//! Timing (wait, pack, scale, copies) is applied later and is format-agnostic.
+
+use guidellm_config::{
+    HashIdScope, MooncakeTraceArgs, OtelHistory, OtelTraceArgs, TraceDataArgs, WekaTraceArgs,
+};
+use guidellm_schemas::{
+    ConversationGraphData, ConversationParentRef, ConversationTurnData, GenerationRequest,
+    HistoryContext, RequestSettings, TurnType,
+};
+use guidellm_tokenizer::Tokenizer;
+use serde_json::{Map, Value};
+use tracing::warn;
+
+use crate::trace::prompt::{BlockTail, HashPromptBuilder};
+use crate::DataError;
+
+pub struct BuiltGraph {
+    pub data: ConversationGraphData,
+    pub requests: Vec<GenerationRequest>,
+}
+
+fn turn(
+    node_id: impl Into<String>,
+    agent_id: impl Into<String>,
+    parents: Vec<ConversationParentRef>,
+    relative: f64,
+    duration: Option<f64>,
+) -> ConversationTurnData {
+    ConversationTurnData {
+        node_id: node_id.into(),
+        agent_id: agent_id.into(),
+        parents,
+        columns: Map::new(),
+        settings: Some(RequestSettings {
+            relative_timestamp: Some(relative),
+            requeue_delay: None,
+            trace_duration: duration,
+        }),
+    }
+}
+
+fn num(row: &Map<String, Value>, key: &str) -> Result<f64, DataError> {
+    row.get(key)
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            row.get(key)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+        })
+        .ok_or_else(|| DataError::Message(format!("missing numeric column '{key}'")))
+}
+
+fn u64_col(row: &Map<String, Value>, key: &str) -> Result<u64, DataError> {
+    let n = num(row, key)?;
+    if n < 0.0 {
+        return Err(DataError::Message(format!(
+            "trace token counts must be non-negative, got {key}={n}"
+        )));
+    }
+    Ok(n as u64)
+}
+
+fn duration_of(row: &Map<String, Value>, column: &str) -> Option<f64> {
+    row.get(column).and_then(Value::as_f64)
+}
+
+pub fn trace_synthetic(
+    rows: &[Map<String, Value>],
+    cfg: &TraceDataArgs,
+    tokenizer: &dyn Tokenizer,
+    salt: u64,
+) -> Result<Vec<BuiltGraph>, DataError> {
+    let ts = cfg.timestamp_column("timestamp");
+    let prompt_col = cfg.prompt_tokens_column("input_length");
+    let output_col = cfg.output_tokens_column("output_length");
+    let duration_col = cfg.duration_column();
+    single_turn(
+        rows,
+        &ts,
+        &prompt_col,
+        &output_col,
+        &duration_col,
+        |row, i, n_in| {
+            let _ = row;
+            tokenizer
+                .make_text_with_token_count(n_in as usize, &format!("syn-{salt}-{i}"), " pad")
+                .map_err(DataError::from)
+        },
+    )
+}
+
+pub fn mooncake(
+    rows: &[Map<String, Value>],
+    cfg: &MooncakeTraceArgs,
+    tokenizer: &dyn Tokenizer,
+    builder: &mut HashPromptBuilder,
+) -> Result<Vec<BuiltGraph>, DataError> {
+    let ts = cfg.trace.timestamp_column("timestamp");
+    let prompt_col = cfg.trace.prompt_tokens_column("input_length");
+    let output_col = cfg.trace.output_tokens_column("output_length");
+    let duration_col = cfg.trace.duration_column();
+    let hash_col = cfg.hash_ids_column.clone();
+    single_turn(
+        rows,
+        &ts,
+        &prompt_col,
+        &output_col,
+        &duration_col,
+        |row, _i, n_in| {
+            let ids = hash_ids(row, &hash_col)?;
+            builder.prompt(tokenizer, &ids, n_in)
+        },
+    )
+}
+
+pub fn mooncake_builder(cfg: &MooncakeTraceArgs, salt: u64) -> HashPromptBuilder {
+    HashPromptBuilder::new(cfg.hash_id_block_size, BlockTail::Remainder, salt)
+}
+
+fn single_turn<F>(
+    rows: &[Map<String, Value>],
+    ts: &str,
+    prompt_col: &str,
+    output_col: &str,
+    duration_col: &str,
+    mut prompt_for: F,
+) -> Result<Vec<BuiltGraph>, DataError>
+where
+    F: FnMut(&Map<String, Value>, usize, u64) -> Result<String, DataError>,
+{
+    let mut indexed: Vec<(f64, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| Ok((num(row, ts)?, i)))
+        .collect::<Result<_, DataError>>()?;
+    indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let origin = indexed.first().map(|p| p.0).unwrap_or(0.0);
+    let mut out = Vec::new();
+    for (order, (timestamp, index)) in indexed.into_iter().enumerate() {
+        let row = &rows[index];
+        let n_in = u64_col(row, prompt_col)?;
+        let n_out = u64_col(row, output_col)?;
+        let text = prompt_for(row, order, n_in)?;
+        let node = format!("t{order}");
+        let data = ConversationGraphData {
+            graph_id: Some(format!("row-{index}")),
+            turns: vec![turn(
+                node,
+                "default",
+                Vec::new(),
+                timestamp - origin,
+                duration_of(row, duration_col),
+            )],
+        };
+        let request = GenerationRequest::new(text, n_in, Some(n_out));
+        out.push(BuiltGraph {
+            data,
+            requests: vec![request],
+        });
+    }
+    Ok(out)
+}
+
+fn hash_ids(row: &Map<String, Value>, column: &str) -> Result<Vec<i64>, DataError> {
+    let Some(value) = row.get(column) else {
+        return Err(DataError::Message(format!(
+            "missing hash id column '{column}'"
+        )));
+    };
+    let arr = value
+        .as_array()
+        .ok_or_else(|| DataError::Message(format!("column '{column}' must be a list")))?;
+    arr.iter()
+        .map(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().map(|n| n as i64))
+                .or_else(|| v.as_f64().map(|n| n as i64))
+                .ok_or_else(|| DataError::Message("hash ids must be integers".into()))
+        })
+        .collect()
+}
+
+pub fn weka_builder(cfg: &WekaTraceArgs, salt: u64) -> HashPromptBuilder {
+    HashPromptBuilder::new(cfg.hash_id_block_size, BlockTail::DropPartial, salt)
+}
+
+pub fn weka(
+    rows: &[Map<String, Value>],
+    cfg: &WekaTraceArgs,
+    tokenizer: &dyn Tokenizer,
+    salt: u64,
+    global_builder: &mut HashPromptBuilder,
+) -> Result<Vec<BuiltGraph>, DataError> {
+    let ts = cfg.trace.timestamp_column("t");
+    let id_col = cfg
+        .trace
+        .conversation_id_column
+        .clone()
+        .unwrap_or_else(|| "id".into());
+    let mut convos = Vec::new();
+    let mut origin = f64::INFINITY;
+    for row in rows {
+        let requests = requests_list(row)?;
+        let times = absolute_times(&requests, &ts, 0.0, false);
+        if let Some(min_t) = times.into_iter().reduce(f64::min) {
+            origin = origin.min(min_t);
+        }
+        convos.push((
+            row.get(&id_col)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "conv".into()),
+            requests,
+        ));
+    }
+    if !origin.is_finite() {
+        origin = 0.0;
+    }
+    let mut out = Vec::new();
+    for (conv_id, requests) in convos {
+        let mut local_builder =
+            HashPromptBuilder::new(cfg.hash_id_block_size, BlockTail::DropPartial, salt);
+        let builder: &mut HashPromptBuilder = match cfg.hash_id_scope {
+            HashIdScope::Local => &mut local_builder,
+            HashIdScope::Global => global_builder,
+        };
+        let mut spawn_seq = 0u32;
+        let (specs, _) = emit_chain(
+            &requests,
+            &ChainCtx {
+                agent_id: "main",
+                node_prefix: "main",
+                preceding_parent_id: None,
+                first_turn_history: HistoryContext::New,
+                spawn: 0.0,
+                relative: false,
+                conversation_id: &conv_id,
+                ts: &ts,
+            },
+            &mut spawn_seq,
+        );
+        if specs.is_empty() {
+            continue;
+        }
+        let built = specs_to_graph(&conv_id, &specs, cfg, tokenizer, builder, origin)?;
+        if !built.data.turns.is_empty() {
+            out.push(built);
+        }
+    }
+    Ok(out)
+}
+
+struct TurnSpec {
+    node_id: String,
+    agent_id: String,
+    parents: Vec<ConversationParentRef>,
+    row: Map<String, Value>,
+    absolute_t: f64,
+    turn_type: TurnType,
+}
+
+fn requests_list(row: &Map<String, Value>) -> Result<Vec<Value>, DataError> {
+    if let Some(list) = row.get("requests").and_then(Value::as_array) {
+        return Ok(list.clone());
+    }
+    Ok(vec![Value::Object(row.clone())])
+}
+
+fn absolute_times(requests: &[Value], ts: &str, spawn: f64, relative: bool) -> Vec<f64> {
+    let mut times = Vec::new();
+    for item in requests {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) == Some("subagent") {
+            let inner = obj.get("requests").and_then(Value::as_array);
+            if let Some(inner) = inner {
+                if let Some(first) = inner.first().and_then(Value::as_object) {
+                    let child_spawn = obj.get(ts).and_then(Value::as_f64).unwrap_or(0.0);
+                    let mapped_spawn = if relative {
+                        spawn + child_spawn
+                    } else {
+                        child_spawn
+                    };
+                    let first_t = first.get(ts).and_then(Value::as_f64).unwrap_or(child_spawn);
+                    let child_relative = first_t < child_spawn;
+                    times.extend(absolute_times(inner, ts, mapped_spawn, child_relative));
+                }
+            }
+            continue;
+        }
+        if let Some(raw) = obj.get(ts).and_then(Value::as_f64) {
+            times.push(if relative { spawn + raw } else { raw });
+        }
+    }
+    times
+}
+
+struct ChainCtx<'a> {
+    agent_id: &'a str,
+    node_prefix: &'a str,
+    preceding_parent_id: Option<&'a str>,
+    first_turn_history: HistoryContext,
+    spawn: f64,
+    relative: bool,
+    conversation_id: &'a str,
+    ts: &'a str,
+}
+
+fn emit_chain(
+    requests: &[Value],
+    ctx: &ChainCtx<'_>,
+    spawn_seq: &mut u32,
+) -> (Vec<TurnSpec>, Option<String>) {
+    let mut specs = Vec::new();
+    let mut pending_join: Vec<String> = Vec::new();
+    let mut last_chain_id: Option<String> = None;
+    let mut chain_idx = 0u32;
+    let mut prev_stop: Option<String> = None;
+    for item in requests {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) == Some("subagent") {
+            let inner = obj
+                .get("requests")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if inner.is_empty() {
+                continue;
+            }
+            let spawn_id = *spawn_seq;
+            *spawn_seq += 1;
+            let child_agent = obj
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("sa_{spawn_id}"));
+            if last_chain_id.is_none() {
+                warn!(
+                    conversation = ctx.conversation_id,
+                    agent = %child_agent,
+                    "WEKA subagent has no preceding parent turn; replaying as an independent root"
+                );
+            }
+            let spawn_t = obj.get(ctx.ts).and_then(Value::as_f64).unwrap_or(0.0);
+            let mapped_spawn = if ctx.relative {
+                ctx.spawn + spawn_t
+            } else {
+                spawn_t
+            };
+            let first_inner = inner
+                .first()
+                .and_then(Value::as_object)
+                .and_then(|r| r.get(ctx.ts))
+                .and_then(Value::as_f64)
+                .unwrap_or(spawn_t);
+            let child_prefix = format!("sa_{spawn_id}");
+            let (child_specs, child_last) = emit_chain(
+                &inner,
+                &ChainCtx {
+                    agent_id: &child_agent,
+                    node_prefix: &child_prefix,
+                    preceding_parent_id: last_chain_id.as_deref(),
+                    first_turn_history: HistoryContext::New,
+                    spawn: mapped_spawn,
+                    relative: first_inner < spawn_t,
+                    conversation_id: ctx.conversation_id,
+                    ts: ctx.ts,
+                },
+                spawn_seq,
+            );
+            specs.extend(child_specs);
+            if let Some(last) = child_last {
+                pending_join.push(last);
+            }
+            continue;
+        }
+        let mut parents = Vec::new();
+        if let Some(last) = &last_chain_id {
+            parents.push(ConversationParentRef {
+                parent_node_id: last.clone(),
+                history_context: HistoryContext::Full,
+            });
+        } else if let Some(preceding) = ctx.preceding_parent_id {
+            parents.push(ConversationParentRef {
+                parent_node_id: preceding.to_string(),
+                history_context: ctx.first_turn_history,
+            });
+        }
+        for join_id in pending_join.drain(..) {
+            parents.push(ConversationParentRef {
+                parent_node_id: join_id,
+                history_context: HistoryContext::Last,
+            });
+        }
+        let raw_t = obj.get(ctx.ts).and_then(Value::as_f64).unwrap_or(0.0);
+        let node_id = format!("{}_{chain_idx}", ctx.node_prefix);
+        let turn_type = classify_weka(obj, prev_stop.as_deref());
+        specs.push(TurnSpec {
+            node_id: node_id.clone(),
+            agent_id: ctx.agent_id.to_string(),
+            parents,
+            row: obj.clone(),
+            absolute_t: if ctx.relative {
+                ctx.spawn + raw_t
+            } else {
+                raw_t
+            },
+            turn_type,
+        });
+        last_chain_id = Some(node_id);
+        chain_idx += 1;
+        prev_stop = obj
+            .get("stop")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string());
+    }
+    (specs, last_chain_id)
+}
+
+fn classify_weka(row: &Map<String, Value>, prev_stop: Option<&str>) -> TurnType {
+    let input_types: Vec<String> = row
+        .get("input_types")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let stop = row.get("stop").and_then(Value::as_str).unwrap_or("");
+    let is_tool_call = stop == "tool_use";
+    let mut is_tool_result = input_types.iter().any(|t| t == "tool_result");
+    if !is_tool_result && input_types.is_empty() && prev_stop == Some("tool_use") {
+        is_tool_result = true;
+    }
+    if is_tool_result {
+        TurnType::ToolResponseInjection
+    } else if is_tool_call {
+        TurnType::ClientToolCall
+    } else {
+        TurnType::Standard
+    }
+}
+
+fn specs_to_graph(
+    conv_id: &str,
+    specs: &[TurnSpec],
+    cfg: &WekaTraceArgs,
+    tokenizer: &dyn Tokenizer,
+    builder: &mut HashPromptBuilder,
+    origin: f64,
+) -> Result<BuiltGraph, DataError> {
+    let prompt_col = cfg.trace.prompt_tokens_column("in");
+    let output_col = cfg.trace.output_tokens_column("out");
+    let duration_col = cfg.trace.duration_column();
+    let mut running = 0u64;
+    let mut turns = Vec::new();
+    let mut requests = Vec::new();
+    for spec in specs {
+        let n_in = u64_col(&spec.row, &prompt_col)?;
+        let n_out = u64_col(&spec.row, &output_col)?;
+        if let Some(max_len) = cfg.max_context_len {
+            if running + n_in + n_out > max_len {
+                if turns.is_empty() {
+                    return Ok(BuiltGraph {
+                        data: ConversationGraphData {
+                            graph_id: Some(conv_id.to_string()),
+                            turns: Vec::new(),
+                        },
+                        requests: Vec::new(),
+                    });
+                }
+                break;
+            }
+            running += n_in + n_out;
+        }
+        let ids = hash_ids(&spec.row, &cfg.hash_ids_column).unwrap_or_default();
+        let text = builder.prompt(tokenizer, &ids, n_in)?;
+        let mut request = GenerationRequest::new(text, n_in, Some(n_out));
+        request.turn_type = spec.turn_type;
+        turns.push(turn(
+            spec.node_id.clone(),
+            spec.agent_id.clone(),
+            spec.parents.clone(),
+            spec.absolute_t - origin,
+            duration_of(&spec.row, &duration_col),
+        ));
+        requests.push(request);
+    }
+    Ok(BuiltGraph {
+        data: ConversationGraphData {
+            graph_id: Some(conv_id.to_string()),
+            turns,
+        },
+        requests,
+    })
+}
+
+const NON_LLM: &[&str] = &["invoke_agent", "execute_tool", "embeddings"];
+const LLM_OPS: &[&str] = &["chat", "generate", "text_completion"];
+
+pub fn otel(
+    rows: &[Map<String, Value>],
+    cfg: &OtelTraceArgs,
+) -> Result<Vec<BuiltGraph>, DataError> {
+    let groups = group_spans(rows, cfg);
+    let mut out = Vec::new();
+    for (index, spans) in groups.into_iter().enumerate() {
+        let llm: Vec<&Map<String, Value>> = spans.iter().filter(|s| is_llm_span(s, cfg)).collect();
+        if llm.is_empty() {
+            continue;
+        }
+        let mut turns = Vec::new();
+        let mut requests = Vec::new();
+        let origin = llm
+            .iter()
+            .filter_map(|s| span_time(s, &cfg.span_timestamp_field))
+            .reduce(f64::min)
+            .unwrap_or(0.0);
+        let mut prev_messages: Vec<Value> = Vec::new();
+        let mut prev_id: Option<String> = None;
+        for (turn_i, span) in llm.iter().enumerate() {
+            let attrs = span_attributes(span);
+            let input = parse_messages(attrs.get("gen_ai.input.messages"));
+            let (messages, history) = match cfg.history {
+                OtelHistory::Trace => (input.clone(), HistoryContext::New),
+                OtelHistory::Runtime => {
+                    let delta = message_delta(&prev_messages, &input);
+                    (delta, HistoryContext::Full)
+                }
+            };
+            let n_in = usage_tokens(&attrs, &cfg.input_tokens_attributes).unwrap_or(0);
+            let n_out = usage_tokens(&attrs, &cfg.output_tokens_attributes).unwrap_or(0);
+            let node_id = format!("otel_{index}_{turn_i}");
+            let mut parents = Vec::new();
+            if let Some(prev) = &prev_id {
+                parents.push(ConversationParentRef {
+                    parent_node_id: prev.clone(),
+                    history_context: history,
+                });
+            }
+            let ts = span_time(span, &cfg.span_timestamp_field).unwrap_or(origin) - origin;
+            let mut request = GenerationRequest::new(
+                messages
+                    .last()
+                    .and_then(|m| m.get("content"))
+                    .map(|c| c.to_string())
+                    .unwrap_or_default(),
+                n_in,
+                Some(n_out),
+            );
+            if !messages.is_empty() {
+                request.messages = Some(messages.clone());
+                request.text = None;
+            }
+            let toolish = messages_have_tool_calls(&messages) || finish_is_tool(&attrs);
+            turns.push(turn(
+                node_id.clone(),
+                "default",
+                parents,
+                ts,
+                span_duration(span),
+            ));
+            requests.push(request);
+            if toolish {
+                let inject_id = format!("{node_id}_tool");
+                let mut inject = GenerationRequest::new("tool", 0, Some(0));
+                inject.turn_type = TurnType::ToolResponseInjection;
+                inject.skip_backend = true;
+                turns.push(turn(
+                    inject_id,
+                    "default",
+                    vec![ConversationParentRef {
+                        parent_node_id: node_id.clone(),
+                        history_context: HistoryContext::Full,
+                    }],
+                    ts,
+                    Some(0.0),
+                ));
+                requests.push(inject);
+                prev_id = Some(format!("{node_id}_tool"));
+            } else {
+                prev_id = Some(node_id);
+            }
+            prev_messages = input;
+        }
+        out.push(BuiltGraph {
+            data: ConversationGraphData {
+                graph_id: Some(format!("otel-{index}")),
+                turns,
+            },
+            requests,
+        });
+    }
+    Ok(out)
+}
+
+fn group_spans(rows: &[Map<String, Value>], cfg: &OtelTraceArgs) -> Vec<Vec<Map<String, Value>>> {
+    let mut groups = Vec::new();
+    let mut current_id: Option<String> = None;
+    let mut current: Vec<Map<String, Value>> = Vec::new();
+    for row in rows {
+        if let Some(spans) = row.get(&cfg.spans_column).and_then(Value::as_array) {
+            if !current.is_empty() {
+                groups.push(std::mem::take(&mut current));
+                current_id = None;
+            }
+            let group = spans.iter().filter_map(Value::as_object).cloned().collect();
+            groups.push(group);
+            continue;
+        }
+        let id = row
+            .get(&cfg.trace_id_column)
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        if current_id.as_ref() != Some(&id) {
+            if !current.is_empty() {
+                groups.push(std::mem::take(&mut current));
+            }
+            current_id = Some(id);
+        }
+        current.push(row.clone());
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
+fn is_llm_span(span: &Map<String, Value>, cfg: &OtelTraceArgs) -> bool {
+    if span
+        .get("status")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("code"))
+        .and_then(Value::as_i64)
+        == Some(2)
+    {
+        return false;
+    }
+    let attrs = span_attributes(span);
+    let op = attrs
+        .get("gen_ai.operation.name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if NON_LLM.contains(&op) {
+        return false;
+    }
+    if LLM_OPS.contains(&op) {
+        return true;
+    }
+    usage_tokens(&attrs, &cfg.input_tokens_attributes).is_some()
+        || usage_tokens(&attrs, &cfg.output_tokens_attributes).is_some()
+}
+
+fn span_attributes(span: &Map<String, Value>) -> Map<String, Value> {
+    span.get("attributes")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn span_time(span: &Map<String, Value>, field: &str) -> Option<f64> {
+    let attrs = span_attributes(span);
+    let raw = span.get(field).or_else(|| attrs.get(field));
+    match raw {
+        Some(Value::Number(n)) => n.as_f64().map(normalize_epoch),
+        Some(Value::String(s)) => parse_time_string(s),
+        _ => None,
+    }
+}
+
+fn normalize_epoch(value: f64) -> f64 {
+    if value > 1e14 {
+        value / 1e9
+    } else if value > 1e11 {
+        value / 1e3
+    } else {
+        value
+    }
+}
+
+fn parse_time_string(value: &str) -> Option<f64> {
+    if let Ok(n) = value.parse::<f64>() {
+        return Some(normalize_epoch(n));
+    }
+    // ISO-8601 without extra deps: accept `YYYY-MM-DDTHH:MM:SS` as unix via a small parser.
+    chrono_lite(value)
+}
+
+fn chrono_lite(value: &str) -> Option<f64> {
+    let value = value.trim().trim_end_matches('Z');
+    let (date, time) = value.split_once('T').or_else(|| value.split_once(' '))?;
+    let mut d = date.split('-');
+    let year: i32 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    let mut t = time.split(':');
+    let hour: u32 = t.next()?.parse().ok()?;
+    let min: u32 = t.next()?.parse().ok()?;
+    let sec: f64 = t.next().unwrap_or("0").parse().ok()?;
+    Some(
+        days_from_civil(year, month, day) as f64 * 86400.0
+            + hour as f64 * 3600.0
+            + min as f64 * 60.0
+            + sec,
+    )
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year } as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp as u64 + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146097 + doe as i64) - 719468
+}
+
+fn span_duration(span: &Map<String, Value>) -> Option<f64> {
+    let start = span
+        .get("start_time")
+        .and_then(Value::as_f64)
+        .map(normalize_epoch);
+    let end = span
+        .get("end_time")
+        .and_then(Value::as_f64)
+        .map(normalize_epoch);
+    match (start, end) {
+        (Some(s), Some(e)) if e >= s => Some(e - s),
+        _ => None,
+    }
+}
+
+fn usage_tokens(attrs: &Map<String, Value>, keys: &[String]) -> Option<u64> {
+    for key in keys {
+        if let Some(n) = attrs.get(key).and_then(Value::as_u64) {
+            return Some(n);
+        }
+        if let Some(n) = attrs.get(key).and_then(Value::as_f64) {
+            return Some(n as u64);
+        }
+    }
+    None
+}
+
+fn parse_messages(value: Option<&Value>) -> Vec<Value> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let parsed = if let Some(s) = value.as_str() {
+        serde_json::from_str::<Value>(s).unwrap_or(Value::Null)
+    } else {
+        value.clone()
+    };
+    parsed.as_array().cloned().unwrap_or_default()
+}
+
+fn message_delta(prev: &[Value], curr: &[Value]) -> Vec<Value> {
+    if curr.starts_with(prev) {
+        curr[prev.len()..].to_vec()
+    } else {
+        curr.to_vec()
+    }
+}
+
+fn messages_have_tool_calls(messages: &[Value]) -> bool {
+    messages.iter().any(|m| {
+        m.get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    })
+}
+
+fn finish_is_tool(attrs: &Map<String, Value>) -> bool {
+    let raw = attrs.get("gen_ai.response.finish_reasons");
+    let parsed = match raw {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+        Some(other) => other.clone(),
+        None => return false,
+    };
+    parsed.as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            matches!(
+                item.as_str(),
+                Some("tool_calls" | "tool_call" | "tool_use" | "function_call")
+            )
+        })
+    })
+}
