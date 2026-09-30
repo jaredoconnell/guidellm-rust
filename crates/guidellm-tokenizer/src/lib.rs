@@ -1,0 +1,126 @@
+//! Hugging Face `huggingface_auto` tokenizer via `hf-hub` + `tokenizers`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use hf_hub::api::tokio::ApiBuilder;
+use thiserror::Error;
+use tokenizers::Tokenizer;
+use tracing::info;
+
+#[derive(Debug, Error)]
+pub enum TokenizerError {
+    #[error("huggingface hub error: {0}")]
+    Hub(String),
+    #[error("tokenizer error: {0}")]
+    Tokenizer(String),
+    #[error("model id required for huggingface_auto tokenizer")]
+    MissingModel,
+}
+
+#[derive(Clone)]
+pub struct HfTokenizer {
+    inner: Arc<Tokenizer>,
+    model: String,
+}
+
+impl HfTokenizer {
+    pub async fn from_pretrained(model: &str) -> Result<Self, TokenizerError> {
+        if model.is_empty() {
+            return Err(TokenizerError::MissingModel);
+        }
+        info!(model, "loading huggingface tokenizer");
+        let api = ApiBuilder::new()
+            .with_progress(false)
+            .build()
+            .map_err(|e| TokenizerError::Hub(e.to_string()))?;
+        let repo = api.model(model.to_string());
+        let path: PathBuf = repo
+            .get("tokenizer.json")
+            .await
+            .map_err(|e| TokenizerError::Hub(e.to_string()))?;
+        let tokenizer =
+            Tokenizer::from_file(&path).map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(tokenizer),
+            model: model.to_string(),
+        })
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn encode_len(&self, text: &str) -> Result<usize, TokenizerError> {
+        let encoding = self
+            .inner
+            .encode(text, false)
+            .map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
+        Ok(encoding.get_ids().len())
+    }
+
+    pub fn encode_ids(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        let encoding = self
+            .inner
+            .encode(text, false)
+            .map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
+        Ok(encoding.get_ids().to_vec())
+    }
+
+    pub fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        self.inner
+            .decode(ids, true)
+            .map_err(|e| TokenizerError::Tokenizer(e.to_string()))
+    }
+
+    /// Trim (or leave) `text` so its encoding is exactly `target_tokens` tokens.
+    pub fn trim_to_token_count(
+        &self,
+        text: &str,
+        target_tokens: usize,
+    ) -> Result<String, TokenizerError> {
+        if target_tokens == 0 {
+            return Ok(String::new());
+        }
+        let ids = self.encode_ids(text)?;
+        if ids.len() >= target_tokens {
+            return self.decode(&ids[..target_tokens]);
+        }
+        Err(TokenizerError::Tokenizer(format!(
+            "text encodes to {} tokens, need at least {target_tokens}",
+            ids.len()
+        )))
+    }
+
+    /// Build text that encodes to exactly `target_tokens` tokens.
+    ///
+    /// `unique` is prepended (matching Python `_create_prompt`), and `fill` is
+    /// appended/grown until the encoded length is sufficient, then truncated.
+    /// Callers must supply different `fill` (or grow it) across turns — a shared
+    /// constant pad makes multiturn prompts look identical after truncation.
+    pub fn make_text_with_token_count(
+        &self,
+        target_tokens: usize,
+        unique: &str,
+        fill: &str,
+    ) -> Result<String, TokenizerError> {
+        if target_tokens == 0 {
+            return Ok(String::new());
+        }
+        let mut text = format!("{unique}{fill}");
+        let mut attempts = 0usize;
+        while self.encode_len(&text)? < target_tokens {
+            attempts += 1;
+            // Grow fill by repetition with a spacer so length increases.
+            text = format!("{unique}{fill}");
+            for _ in 0..attempts {
+                text.push(' ');
+                text.push_str(fill);
+            }
+            if text.len() > target_tokens * 64 + 2048 {
+                break;
+            }
+        }
+        self.trim_to_token_count(&text, target_tokens)
+    }
+}

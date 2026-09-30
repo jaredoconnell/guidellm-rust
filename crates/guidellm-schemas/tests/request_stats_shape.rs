@@ -1,0 +1,75 @@
+//! Ensure per-request JSON matches what extract_conversation.py expects.
+
+use guidellm_schemas::{
+    GenerationRequest, GenerationResponse, GenerativeRequestStats, RequestInfo, RequestResult,
+    RequestStatus, RequestTimings, UsageMetrics,
+};
+
+/// Successful request samples include `request_args` with chat messages.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn generative_request_stats_has_extractor_fields() {
+    let mut info = RequestInfo::new_for_node("main_0");
+    info.conversation_id = Some("graph-1".into());
+    info.agent_id = Some("default".into());
+    info.history_len = 2;
+    info.turn_index = 1;
+    info.parent_node_ids = vec!["main_0_parent".into()];
+    info.status = RequestStatus::Completed;
+    info.timings = RequestTimings {
+        request_start: Some(100.0),
+        request_end: Some(100.5),
+        first_token_iteration: Some(100.1),
+        first_output_token_iteration: Some(100.1),
+        last_token_iteration: Some(100.4),
+        token_iterations: 4,
+        resolve_end: Some(100.5),
+        ..Default::default()
+    };
+
+    let request_args = serde_json::json!({
+        "method": null,
+        "stream": true,
+        "headers": null,
+        "params": null,
+        "body": {
+            "model": "test",
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hello"}]}
+            ]
+        },
+        "files": null,
+        "content": null
+    });
+
+    let result = RequestResult {
+        request: GenerationRequest::new("hello", 8, Some(4)),
+        response: Some(GenerationResponse {
+            request_id: Some("req-1".into()),
+            response_id: Some("chatcmpl-1".into()),
+            text: Some("world".into()),
+            input_metrics: UsageMetrics::from_text_tokens(8),
+            output_metrics: UsageMetrics::from_text_tokens(4),
+        }),
+        info,
+        request_args: Some(request_args.to_string()),
+    };
+
+    let stats = GenerativeRequestStats::from_result(&result, true);
+    let value = serde_json::to_value(&stats).unwrap();
+
+    assert_eq!(value["type_"], "generative_request_stats");
+    assert!(value.get("request_args").and_then(|v| v.as_str()).is_some());
+    assert_eq!(value["output"], "world");
+    assert_eq!(value["prompt_tokens"], 8);
+    assert_eq!(value["output_tokens"], 4);
+    assert_eq!(value["info"]["history_len"], 2);
+    assert_eq!(value["info"]["turn_index"], 1);
+    assert_eq!(value["info"]["node_id"], "main_0");
+    assert_eq!(value["info"]["agent_id"], "default");
+
+    let args: serde_json::Value =
+        serde_json::from_str(value["request_args"].as_str().unwrap()).unwrap();
+    assert!(!args["body"]["messages"].as_array().unwrap().is_empty());
+}

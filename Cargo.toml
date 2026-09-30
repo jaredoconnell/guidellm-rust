@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/guidellm-schemas",
+    "crates/guidellm-config",
+    "crates/guidellm-tokenizer",
+    "crates/guidellm-data",
+    "crates/guidellm-backend",
+    "crates/guidellm-scheduler",
+    "crates/guidellm-benchmark",
+    "crates/guidellm-report",
+    "crates/guidellm-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "GuideLLM Rust — high-performance LLM inference benchmarking"
+repository = "https://github.com/vllm-project/guidellm"
+
+[workspace.dependencies]
+guidellm-schemas = { path = "crates/guidellm-schemas" }
+guidellm-config = { path = "crates/guidellm-config" }
+guidellm-tokenizer = { path = "crates/guidellm-tokenizer" }
+guidellm-data = { path = "crates/guidellm-data" }
+guidellm-backend = { path = "crates/guidellm-backend" }
+guidellm-scheduler = { path = "crates/guidellm-scheduler" }
+guidellm-benchmark = { path = "crates/guidellm-benchmark" }
+guidellm-report = { path = "crates/guidellm-report" }
+
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+hf-hub = { version = "0.4", default-features = false, features = ["tokio", "rustls-tls"] }
+indexmap = { version = "2", features = ["serde"] }
+rand = "0.8"
+rand_distr = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+async-trait = "0.1"
+parking_lot = "0.12"
+pin-project-lite = "0.2"
+url = "2"
+fastrand = "2"

@@ -1,0 +1,23 @@
+[package]
+name = "guidellm-benchmark"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Benchmark orchestration and metrics for GuideLLM Rust"
+
+[dependencies]
+guidellm-backend = { workspace = true }
+guidellm-config = { workspace = true }
+guidellm-data = { workspace = true }
+guidellm-report = { workspace = true }
+guidellm-scheduler = { workspace = true }
+guidellm-schemas = { workspace = true }
+guidellm-tokenizer = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }

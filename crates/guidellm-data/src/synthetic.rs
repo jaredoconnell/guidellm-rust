@@ -1,0 +1,437 @@
+//! Synthetic text → ConversationGraph (DAG), prioritizing branches over flattened turns.
+
+use guidellm_config::{BranchSpec, DataArgs, SyntheticTextDataArgs};
+use guidellm_schemas::{
+    ConversationGraph, ConversationGraphData, ConversationParentRef, ConversationTurnData,
+    GenerationRequest, HistoryContext, RequestSettings,
+};
+use guidellm_tokenizer::HfTokenizer;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use serde_json::{json, Map, Value};
+use thiserror::Error;
+use tracing::debug;
+use uuid::Uuid;
+
+use crate::sampler::{faker_like_text, sample_optional_delay, IntegerRangeSampler};
+
+#[derive(Debug, Error)]
+pub enum DataError {
+    #[error("{0}")]
+    Message(String),
+    #[error(transparent)]
+    Tokenizer(#[from] guidellm_tokenizer::TokenizerError),
+    #[error(transparent)]
+    Graph(#[from] guidellm_schemas::GraphError),
+}
+
+pub struct SyntheticTextGenerator {
+    config: SyntheticTextDataArgs,
+    tokenizer: HfTokenizer,
+    seed: u64,
+    iteration: u64,
+}
+
+impl SyntheticTextGenerator {
+    pub fn new(
+        config: SyntheticTextDataArgs,
+        tokenizer: HfTokenizer,
+        seed: u64,
+    ) -> Result<Self, DataError> {
+        config.validate().map_err(DataError::Message)?;
+        Ok(Self {
+            config,
+            tokenizer,
+            seed,
+            iteration: 0,
+        })
+    }
+
+    pub fn from_data_args(
+        data: &DataArgs,
+        tokenizer: HfTokenizer,
+        seed: u64,
+    ) -> Result<Self, DataError> {
+        match data {
+            DataArgs::SyntheticText(cfg) => Self::new(cfg.clone(), tokenizer, seed),
+        }
+    }
+
+    /// Generate the next conversation graph with exact token-sized prompts.
+    pub fn next_graph(&mut self) -> Result<ConversationGraph, DataError> {
+        self.iteration += 1;
+        let graph_data = self.create_conversation_graph_data(self.iteration)?;
+        let turns = finalize_turns(&graph_data)?;
+        ConversationGraph::from_turns(graph_data.graph_id.clone(), turns).map_err(Into::into)
+    }
+
+    fn create_conversation_graph_data(
+        &self,
+        samples_count: u64,
+    ) -> Result<ConversationGraphData, DataError> {
+        let mut prompt_sampler = IntegerRangeSampler::new(
+            self.config.prompt_tokens,
+            self.config.prompt_tokens_stdev,
+            self.config.prompt_tokens_min,
+            self.config.prompt_tokens_max,
+            self.seed + samples_count * 3,
+        );
+        let mut output_sampler = self.config.output_tokens.map(|avg| {
+            IntegerRangeSampler::new(
+                avg,
+                self.config.output_tokens_stdev,
+                self.config.output_tokens_min,
+                self.config.output_tokens_max,
+                self.seed + samples_count * 3 + 1,
+            )
+        });
+        let mut first_prompt = self.config.first_prompt_tokens.map(|avg| {
+            IntegerRangeSampler::new(
+                avg,
+                self.config.first_prompt_tokens_stdev,
+                self.config.first_prompt_tokens_min,
+                self.config.first_prompt_tokens_max,
+                self.seed + 100,
+            )
+        });
+        let mut first_output = self.config.first_output_tokens.map(|avg| {
+            IntegerRangeSampler::new(
+                avg,
+                self.config.first_output_tokens_stdev,
+                self.config.first_output_tokens_min,
+                self.config.first_output_tokens_max,
+                self.seed + 101,
+            )
+        });
+
+        let delay = sample_optional_delay(
+            self.config.delay,
+            self.config.delay_stdev,
+            self.config.delay_min,
+            self.config.delay_max,
+            self.seed + samples_count,
+        );
+        let turn_settings = delay.map(|d| RequestSettings {
+            requeue_delay: Some(d),
+            relative_timestamp: None,
+        });
+
+        // One RNG per conversation (like Python's Faker.seed_instance), advanced
+        // per prompt so multiturn text is not identical filler.
+        let mut text_rng = StdRng::seed_from_u64(self.seed.wrapping_add(samples_count));
+
+        let mut turns = Vec::new();
+
+        for turn_idx in 0..self.config.turns {
+            let mut parents = Vec::new();
+            if turn_idx > 0 {
+                parents.push(ConversationParentRef {
+                    parent_node_id: format!("main_{}", turn_idx - 1),
+                    history_context: HistoryContext::Full,
+                });
+            }
+            for (b_idx, branch) in self.config.branches.iter().enumerate() {
+                if branch.at_turn + branch.merge_after == turn_idx {
+                    parents.push(ConversationParentRef {
+                        parent_node_id: format!("branch_{b_idx}_{}", branch.turns - 1),
+                        history_context: HistoryContext::Last,
+                    });
+                }
+            }
+
+            let prompt_tokens =
+                sample_turn_tokens(turn_idx, &mut prompt_sampler, &mut first_prompt)
+                    .ok_or_else(|| DataError::Message("prompt sampler empty".into()))?;
+            let output_tokens =
+                sample_turn_tokens_opt(turn_idx, output_sampler.as_mut(), first_output.as_mut());
+
+            let unique = format!("{} {samples_count} m{turn_idx} ", self.iteration);
+            let text = create_prompt(
+                &self.tokenizer,
+                prompt_tokens as usize,
+                &unique,
+                &mut text_rng,
+            )?;
+
+            let mut columns = Map::new();
+            columns.insert("text_column".into(), json!([text]));
+            columns.insert("prompt_tokens_count_column".into(), json!([prompt_tokens]));
+            if let Some(out) = output_tokens {
+                columns.insert("output_tokens_count_column".into(), json!([out]));
+            }
+
+            turns.push(ConversationTurnData {
+                node_id: format!("main_{turn_idx}"),
+                agent_id: "default".into(),
+                parents,
+                columns,
+                settings: turn_settings.clone(),
+            });
+        }
+
+        for (b_idx, branch) in self.config.branches.iter().enumerate() {
+            self.append_branch_turns(
+                &mut turns,
+                b_idx,
+                branch,
+                samples_count,
+                &mut prompt_sampler,
+                output_sampler.as_mut(),
+                first_prompt.as_mut(),
+                first_output.as_mut(),
+                &mut text_rng,
+            )?;
+        }
+
+        debug!(
+            turns = turns.len(),
+            branches = self.config.branches.len(),
+            "built synthetic conversation graph data"
+        );
+
+        Ok(ConversationGraphData {
+            graph_id: Some(Uuid::new_v4().to_string()),
+            turns,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_branch_turns(
+        &self,
+        turns: &mut Vec<ConversationTurnData>,
+        b_idx: usize,
+        branch: &BranchSpec,
+        samples_count: u64,
+        prompt_sampler: &mut IntegerRangeSampler,
+        mut output_sampler: Option<&mut IntegerRangeSampler>,
+        mut parent_first_prompt: Option<&mut IntegerRangeSampler>,
+        mut parent_first_output: Option<&mut IntegerRangeSampler>,
+        text_rng: &mut StdRng,
+    ) -> Result<(), DataError> {
+        let mut branch_first_prompt = branch.first_prompt_tokens.map(|avg| {
+            IntegerRangeSampler::new(
+                avg,
+                branch.first_prompt_tokens_stdev,
+                branch.first_prompt_tokens_min,
+                branch.first_prompt_tokens_max,
+                self.seed + 10 + b_idx as u64 * 2,
+            )
+        });
+        let mut branch_first_output = branch.first_output_tokens.map(|avg| {
+            IntegerRangeSampler::new(
+                avg,
+                branch.first_output_tokens_stdev,
+                branch.first_output_tokens_min,
+                branch.first_output_tokens_max,
+                self.seed + 11 + b_idx as u64 * 2,
+            )
+        });
+
+        for t in 0..branch.turns {
+            let parents = if t == 0 {
+                vec![ConversationParentRef {
+                    parent_node_id: format!("main_{}", branch.at_turn),
+                    history_context: HistoryContext::New,
+                }]
+            } else {
+                vec![ConversationParentRef {
+                    parent_node_id: format!("branch_{b_idx}_{}", t - 1),
+                    history_context: HistoryContext::Full,
+                }]
+            };
+
+            // Prefer branch-local first_* then inherit parent first_*.
+            let prompt_tokens = if t == 0 {
+                if let Some(s) = branch_first_prompt.as_mut() {
+                    s.sample()
+                } else if let Some(s) = parent_first_prompt.as_deref_mut() {
+                    s.sample()
+                } else {
+                    prompt_sampler.sample()
+                }
+            } else {
+                prompt_sampler.sample()
+            };
+
+            let output_tokens = if t == 0 {
+                if let Some(s) = branch_first_output.as_mut() {
+                    Some(s.sample())
+                } else if let Some(s) = parent_first_output.as_deref_mut() {
+                    Some(s.sample())
+                } else {
+                    output_sampler.as_mut().map(|s| s.sample())
+                }
+            } else {
+                output_sampler.as_mut().map(|s| s.sample())
+            };
+
+            let unique = format!("{} {samples_count} b{b_idx}_{t} ", self.iteration);
+            let text = create_prompt(&self.tokenizer, prompt_tokens as usize, &unique, text_rng)?;
+
+            let mut columns = Map::new();
+            columns.insert("text_column".into(), json!([text]));
+            columns.insert("prompt_tokens_count_column".into(), json!([prompt_tokens]));
+            if let Some(out) = output_tokens {
+                columns.insert("output_tokens_count_column".into(), json!([out]));
+            }
+
+            turns.push(ConversationTurnData {
+                node_id: format!("branch_{b_idx}_{t}"),
+                agent_id: branch.agent_id.clone(),
+                parents,
+                columns,
+                settings: None,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Port of Python `_SyntheticTextExamplesIterable._create_prompt`.
+fn create_prompt(
+    tokenizer: &HfTokenizer,
+    prompt_tokens_count: usize,
+    unique: &str,
+    rng: &mut StdRng,
+) -> Result<String, DataError> {
+    if prompt_tokens_count == 0 {
+        return Ok(String::new());
+    }
+    let avg_chars_per_token = 5usize;
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        let num_chars = prompt_tokens_count
+            .saturating_mul(avg_chars_per_token)
+            .saturating_mul(3)
+            .saturating_mul(attempts)
+            / 2;
+        let fill = faker_like_text(num_chars.max(5), rng);
+        let text = format!("{unique}{fill}");
+        if tokenizer.encode_len(&text)? >= prompt_tokens_count {
+            return Ok(tokenizer.trim_to_token_count(&text, prompt_tokens_count)?);
+        }
+        if attempts > 32 {
+            return Err(DataError::Message(format!(
+                "failed to generate {prompt_tokens_count}-token prompt after {attempts} attempts"
+            )));
+        }
+    }
+}
+
+fn sample_turn_tokens(
+    turn_index: usize,
+    main: &mut IntegerRangeSampler,
+    first: &mut Option<IntegerRangeSampler>,
+) -> Option<u64> {
+    if turn_index == 0 {
+        if let Some(s) = first.as_mut() {
+            return Some(s.sample());
+        }
+    }
+    Some(main.sample())
+}
+
+fn sample_turn_tokens_opt(
+    turn_index: usize,
+    main: Option<&mut IntegerRangeSampler>,
+    first: Option<&mut IntegerRangeSampler>,
+) -> Option<u64> {
+    if turn_index == 0 {
+        if let Some(s) = first {
+            return Some(s.sample());
+        }
+    }
+    main.map(|s| s.sample())
+}
+
+fn first_column_str(columns: &Map<String, Value>, key: &str) -> Option<String> {
+    columns.get(key).and_then(|v| {
+        v.as_array()
+            .and_then(|a| a.first())
+            .and_then(|x| x.as_str().map(|s| s.to_string()))
+            .or_else(|| v.as_str().map(|s| s.to_string()))
+    })
+}
+
+fn first_column_u64(columns: &Map<String, Value>, key: &str) -> Option<u64> {
+    columns.get(key).and_then(|v| {
+        v.as_array()
+            .and_then(|a| a.first())
+            .and_then(|x| x.as_u64())
+            .or_else(|| v.as_u64())
+    })
+}
+
+fn finalize_turns(
+    graph_data: &ConversationGraphData,
+) -> Result<Vec<(ConversationTurnData, GenerationRequest)>, DataError> {
+    let mut out = Vec::new();
+    for turn in &graph_data.turns {
+        let text = first_column_str(&turn.columns, "text_column")
+            .ok_or_else(|| DataError::Message(format!("turn {} missing text", turn.node_id)))?;
+        let prompt_tokens = first_column_u64(&turn.columns, "prompt_tokens_count_column")
+            .unwrap_or_else(|| text.split_whitespace().count() as u64);
+        let output_tokens = first_column_u64(&turn.columns, "output_tokens_count_column");
+        let mut request = GenerationRequest::new(text, prompt_tokens, output_tokens);
+        if let Some(prefix) = first_column_str(&turn.columns, "prefix_column") {
+            request.prefix = Some(prefix);
+        }
+        out.push((turn.clone(), request));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guidellm_config::BranchSpec;
+
+    #[test]
+    fn branch_validation() {
+        let cfg = SyntheticTextDataArgs {
+            prompt_tokens: 8,
+            prompt_tokens_stdev: None,
+            prompt_tokens_min: None,
+            prompt_tokens_max: None,
+            output_tokens: Some(4),
+            output_tokens_stdev: None,
+            output_tokens_min: None,
+            output_tokens_max: None,
+            first_prompt_tokens: None,
+            first_prompt_tokens_stdev: None,
+            first_prompt_tokens_min: None,
+            first_prompt_tokens_max: None,
+            first_output_tokens: None,
+            first_output_tokens_stdev: None,
+            first_output_tokens_min: None,
+            first_output_tokens_max: None,
+            delay: None,
+            delay_stdev: None,
+            delay_min: None,
+            delay_max: None,
+            turns: 10,
+            branches: vec![BranchSpec {
+                at_turn: 3,
+                turns: 4,
+                merge_after: 3,
+                agent_id: "worker".into(),
+                first_prompt_tokens: None,
+                first_prompt_tokens_stdev: None,
+                first_prompt_tokens_min: None,
+                first_prompt_tokens_max: None,
+                first_output_tokens: None,
+                first_output_tokens_stdev: None,
+                first_output_tokens_min: None,
+                first_output_tokens_max: None,
+            }],
+            tool_call_turns: vec![],
+            server_tool_call_turns: vec![],
+        };
+        assert!(cfg.validate().is_ok());
+        // merge at 3+3=6 < 10
+        let mut bad = cfg.clone();
+        bad.branches[0].merge_after = 8;
+        assert!(bad.validate().is_err());
+    }
+}

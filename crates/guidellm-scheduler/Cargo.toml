@@ -1,0 +1,19 @@
+[package]
+name = "guidellm-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tokio scheduler, constraints, and DAG execution for GuideLLM Rust"
+
+[dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+guidellm-backend = { workspace = true }
+guidellm-config = { workspace = true }
+guidellm-schemas = { workspace = true }
+indexmap = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }

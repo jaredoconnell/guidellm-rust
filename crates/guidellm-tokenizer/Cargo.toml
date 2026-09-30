@@ -1,0 +1,13 @@
+[package]
+name = "guidellm-tokenizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hugging Face tokenizer loading for GuideLLM Rust"
+
+[dependencies]
+hf-hub = { workspace = true }
+thiserror = { workspace = true }
+tokenizers = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }

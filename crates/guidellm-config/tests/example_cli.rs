@@ -1,0 +1,313 @@
+//! Parse the two prototype example CLI shapes end-to-end.
+
+use guidellm_config::{cli_field, cli_field_list, parse_overrides, BenchmarkScenario, ProfileArgs};
+use serde_json::{Map, Value};
+
+/// First example: synchronous + DAG branches + dual constraints.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn parse_sync_dag_example() {
+    let mut fields = Map::new();
+    let (k, v) = cli_field(
+        "backend",
+        "kind=openai_http,target=http://localhost:8000,request_format=/v1/chat/completions,validate_backend=false,model=Qwen/Qwen3-0.6B",
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field("tokenizer", "kind=huggingface_auto,model=Qwen/Qwen3-0.6B").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field("profile", "kind=synchronous").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list(
+        "constraints",
+        &[
+            "kind=max_requests,count=15".into(),
+            "kind=max_duration,seconds=20".into(),
+        ],
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list(
+        "data",
+        &[r#"{"kind":"synthetic_text","prompt_tokens":256,"output_tokens":128,"turns":10,"branches":[{"at_turn":3,"turns":4,"merge_after":3}]}"#.into()],
+    )
+    .unwrap();
+    fields.insert(k, v);
+
+    let scenario = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap();
+    scenario.spec.validate().unwrap();
+    match &scenario.spec.profile {
+        ProfileArgs::Synchronous { .. } => {}
+        _ => panic!("expected synchronous"),
+    }
+    match &scenario.spec.data[0] {
+        guidellm_config::DataArgs::SyntheticText(d) => {
+            assert_eq!(d.turns, 10);
+            assert_eq!(d.branches.len(), 1);
+            assert_eq!(d.branches[0].at_turn, 3);
+            assert_eq!(d.branches[0].merge_after, 3);
+        }
+    }
+}
+
+/// Second example: concurrent streams + constraint seconds list overrides.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn parse_concurrent_override_example() {
+    let mut fields = Map::new();
+    let (k, v) = cli_field(
+        "backend",
+        "kind=openai_http,target=http://localhost:8001,request_format=/v1/chat/completions,timeout=30,timeout_connect=10",
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field("profile", "kind=concurrent").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list(
+        "data",
+        &[r#"{"kind":"synthetic_text","prompt_tokens":1,"output_tokens":1}"#.into()],
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list("constraints", &["kind=max_duration".into()]).unwrap();
+    fields.insert(k, v);
+    fields.insert(
+        "tokenizer".into(),
+        serde_json::json!({"kind":"huggingface_auto","model":"gpt2"}),
+    );
+
+    let overrides = parse_overrides(&[
+        (
+            "profile.streams".into(),
+            "1,5,25,50,75,100,200,300,500,1000,2000,3000".into(),
+        ),
+        (
+            "constraints[0].seconds".into(),
+            "60,120,120,240,240,300,300,400,400,600,900,1200".into(),
+        ),
+    ])
+    .unwrap();
+    assert_eq!(overrides.len(), 12);
+
+    let scenario = BenchmarkScenario::merge_cli(None, fields, overrides).unwrap();
+    scenario.spec.validate().unwrap();
+    match &scenario.spec.profile {
+        ProfileArgs::Concurrent { streams, .. } => {
+            assert_eq!(streams.len(), 12);
+            assert_eq!(streams[0], 1);
+            assert_eq!(streams[11], 3000);
+        }
+        _ => panic!("expected concurrent"),
+    }
+    match &scenario.spec.constraints[0] {
+        guidellm_config::ConstraintArgs::MaxDuration {
+            seconds: Some(seconds),
+            ..
+        } => {
+            let list = seconds.as_list();
+            assert_eq!(list.len(), 12);
+            assert_eq!(list[0], 60.0);
+            assert_eq!(list[1], 120.0);
+            assert_eq!(list[11], 1200.0);
+        }
+        guidellm_config::ConstraintArgs::MaxDuration { seconds: None, .. } => {
+            panic!("expected max_duration.seconds from overrides");
+        }
+        _ => panic!("expected max_duration"),
+    }
+    let _ = Value::Null;
+}
+
+/// Bare max_duration without seconds/override must fail validation.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn bare_max_duration_without_override_fails() {
+    let mut fields = Map::new();
+    let (k, v) = cli_field(
+        "backend",
+        "kind=openai_http,target=http://localhost:8000,request_format=/v1/chat/completions",
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field("profile", "kind=synchronous").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list(
+        "data",
+        &[r#"{"kind":"synthetic_text","prompt_tokens":1,"output_tokens":1}"#.into()],
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list("constraints", &["kind=max_duration".into()]).unwrap();
+    fields.insert(k, v);
+    fields.insert(
+        "tokenizer".into(),
+        serde_json::json!({"kind":"huggingface_auto","model":"gpt2"}),
+    );
+
+    let err = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("max_duration.seconds is required"),
+        "unexpected error: {msg}"
+    );
+}
+
+fn base_fields() -> Map<String, Value> {
+    let mut fields = Map::new();
+    let (k, v) = cli_field(
+        "backend",
+        "kind=openai_http,target=http://localhost:8000,request_format=/v1/chat/completions",
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field("profile", "kind=synchronous").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list(
+        "data",
+        &[r#"{"kind":"synthetic_text","prompt_tokens":1,"output_tokens":1}"#.into()],
+    )
+    .unwrap();
+    fields.insert(k, v);
+    fields.insert(
+        "tokenizer".into(),
+        serde_json::json!({"kind":"huggingface_auto","model":"gpt2"}),
+    );
+    fields
+}
+
+/// New error / OSD constraint kinds parse with Python-matching defaults.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn parse_new_constraint_kinds_and_defaults() {
+    use guidellm_config::{ConstraintArgs, OverSaturationMode, StoppingScope};
+
+    let mut fields = base_fields();
+    let (k, v) = cli_field_list(
+        "constraints",
+        &[
+            "kind=max_errors,count=10,stopping_scope=all".into(),
+            "kind=max_error_rate,rate=0.05".into(),
+            "kind=max_global_error_rate,rate=0.1".into(),
+            "kind=over_saturation".into(),
+        ],
+    )
+    .unwrap();
+    fields.insert(k, v);
+
+    let scenario = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap();
+    scenario.spec.validate().unwrap();
+    assert_eq!(scenario.spec.constraints.len(), 4);
+
+    match &scenario.spec.constraints[0] {
+        ConstraintArgs::MaxErrors {
+            count: Some(c),
+            stopping_scope,
+        } => {
+            assert_eq!(c.at(0), 10);
+            assert_eq!(*stopping_scope, StoppingScope::All);
+        }
+        _ => panic!("expected max_errors"),
+    }
+    match &scenario.spec.constraints[1] {
+        ConstraintArgs::MaxErrorRate {
+            rate: Some(r),
+            window,
+            stopping_scope,
+        } => {
+            assert!((r.at(0) - 0.05).abs() < 1e-9);
+            assert_eq!(*window, 30);
+            assert_eq!(*stopping_scope, StoppingScope::Current);
+        }
+        _ => panic!("expected max_error_rate"),
+    }
+    match &scenario.spec.constraints[2] {
+        ConstraintArgs::MaxGlobalErrorRate {
+            rate: Some(r),
+            minimum,
+            ..
+        } => {
+            assert!((r.at(0) - 0.1).abs() < 1e-9);
+            assert_eq!(*minimum, 30);
+        }
+        _ => panic!("expected max_global_error_rate"),
+    }
+    match &scenario.spec.constraints[3] {
+        ConstraintArgs::OverSaturation {
+            mode,
+            min_seconds,
+            max_window_seconds,
+            moe_threshold,
+            ..
+        } => {
+            assert_eq!(*mode, OverSaturationMode::Enforce);
+            assert_eq!(*min_seconds, 30.0);
+            assert_eq!(*max_window_seconds, 120.0);
+            assert_eq!(*moe_threshold, 2.0);
+        }
+        _ => panic!("expected over_saturation"),
+    }
+}
+
+/// Invalid error rates (not in (0, 1)) fail validation.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn invalid_error_rate_fails_validation() {
+    let mut fields = base_fields();
+    let (k, v) = cli_field_list("constraints", &["kind=max_error_rate,rate=1.5".into()]).unwrap();
+    fields.insert(k, v);
+    let err = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap_err();
+    assert!(
+        err.to_string().contains("0 < rate < 1"),
+        "unexpected: {err}"
+    );
+}
+
+/// Override list merge works for max_errors.count and max_error_rate.rate.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn override_merges_error_constraint_lists() {
+    use guidellm_config::ConstraintArgs;
+
+    let mut fields = base_fields();
+    let (k, v) = cli_field("profile", "kind=concurrent").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list(
+        "constraints",
+        &["kind=max_errors".into(), "kind=max_error_rate".into()],
+    )
+    .unwrap();
+    fields.insert(k, v);
+
+    let overrides = parse_overrides(&[
+        ("profile.streams".into(), "1,2,3".into()),
+        ("constraints[0].count".into(), "5,10,15".into()),
+        ("constraints[1].rate".into(), "0.1,0.2,0.3".into()),
+    ])
+    .unwrap();
+
+    let scenario = BenchmarkScenario::merge_cli(None, fields, overrides).unwrap();
+    scenario.spec.validate().unwrap();
+
+    match &scenario.spec.constraints[0] {
+        ConstraintArgs::MaxErrors {
+            count: Some(count), ..
+        } => {
+            assert_eq!(count.as_list(), vec![5, 10, 15]);
+        }
+        _ => panic!("expected max_errors"),
+    }
+    match &scenario.spec.constraints[1] {
+        ConstraintArgs::MaxErrorRate {
+            rate: Some(rate), ..
+        } => {
+            assert_eq!(rate.as_list(), vec![0.1, 0.2, 0.3]);
+        }
+        _ => panic!("expected max_error_rate"),
+    }
+}

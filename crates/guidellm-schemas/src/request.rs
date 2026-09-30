@@ -1,0 +1,268 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+/// How much conversational context flows through a DAG edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryContext {
+    New,
+    Last,
+    #[default]
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnType {
+    #[default]
+    Standard,
+    ClientToolCall,
+    ToolResponseInjection,
+    ServerToolCall,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UsageMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_words: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_characters: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+}
+
+impl UsageMetrics {
+    pub fn from_text_tokens(tokens: u64) -> Self {
+        Self {
+            text_tokens: Some(tokens),
+            total_tokens: Some(tokens),
+            ..Default::default()
+        }
+    }
+
+    pub fn merge_prefer_other(&mut self, other: &UsageMetrics) {
+        if other.text_tokens.is_some() {
+            self.text_tokens = other.text_tokens;
+        }
+        if other.text_words.is_some() {
+            self.text_words = other.text_words;
+        }
+        if other.text_characters.is_some() {
+            self.text_characters = other.text_characters;
+        }
+        if other.total_tokens.is_some() {
+            self.total_tokens = other.total_tokens;
+        }
+        if other.cached_tokens.is_some() {
+            self.cached_tokens = other.cached_tokens;
+        }
+        if self.total_tokens.is_none() {
+            self.total_tokens = self.text_tokens;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GenerationRequestArguments {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationRequest {
+    #[serde(default = "new_request_id")]
+    pub request_id: String,
+    #[serde(default)]
+    pub turn_type: TurnType,
+    #[serde(default)]
+    pub arguments: GenerationRequestArguments,
+    #[serde(default)]
+    pub input_metrics: UsageMetrics,
+    #[serde(default)]
+    pub output_metrics: UsageMetrics,
+    /// User-facing prompt text for this turn (new content, not full history).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Optional system/prefix content for the first turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+}
+
+fn new_request_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+impl GenerationRequest {
+    pub fn new(text: impl Into<String>, prompt_tokens: u64, output_tokens: Option<u64>) -> Self {
+        Self {
+            request_id: new_request_id(),
+            turn_type: TurnType::Standard,
+            arguments: GenerationRequestArguments::default(),
+            input_metrics: UsageMetrics::from_text_tokens(prompt_tokens),
+            output_metrics: output_tokens
+                .map(UsageMetrics::from_text_tokens)
+                .unwrap_or_default(),
+            text: Some(text.into()),
+            prefix: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RequestSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_timestamp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requeue_delay: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RequestTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targeted_start: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dequeued: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_start: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_start: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_request_iteration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_iteration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_output_token_iteration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_token_iteration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request_iteration: Option<f64>,
+    #[serde(default)]
+    pub request_iterations: u64,
+    #[serde(default)]
+    pub token_iterations: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_end: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve_end: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalized: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestStatus {
+    #[default]
+    Pending,
+    Queued,
+    InProgress,
+    Completed,
+    Errored,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestInfo {
+    #[serde(default = "new_request_id")]
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub history_len: u64,
+    #[serde(default)]
+    pub turn_index: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub parent_node_ids: Vec<String>,
+    #[serde(default)]
+    pub status: RequestStatus,
+    /// Python uses an int worker rank; keep -1 for single-process Rust.
+    #[serde(default = "default_scheduler_node_id")]
+    pub scheduler_node_id: i64,
+    #[serde(default = "default_scheduler_process_id")]
+    pub scheduler_process_id: i64,
+    #[serde(default = "default_scheduler_start_time")]
+    pub scheduler_start_time: f64,
+    #[serde(default)]
+    pub timings: RequestTimings,
+    #[serde(default)]
+    pub settings: RequestSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceback: Option<String>,
+    /// Filled before serialize to match Python computed fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<f64>,
+}
+
+fn default_scheduler_node_id() -> i64 {
+    -1
+}
+fn default_scheduler_process_id() -> i64 {
+    0
+}
+fn default_scheduler_start_time() -> f64 {
+    -1.0
+}
+
+impl Default for RequestInfo {
+    fn default() -> Self {
+        Self {
+            request_id: new_request_id(),
+            conversation_id: None,
+            history_len: 0,
+            turn_index: 0,
+            node_id: None,
+            agent_id: None,
+            parent_node_ids: Vec::new(),
+            status: RequestStatus::Pending,
+            scheduler_node_id: -1,
+            scheduler_process_id: 0,
+            scheduler_start_time: -1.0,
+            timings: RequestTimings::default(),
+            settings: RequestSettings::default(),
+            error: None,
+            traceback: None,
+            started_at: None,
+            completed_at: None,
+        }
+    }
+}
+
+impl RequestInfo {
+    pub fn new_for_node(node_id: impl Into<String>) -> Self {
+        let node_id = node_id.into();
+        Self {
+            node_id: Some(node_id),
+            ..Default::default()
+        }
+    }
+}

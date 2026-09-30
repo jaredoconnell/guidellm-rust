@@ -1,0 +1,412 @@
+//! Scheduler stop constraints (request count, duration, errors, over-saturation).
+
+mod error;
+mod saturation;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use guidellm_config::{
+    constraint_value_f64, constraint_value_u64, ConstraintArgs, OverSaturationMode, StoppingScope,
+};
+use guidellm_schemas::RequestInfo;
+
+pub use error::{MaxErrorRateConstraint, MaxErrorsConstraint, MaxGlobalErrorRateConstraint};
+pub use saturation::OverSaturationConstraint;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulerAction {
+    Continue,
+    StopQueuing,
+    StopAll,
+}
+
+/// Result of evaluating a constraint hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstraintUpdate {
+    pub action: SchedulerAction,
+    pub stopping_scope: StoppingScope,
+}
+
+impl ConstraintUpdate {
+    pub fn continue_() -> Self {
+        Self {
+            action: SchedulerAction::Continue,
+            stopping_scope: StoppingScope::Current,
+        }
+    }
+
+    pub fn stop(action: SchedulerAction, stopping_scope: StoppingScope) -> Self {
+        Self {
+            action,
+            stopping_scope,
+        }
+    }
+}
+
+/// Context passed when a request node is claimed / started.
+#[derive(Debug, Clone, Copy)]
+pub struct ConstraintStartCtx {
+    /// In-flight requests currently being processed (including this one).
+    pub concurrent_requests: u64,
+    /// Seconds since the strategy started.
+    pub elapsed_secs: f64,
+}
+
+pub trait Constraint: Send + Sync {
+    fn on_created(&self, ctx: &ConstraintStartCtx) -> ConstraintUpdate;
+    fn on_processed(&self, info: &RequestInfo) -> ConstraintUpdate;
+    fn evaluate_time(&self) -> ConstraintUpdate;
+}
+
+pub struct MaxRequestsConstraint {
+    limit: u64,
+    created: AtomicU64,
+    processed: AtomicU64,
+    stopping_scope: StoppingScope,
+}
+
+impl MaxRequestsConstraint {
+    pub fn new(limit: u64, stopping_scope: StoppingScope) -> Self {
+        Self {
+            limit,
+            created: AtomicU64::new(0),
+            processed: AtomicU64::new(0),
+            stopping_scope,
+        }
+    }
+}
+
+impl Constraint for MaxRequestsConstraint {
+    fn on_created(&self, _ctx: &ConstraintStartCtx) -> ConstraintUpdate {
+        let n = self.created.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= self.limit {
+            ConstraintUpdate::stop(SchedulerAction::StopQueuing, self.stopping_scope)
+        } else {
+            ConstraintUpdate::continue_()
+        }
+    }
+
+    fn on_processed(&self, _info: &RequestInfo) -> ConstraintUpdate {
+        let n = self.processed.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= self.limit {
+            ConstraintUpdate::stop(SchedulerAction::StopAll, self.stopping_scope)
+        } else {
+            ConstraintUpdate::continue_()
+        }
+    }
+
+    fn evaluate_time(&self) -> ConstraintUpdate {
+        ConstraintUpdate::continue_()
+    }
+}
+
+pub struct MaxDurationConstraint {
+    seconds: f64,
+    start: Instant,
+    stopping_scope: StoppingScope,
+}
+
+impl MaxDurationConstraint {
+    pub fn new(seconds: f64, stopping_scope: StoppingScope) -> Self {
+        Self {
+            seconds,
+            start: Instant::now(),
+            stopping_scope,
+        }
+    }
+}
+
+impl Constraint for MaxDurationConstraint {
+    fn on_created(&self, _ctx: &ConstraintStartCtx) -> ConstraintUpdate {
+        self.evaluate_time()
+    }
+
+    fn on_processed(&self, _info: &RequestInfo) -> ConstraintUpdate {
+        self.evaluate_time()
+    }
+
+    fn evaluate_time(&self) -> ConstraintUpdate {
+        // `seconds <= 0` means no duration limit (used by override sweeps).
+        if self.seconds <= 0.0 {
+            return ConstraintUpdate::continue_();
+        }
+        if self.start.elapsed().as_secs_f64() >= self.seconds {
+            ConstraintUpdate::stop(SchedulerAction::StopAll, self.stopping_scope)
+        } else {
+            ConstraintUpdate::continue_()
+        }
+    }
+}
+
+pub struct CompositeConstraint {
+    inner: Vec<Arc<dyn Constraint>>,
+    /// Sticky: once any stop with scope All fires, remember it for the strategy result.
+    stop_scope_all: std::sync::atomic::AtomicBool,
+}
+
+impl CompositeConstraint {
+    pub fn from_args(args: &[ConstraintArgs], strategy_index: usize) -> Self {
+        let mut inner: Vec<Arc<dyn Constraint>> = Vec::new();
+        for c in args {
+            match c {
+                ConstraintArgs::MaxRequests {
+                    count: Some(count),
+                    stopping_scope,
+                } => {
+                    let limit = constraint_value_u64(count, strategy_index);
+                    // count == 0 would stop immediately; skip as "unset".
+                    if limit > 0 {
+                        inner.push(Arc::new(MaxRequestsConstraint::new(limit, *stopping_scope)));
+                    }
+                }
+                ConstraintArgs::MaxDuration {
+                    seconds: Some(seconds),
+                    stopping_scope,
+                } => {
+                    let secs = constraint_value_f64(seconds, strategy_index);
+                    inner.push(Arc::new(MaxDurationConstraint::new(secs, *stopping_scope)));
+                }
+                ConstraintArgs::MaxErrors {
+                    count: Some(count),
+                    stopping_scope,
+                } => {
+                    let limit = constraint_value_u64(count, strategy_index);
+                    if limit > 0 {
+                        inner.push(Arc::new(MaxErrorsConstraint::new(limit, *stopping_scope)));
+                    }
+                }
+                ConstraintArgs::MaxErrorRate {
+                    rate: Some(rate),
+                    window,
+                    stopping_scope,
+                } => {
+                    let r = constraint_value_f64(rate, strategy_index);
+                    inner.push(Arc::new(MaxErrorRateConstraint::new(
+                        r,
+                        *window,
+                        *stopping_scope,
+                    )));
+                }
+                ConstraintArgs::MaxGlobalErrorRate {
+                    rate: Some(rate),
+                    minimum,
+                    stopping_scope,
+                } => {
+                    let r = constraint_value_f64(rate, strategy_index);
+                    inner.push(Arc::new(MaxGlobalErrorRateConstraint::new(
+                        r,
+                        *minimum,
+                        *stopping_scope,
+                    )));
+                }
+                ConstraintArgs::OverSaturation {
+                    mode,
+                    min_seconds,
+                    max_window_seconds,
+                    moe_threshold,
+                    minimum_ttft,
+                    maximum_window_ratio,
+                    minimum_window_size,
+                    confidence,
+                    stopping_scope,
+                } => {
+                    let enforce = matches!(mode, OverSaturationMode::Enforce);
+                    inner.push(Arc::new(OverSaturationConstraint::new(
+                        *min_seconds,
+                        *minimum_ttft,
+                        *max_window_seconds,
+                        *moe_threshold,
+                        *maximum_window_ratio,
+                        *minimum_window_size,
+                        *confidence,
+                        enforce,
+                        *stopping_scope,
+                    )));
+                }
+                ConstraintArgs::MaxRequests { count: None, .. }
+                | ConstraintArgs::MaxDuration { seconds: None, .. }
+                | ConstraintArgs::MaxErrors { count: None, .. }
+                | ConstraintArgs::MaxErrorRate { rate: None, .. }
+                | ConstraintArgs::MaxGlobalErrorRate { rate: None, .. } => {
+                    // Validated earlier when building the scenario.
+                }
+            }
+        }
+        Self {
+            inner,
+            stop_scope_all: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn combine(actions: impl IntoIterator<Item = ConstraintUpdate>) -> ConstraintUpdate {
+        let mut stop_all = false;
+        let mut stop_queue = false;
+        let mut scope_all = false;
+        for u in actions {
+            match u.action {
+                SchedulerAction::StopAll => {
+                    stop_all = true;
+                    if u.stopping_scope == StoppingScope::All {
+                        scope_all = true;
+                    }
+                }
+                SchedulerAction::StopQueuing => {
+                    stop_queue = true;
+                    if u.stopping_scope == StoppingScope::All {
+                        scope_all = true;
+                    }
+                }
+                SchedulerAction::Continue => {}
+            }
+        }
+        let action = if stop_all {
+            SchedulerAction::StopAll
+        } else if stop_queue {
+            SchedulerAction::StopQueuing
+        } else {
+            SchedulerAction::Continue
+        };
+        let stopping_scope = if scope_all {
+            StoppingScope::All
+        } else {
+            StoppingScope::Current
+        };
+        ConstraintUpdate {
+            action,
+            stopping_scope,
+        }
+    }
+
+    fn record_scope(&self, update: ConstraintUpdate) -> ConstraintUpdate {
+        if update.action != SchedulerAction::Continue && update.stopping_scope == StoppingScope::All
+        {
+            self.stop_scope_all.store(true, Ordering::SeqCst);
+        }
+        update
+    }
+
+    /// True if any stop with `stopping_scope=all` has fired this strategy.
+    pub fn triggered_stop_all_scope(&self) -> bool {
+        self.stop_scope_all.load(Ordering::SeqCst)
+    }
+
+    pub fn on_created(&self, ctx: &ConstraintStartCtx) -> ConstraintUpdate {
+        self.record_scope(Self::combine(self.inner.iter().map(|c| c.on_created(ctx))))
+    }
+
+    pub fn on_processed(&self, info: &RequestInfo) -> ConstraintUpdate {
+        self.record_scope(Self::combine(
+            self.inner.iter().map(|c| c.on_processed(info)),
+        ))
+    }
+
+    pub fn evaluate_time(&self) -> ConstraintUpdate {
+        self.record_scope(Self::combine(self.inner.iter().map(|c| c.evaluate_time())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guidellm_schemas::RequestStatus;
+
+    /// Override sweeps use seconds=0 to mean "no duration limit".
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn zero_seconds_means_no_duration_limit() {
+        let c = MaxDurationConstraint::new(0.0, StoppingScope::Current);
+        assert_eq!(c.evaluate_time().action, SchedulerAction::Continue);
+        assert_eq!(
+            c.on_created(&ConstraintStartCtx {
+                concurrent_requests: 1,
+                elapsed_secs: 100.0,
+            })
+            .action,
+            SchedulerAction::Continue
+        );
+    }
+
+    /// max_errors stops after the configured absolute error count.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_errors_stops_at_limit() {
+        let c = MaxErrorsConstraint::new(2, StoppingScope::All);
+        let info = RequestInfo {
+            status: RequestStatus::Errored,
+            ..Default::default()
+        };
+        assert_eq!(c.on_processed(&info).action, SchedulerAction::Continue);
+        let u = c.on_processed(&info);
+        assert_eq!(u.action, SchedulerAction::StopAll);
+        assert_eq!(u.stopping_scope, StoppingScope::All);
+    }
+
+    /// Sliding-window error rate enforces only after the window is full.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_error_rate_requires_full_window() {
+        let c = MaxErrorRateConstraint::new(0.5, 4, StoppingScope::Current);
+        let err = RequestInfo {
+            status: RequestStatus::Errored,
+            ..Default::default()
+        };
+        let ok = RequestInfo {
+            status: RequestStatus::Completed,
+            ..Default::default()
+        };
+
+        // 2 errors in first 3 → not yet at window size
+        assert_eq!(c.on_processed(&err).action, SchedulerAction::Continue);
+        assert_eq!(c.on_processed(&err).action, SchedulerAction::Continue);
+        assert_eq!(c.on_processed(&ok).action, SchedulerAction::Continue);
+        // 4th fills window with 2/4 = 0.5 → stop
+        let u = c.on_processed(&ok);
+        assert_eq!(u.action, SchedulerAction::StopAll);
+    }
+
+    /// Global error rate waits for the minimum processed count.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_global_error_rate_respects_minimum() {
+        let c = MaxGlobalErrorRateConstraint::new(0.5, 3, StoppingScope::Current);
+        let err = RequestInfo {
+            status: RequestStatus::Errored,
+            ..Default::default()
+        };
+        let ok = RequestInfo {
+            status: RequestStatus::Completed,
+            ..Default::default()
+        };
+
+        assert_eq!(c.on_processed(&err).action, SchedulerAction::Continue); // 1/1 but min=3
+        assert_eq!(c.on_processed(&err).action, SchedulerAction::Continue); // 2/2
+        let u = c.on_processed(&ok); // 2/3 >= 0.5 and min met
+        assert_eq!(u.action, SchedulerAction::StopAll);
+    }
+
+    /// Composite sticky-records stopping_scope=all when any stop fires with All.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn composite_records_stopping_scope_all() {
+        let args = [ConstraintArgs::MaxErrors {
+            count: Some(guidellm_config::ConstraintValue::Scalar(1)),
+            stopping_scope: StoppingScope::All,
+        }];
+        let composite = CompositeConstraint::from_args(&args, 0);
+        let info = RequestInfo {
+            status: RequestStatus::Errored,
+            ..Default::default()
+        };
+        let u = composite.on_processed(&info);
+        assert_eq!(u.action, SchedulerAction::StopAll);
+        assert_eq!(u.stopping_scope, StoppingScope::All);
+        assert!(composite.triggered_stop_all_scope());
+    }
+}

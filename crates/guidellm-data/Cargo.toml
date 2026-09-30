@@ -1,0 +1,21 @@
+[package]
+name = "guidellm-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Synthetic text and conversation graph data for GuideLLM Rust"
+
+[dependencies]
+guidellm-config = { workspace = true }
+guidellm-schemas = { workspace = true }
+guidellm-tokenizer = { workspace = true }
+rand = { workspace = true }
+rand_distr = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

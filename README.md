@@ -1,0 +1,70 @@
+# GuideLLM Rust
+
+Agent/contributor constraints: see [`AGENTS.md`](AGENTS.md).
+
+High-performance Rust reimplementation of [GuideLLM](https://github.com/vllm-project/guidellm) benchmarking for OpenAI-compatible inference servers.
+
+## Status
+
+Prototype focused on:
+
+- `guidellm run` / `guidellm export`
+- Backends: `openai_http` (`/v1/chat/completions`, `/v1/completions`)
+- Profiles: `synchronous`, `concurrent`
+- Constraints: `max_requests`, `max_duration`, `max_errors`, `max_error_rate`, `max_global_error_rate`, `over_saturation`
+- Data: `synthetic_text` conversation DAGs (including branches)
+- Outputs: JSON and YAML (Python schema v2 compatible)
+- Cancel-safe streaming token accounting via vLLM `continuous_usage_stats`
+
+## Build
+
+```bash
+cargo build --release -p guidellm-cli
+```
+
+Binary: `target/release/guidellm`
+
+## Example
+
+```bash
+./target/release/guidellm run \
+  --backend "kind=openai_http,target=http://localhost:8000,request_format=/v1/chat/completions,validate_backend=false,model=Qwen/Qwen3-0.6B" \
+  --tokenizer "kind=huggingface_auto,model=Qwen/Qwen3-0.6B" \
+  --profile "kind=synchronous" \
+  --constraint "kind=max_requests,count=15" \
+  --constraint "kind=max_duration,seconds=20" \
+  --data '{"kind":"synthetic_text","prompt_tokens":256,"output_tokens":128,"turns":10,"branches":[{"at_turn":3,"turns":4,"merge_after":3}]}'
+```
+
+Logs use the `RUST_LOG` / `tracing` filter (default `info`). During a run, status lines are emitted about once per second at **info** level with cumulative and recent-window **req/s**, **out tok/s**, and **in tok/s**.
+
+### Console output (Python comparison)
+
+By default `run` writes **console + json**. Tables use the same titles as Python GuideLLM:
+
+- `Run Summary Info`
+- `Request Token Statistics (Completed Requests)`
+- `Request Latency Statistics (Completed Requests)`
+- `Server Throughput Statistics (All Requests)`
+
+Re-print a saved report (Python or Rust JSON/YAML):
+
+```bash
+./target/release/guidellm export benchmarks.json
+# or explicitly:
+./target/release/guidellm export benchmarks.json --output kind=console
+```
+
+## Workspace crates
+
+| Crate | Role |
+|---|---|
+| `guidellm-cli` | Binary entrypoint |
+| `guidellm-config` | ArgString, scenarios, overrides |
+| `guidellm-schemas` | Requests, graphs, metrics |
+| `guidellm-tokenizer` | Hugging Face `tokenizers` + `hf-hub` |
+| `guidellm-data` | Synthetic DAG generation |
+| `guidellm-backend` | OpenAI HTTP + SSE |
+| `guidellm-scheduler` | Tokio sync/concurrent + DAG exec |
+| `guidellm-benchmark` | Orchestration |
+| `guidellm-report` | Shared JSON/YAML IO |

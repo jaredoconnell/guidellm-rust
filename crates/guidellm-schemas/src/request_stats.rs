@@ -1,0 +1,206 @@
+//! Per-request stats matching Python `GenerativeRequestStats` JSON shape.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{GenerationResponse, RequestInfo, RequestResult, RequestStatus, UsageMetrics};
+
+/// One request's stats as written under `benchmark.requests.{successful,errored,incomplete}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerativeRequestStats {
+    #[serde(rename = "type_")]
+    pub type_: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
+    /// JSON string of backend arguments (`{"method", "stream", "body", ...}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<serde_json::Value>,
+    pub info: RequestInfo,
+    pub input_metrics: UsageMetrics,
+    pub output_metrics: UsageMetrics,
+    // Computed fields (Python @computed_field) — stored so JSON matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_start_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_end_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_latency: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_first_token_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_per_output_token_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inter_token_latency_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_first_output_token_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iter_tokens_per_iteration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens_per_iteration: Option<f64>,
+}
+
+/// Status-bucketed request samples, matching Python `benchmark.requests`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BenchmarkRequests {
+    #[serde(default)]
+    pub successful: Vec<GenerativeRequestStats>,
+    #[serde(default)]
+    pub errored: Vec<GenerativeRequestStats>,
+    #[serde(default)]
+    pub incomplete: Vec<GenerativeRequestStats>,
+    /// Python writes `null` for the combined bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<()>,
+}
+
+impl GenerativeRequestStats {
+    pub fn from_result(result: &RequestResult, prefer_response_metrics: bool) -> Self {
+        let completed = result.info.status == RequestStatus::Completed;
+        let (input, output) = match &result.response {
+            Some(resp) => resp.compile_stats(
+                &result.request,
+                prefer_response_metrics,
+                completed,
+                result.info.timings.token_iterations,
+            ),
+            None => {
+                if completed {
+                    (
+                        result.request.input_metrics.clone(),
+                        result.request.output_metrics.clone(),
+                    )
+                } else {
+                    (
+                        result.request.input_metrics.clone(),
+                        UsageMetrics::default(),
+                    )
+                }
+            }
+        };
+
+        let mut info = result.info.clone();
+        // Python serializes these computed fields on RequestInfo.
+        info.started_at = info.timings.request_start.or(info.timings.resolve_start);
+        info.completed_at = info.timings.request_end.or(info.timings.resolve_end);
+
+        let prompt_tokens = input.total_tokens.or(input.text_tokens);
+        let output_tokens = output.total_tokens.or(output.text_tokens).or_else(|| {
+            let n = result.info.timings.token_iterations;
+            if n > 0 {
+                Some(n)
+            } else {
+                None
+            }
+        });
+        let total_tokens = match (prompt_tokens, output_tokens) {
+            (None, None) => None,
+            (p, o) => Some(p.unwrap_or(0) + o.unwrap_or(0)),
+        };
+
+        let start = result.info.timings.request_start;
+        let end = result.info.timings.request_end;
+        let request_latency = match (start, end) {
+            (Some(s), Some(e)) => Some(e - s),
+            _ => None,
+        };
+        let request_start_time = start.or(result.info.timings.resolve_start);
+        let request_end_time = end.or(result.info.timings.resolve_end);
+
+        let first_token = result.info.timings.first_token_iteration;
+        let last_token = result.info.timings.last_token_iteration;
+        let first_output = result
+            .info
+            .timings
+            .first_output_token_iteration
+            .or(first_token);
+        let token_iterations = result.info.timings.token_iterations;
+
+        let time_to_first_token_ms = match (first_token, start) {
+            (Some(f), Some(s)) => Some(1000.0 * (f - s)),
+            _ => None,
+        };
+        let time_to_first_output_token_ms = match (first_output, start) {
+            (Some(f), Some(s)) => Some(1000.0 * (f - s)),
+            _ => None,
+        };
+        let time_per_output_token_ms = match (start, last_token.or(request_end_time), output_tokens)
+        {
+            (Some(s), Some(last), Some(out)) if out > 0 => Some(1000.0 * (last - s) / out as f64),
+            _ => None,
+        };
+        let inter_token_latency_ms = match (first_token, last_token, output_tokens) {
+            (Some(f), Some(l), Some(out)) if out > 1 => Some(1000.0 * (l - f) / (out - 1) as f64),
+            _ => None,
+        };
+        let tokens_per_second = match (request_latency, total_tokens) {
+            (Some(lat), Some(tok)) if lat > 0.0 => Some(tok as f64 / lat),
+            _ => None,
+        };
+        let output_tokens_per_second = match (request_latency, output_tokens) {
+            (Some(lat), Some(tok)) if lat > 0.0 => Some(tok as f64 / lat),
+            _ => None,
+        };
+        let iter_tokens_per_iteration = match (output_tokens, token_iterations) {
+            (Some(out), iters) if out > 1 && iters > 1 => {
+                Some((out - 1) as f64 / (iters - 1) as f64)
+            }
+            _ => None,
+        };
+        let output_tokens_per_iteration = match (output_tokens, token_iterations) {
+            (Some(out), iters) if iters >= 1 => Some(out as f64 / iters as f64),
+            _ => None,
+        };
+
+        let response_id = result
+            .response
+            .as_ref()
+            .and_then(|r: &GenerationResponse| r.response_id.clone())
+            .or_else(|| result.response.as_ref().and_then(|r| r.request_id.clone()));
+
+        Self {
+            type_: "generative_request_stats".into(),
+            request_id: result.request.request_id.clone(),
+            response_id,
+            request_args: result.request_args.clone().or_else(|| {
+                // Fallback: serialize stored request arguments if backend didn't set args.
+                serde_json::to_string(&result.request.arguments).ok()
+            }),
+            output: result.response.as_ref().and_then(|r| r.text.clone()),
+            reasoning_output: None,
+            tool_calls: None,
+            info,
+            input_metrics: input,
+            output_metrics: output,
+            request_start_time,
+            request_end_time,
+            request_latency,
+            prompt_tokens,
+            output_tokens,
+            total_tokens,
+            time_to_first_token_ms,
+            time_per_output_token_ms,
+            inter_token_latency_ms,
+            tokens_per_second,
+            output_tokens_per_second,
+            time_to_first_output_token_ms,
+            iter_tokens_per_iteration,
+            output_tokens_per_iteration,
+        }
+    }
+}
