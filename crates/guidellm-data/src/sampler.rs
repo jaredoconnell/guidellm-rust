@@ -359,3 +359,24 @@ pub fn faker_like_text(max_nb_chars: usize, rng: &mut StdRng) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Same seed repeats; zero stdev is constant; clamps apply.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn sampler_seed_constant_and_clamp() {
+        let mut a = IntegerRangeSampler::new(8, Some(0), None, None, 7);
+        let mut b = IntegerRangeSampler::new(8, Some(0), None, None, 7);
+        let seq_a: Vec<_> = (0..4).map(|_| a.sample()).collect();
+        let seq_b: Vec<_> = (0..4).map(|_| b.sample()).collect();
+        assert_eq!(seq_a, seq_b);
+        assert!(seq_a.iter().all(|v| *v == 8));
+
+        let mut clamped = IntegerRangeSampler::new(100, Some(0), Some(3), Some(5), 1);
+        assert_eq!(clamped.sample(), 5);
+    }
+}

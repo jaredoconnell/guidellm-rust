@@ -390,6 +390,28 @@ mod tests {
         assert_eq!(u.action, SchedulerAction::StopAll);
     }
 
+    /// Creating the limit stops queuing; processing the limit stops the run.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_requests_create_then_process() {
+        let c = MaxRequestsConstraint::new(2, StoppingScope::Current);
+        let ctx = ConstraintStartCtx {
+            concurrent_requests: 0,
+            elapsed_secs: 0.0,
+        };
+        assert_eq!(c.on_created(&ctx).action, SchedulerAction::Continue);
+        assert_eq!(c.on_created(&ctx).action, SchedulerAction::StopQueuing);
+        assert_eq!(
+            c.on_processed(&RequestInfo::default()).action,
+            SchedulerAction::Continue
+        );
+        assert_eq!(
+            c.on_processed(&RequestInfo::default()).action,
+            SchedulerAction::StopAll
+        );
+    }
+
     /// Composite sticky-records stopping_scope=all when any stop fires with All.
     ///
     /// ## WRITTEN BY AI ##

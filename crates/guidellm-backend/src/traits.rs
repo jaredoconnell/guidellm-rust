@@ -33,6 +33,13 @@ pub trait Backend: Send + Sync {
     async fn validate(&self) -> Result<(), BackendError>;
     fn default_model(&self) -> Option<String>;
 
+    /// Best-effort model id when the CLI omitted `model=`.
+    ///
+    /// The default returns [`Self::default_model`]. HTTP backends may query `/v1/models`.
+    async fn discover_model(&self) -> Result<Option<String>, BackendError> {
+        Ok(self.default_model())
+    }
+
     /// Resolve one generation request with optional conversation history.
     /// On cancel, still returns Ok with partial response when possible and
     /// `info.status == Cancelled`.

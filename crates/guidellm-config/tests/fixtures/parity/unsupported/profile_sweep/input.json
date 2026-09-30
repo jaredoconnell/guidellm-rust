@@ -1,0 +1,6 @@
+{
+  "backend": "kind=openai_http,target=http://localhost:8000",
+  "profile": "kind=sweep",
+  "data": ["kind=synthetic_text,prompt_tokens=8"],
+  "outputs": ["kind=console"]
+}

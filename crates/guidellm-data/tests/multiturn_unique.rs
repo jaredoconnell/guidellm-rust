@@ -1,5 +1,7 @@
 //! Multiturn synthetic prompts must differ across turns.
 
+use std::sync::Arc;
+
 use guidellm_config::SyntheticTextDataArgs;
 use guidellm_data::SyntheticTextGenerator;
 use guidellm_tokenizer::HfTokenizer;
@@ -46,7 +48,7 @@ async fn multiturn_prompts_are_not_identical() {
         server_tool_call_turns: vec![],
     };
 
-    let mut gen = SyntheticTextGenerator::new(cfg, tokenizer, 42).unwrap();
+    let mut gen = SyntheticTextGenerator::new(cfg, Arc::new(tokenizer), 42).unwrap();
     let graph = gen.next_graph().unwrap();
     let texts: Vec<String> = graph
         .nodes

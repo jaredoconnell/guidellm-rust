@@ -1,0 +1,6 @@
+{
+  "backend": "kind=openai_http,target=http://localhost:8000",
+  "profile": "kind=replay",
+  "data": ["kind=trace_synthetic"],
+  "outputs": ["kind=console"]
+}

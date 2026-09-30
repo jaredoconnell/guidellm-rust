@@ -1,0 +1,68 @@
+{
+  "metadata": {
+    "labels": {}
+  },
+  "spec": {
+    "backend": {
+      "follow_redirects": true,
+      "http2": true,
+      "kind": "openai_http",
+      "model": "Qwen/Qwen3-0.6B",
+      "request_format": "/v1/chat/completions",
+      "stream": true,
+      "target": "http://localhost:8000",
+      "timeout_connect": 10.0,
+      "validate_backend": false,
+      "verify": false
+    },
+    "constraints": [
+      {
+        "count": 15,
+        "kind": "max_requests",
+        "stopping_scope": "current"
+      },
+      {
+        "kind": "max_duration",
+        "seconds": 20.0,
+        "stopping_scope": "current"
+      }
+    ],
+    "data": [
+      {
+        "branches": [
+          {
+            "agent_id": "worker",
+            "at_turn": 3,
+            "merge_after": 3,
+            "turns": 4
+          }
+        ],
+        "kind": "synthetic_text",
+        "output_tokens": 128,
+        "prompt_tokens": 256,
+        "turns": 10
+      }
+    ],
+    "metrics": {
+      "kind": "generative",
+      "prefer_response_metrics": true,
+      "sample_size": null
+    },
+    "outputs": [
+      {
+        "kind": "console"
+      }
+    ],
+    "profile": {
+      "cooldown": null,
+      "kind": "synchronous",
+      "rampup_duration": null,
+      "warmup": null
+    },
+    "seed": 42,
+    "tokenizer": {
+      "kind": "huggingface_auto",
+      "model": "Qwen/Qwen3-0.6B"
+    }
+  }
+}

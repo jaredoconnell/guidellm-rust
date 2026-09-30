@@ -342,6 +342,38 @@ mod tests {
         assert_eq!(v["prompt_tokens"], 256);
     }
 
+    /// Hyphenated keys become snake_case; invalid pairs can be skipped.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn normalize_keys_and_skip_invalid() {
+        let mut v = parse_arguments("request-format=/v1/chat/completions").unwrap();
+        normalize_keys(&mut v);
+        assert_eq!(v["request_format"], "/v1/chat/completions");
+        let parser = ArgStringParser {
+            skip_invalid: true,
+            ..Default::default()
+        };
+        let m = parser.decode("kind=openai_http,,target=http://x").unwrap();
+        assert_eq!(m["kind"], "openai_http");
+        assert_eq!(m["target"], "http://x");
+    }
+
+    /// Overwrite is rejected unless the parser allows it.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn overwrite_rejected() {
+        let err = loads("a=1,a=2").unwrap_err();
+        assert!(err.to_string().contains("overwrite"));
+        let parser = ArgStringParser {
+            allow_overwrite: true,
+            ..Default::default()
+        };
+        let m = parser.decode("a=1,a=2").unwrap();
+        assert_eq!(m["a"], 2);
+    }
+
     #[test]
     fn set_override_path() {
         let mut obj = Map::new();

@@ -1,12 +1,33 @@
 //! Hugging Face `huggingface_auto` tokenizer via `hf-hub` + `tokenizers`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hf_hub::api::tokio::ApiBuilder;
 use thiserror::Error;
-use tokenizers::Tokenizer;
+use tokenizers::Tokenizer as HfModel;
 use tracing::info;
+
+/// Encode/decode surface used by synthetic data and benchmarks.
+///
+/// Production uses [`HfTokenizer`]. Tests can supply any implementor.
+pub trait Tokenizer: Send + Sync {
+    fn model(&self) -> &str;
+    fn encode_len(&self, text: &str) -> Result<usize, TokenizerError>;
+    fn encode_ids(&self, text: &str) -> Result<Vec<u32>, TokenizerError>;
+    fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError>;
+    fn trim_to_token_count(
+        &self,
+        text: &str,
+        target_tokens: usize,
+    ) -> Result<String, TokenizerError>;
+    fn make_text_with_token_count(
+        &self,
+        target_tokens: usize,
+        unique: &str,
+        fill: &str,
+    ) -> Result<String, TokenizerError>;
+}
 
 #[derive(Debug, Error)]
 pub enum TokenizerError {
@@ -20,7 +41,7 @@ pub enum TokenizerError {
 
 #[derive(Clone)]
 pub struct HfTokenizer {
-    inner: Arc<Tokenizer>,
+    inner: Arc<HfModel>,
     model: String,
 }
 
@@ -40,7 +61,17 @@ impl HfTokenizer {
             .await
             .map_err(|e| TokenizerError::Hub(e.to_string()))?;
         let tokenizer =
-            Tokenizer::from_file(&path).map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
+            HfModel::from_file(&path).map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
+        Ok(Self {
+            inner: Arc::new(tokenizer),
+            model: model.to_string(),
+        })
+    }
+
+    /// Load a local `tokenizer.json` without contacting the Hugging Face hub.
+    pub fn from_file(path: impl AsRef<Path>, model: &str) -> Result<Self, TokenizerError> {
+        let tokenizer = HfModel::from_file(path.as_ref())
+            .map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
         Ok(Self {
             inner: Arc::new(tokenizer),
             model: model.to_string(),
@@ -122,5 +153,40 @@ impl HfTokenizer {
             }
         }
         self.trim_to_token_count(&text, target_tokens)
+    }
+}
+
+impl Tokenizer for HfTokenizer {
+    fn model(&self) -> &str {
+        HfTokenizer::model(self)
+    }
+
+    fn encode_len(&self, text: &str) -> Result<usize, TokenizerError> {
+        HfTokenizer::encode_len(self, text)
+    }
+
+    fn encode_ids(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        HfTokenizer::encode_ids(self, text)
+    }
+
+    fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        HfTokenizer::decode(self, ids)
+    }
+
+    fn trim_to_token_count(
+        &self,
+        text: &str,
+        target_tokens: usize,
+    ) -> Result<String, TokenizerError> {
+        HfTokenizer::trim_to_token_count(self, text, target_tokens)
+    }
+
+    fn make_text_with_token_count(
+        &self,
+        target_tokens: usize,
+        unique: &str,
+        fill: &str,
+    ) -> Result<String, TokenizerError> {
+        HfTokenizer::make_text_with_token_count(self, target_tokens, unique, fill)
     }
 }

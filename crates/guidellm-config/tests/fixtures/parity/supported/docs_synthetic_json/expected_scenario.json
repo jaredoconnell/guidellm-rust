@@ -1,0 +1,57 @@
+{
+  "metadata": {
+    "labels": {}
+  },
+  "spec": {
+    "backend": {
+      "follow_redirects": true,
+      "http2": true,
+      "kind": "openai_http",
+      "model": "",
+      "request_format": "/v1/chat/completions",
+      "stream": true,
+      "target": "http://localhost:8000",
+      "timeout_connect": 10.0,
+      "validate_backend": true,
+      "verify": false
+    },
+    "constraints": [
+      {
+        "count": 1000,
+        "kind": "max_requests",
+        "stopping_scope": "current"
+      }
+    ],
+    "data": [
+      {
+        "branches": [],
+        "kind": "synthetic_text",
+        "output_tokens": 128,
+        "prompt_tokens": 256,
+        "turns": 1
+      }
+    ],
+    "metrics": {
+      "kind": "generative",
+      "prefer_response_metrics": true,
+      "sample_size": null
+    },
+    "outputs": [
+      {
+        "kind": "json",
+        "path": "benchmarks.json"
+      }
+    ],
+    "profile": {
+      "cooldown": null,
+      "kind": "synchronous",
+      "rampup_duration": null,
+      "warmup": null
+    },
+    "seed": 42,
+    "tokenizer": {
+      "kind": "huggingface_auto",
+      "model": ""
+    }
+  }
+}

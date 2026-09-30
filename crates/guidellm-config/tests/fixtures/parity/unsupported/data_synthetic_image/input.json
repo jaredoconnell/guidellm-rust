@@ -1,0 +1,6 @@
+{
+  "backend": "kind=openai_http,target=http://localhost:8000",
+  "profile": "kind=synchronous",
+  "data": ["kind=synthetic_image"],
+  "outputs": ["kind=console"]
+}

@@ -1,0 +1,7 @@
+{
+  "backend": "kind=openai_http,target=http://localhost:8000",
+  "profile": "kind=synchronous",
+  "data": ["kind=synthetic_text,prompt_tokens=32,output_tokens=16,turns=6,branches[0].at_turn=1,branches[0].turns=2,branches[0].merge_after=2"],
+  "constraints": ["kind=max_requests,count=4"],
+  "outputs": ["kind=console"]
+}

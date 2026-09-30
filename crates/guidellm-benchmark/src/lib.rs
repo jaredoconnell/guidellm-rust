@@ -13,7 +13,7 @@ use guidellm_report::{
 };
 use guidellm_scheduler::{Scheduler, StrategyConfig, StrategyStopReason};
 use guidellm_schemas::MetricsAccumulator;
-use guidellm_tokenizer::HfTokenizer;
+use guidellm_tokenizer::{HfTokenizer, Tokenizer};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,14 @@ pub enum BenchmarkError {
     Backend(#[from] guidellm_backend::BackendError),
     #[error(transparent)]
     Report(#[from] guidellm_report::ReportError),
+}
+
+/// Injected runtime dependencies so orchestration can run without HTTP or the hub.
+pub struct BenchmarkDeps {
+    pub backend: Arc<dyn Backend>,
+    pub tokenizer: Arc<dyn Tokenizer>,
+    /// Production installs a ctrl-c handler. Tests leave this false.
+    pub install_ctrl_c: bool,
 }
 
 pub async fn benchmark_generative_text(
@@ -88,9 +96,31 @@ pub async fn benchmark_generative_text(
         backend = rebuilt;
     }
 
-    let tokenizer = HfTokenizer::from_pretrained(&tokenizer_model).await?;
+    let tokenizer =
+        Arc::new(HfTokenizer::from_pretrained(&tokenizer_model).await?) as Arc<dyn Tokenizer>;
     info!(model = %tokenizer.model(), "tokenizer ready");
     let backend: Arc<dyn Backend> = Arc::new(backend);
+
+    benchmark_with_deps(
+        scenario,
+        BenchmarkDeps {
+            backend,
+            tokenizer,
+            install_ctrl_c: true,
+        },
+    )
+    .await
+}
+
+pub async fn benchmark_with_deps(
+    scenario: BenchmarkScenario,
+    deps: BenchmarkDeps,
+) -> Result<GenerativeBenchmarksReport, BenchmarkError> {
+    scenario.spec.validate().map_err(BenchmarkError::Message)?;
+
+    let backend = deps.backend;
+    let tokenizer = deps.tokenizer;
+    info!(model = %tokenizer.model(), "tokenizer ready");
 
     let run_id = Uuid::new_v4().to_string();
     let mut report = GenerativeBenchmarksReport::new(scenario.clone());
@@ -105,8 +135,7 @@ pub async fn benchmark_generative_text(
         "starting benchmark run"
     );
 
-    // Install ctrl-c cancellation.
-    {
+    if deps.install_ctrl_c {
         let cancel = parent_cancel.clone();
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;

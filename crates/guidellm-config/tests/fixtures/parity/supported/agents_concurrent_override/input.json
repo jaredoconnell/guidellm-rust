@@ -1,0 +1,11 @@
+{
+  "backend": "kind=openai_http,target=http://localhost:8000,request_format=/v1/chat/completions,timeout=30,timeout_connect=10",
+  "profile": "kind=concurrent",
+  "data": ["{\"kind\":\"synthetic_text\",\"prompt_tokens\":1,\"output_tokens\":1}"],
+  "constraints": ["kind=max_duration"],
+  "outputs": ["kind=console"],
+  "overrides": [
+    ["profile.streams", "1,5,25"],
+    ["constraints[0].seconds", "60,120,120"]
+  ]
+}

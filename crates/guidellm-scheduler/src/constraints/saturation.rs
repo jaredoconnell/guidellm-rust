@@ -372,6 +372,25 @@ mod tests {
         assert!(checker.slope.unwrap() > 0.0);
     }
 
+    /// Monitor mode never requests StopAll.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn monitor_mode_does_not_stop() {
+        let c = OverSaturationConstraint::new(
+            0.0,
+            0.0,
+            120.0,
+            2.0,
+            0.75,
+            1,
+            0.95,
+            false,
+            StoppingScope::All,
+        );
+        assert_eq!(c.evaluate_time().action, SchedulerAction::Continue);
+    }
+
     /// Flat series should not report a significant positive slope.
     ///
     /// ## WRITTEN BY AI ##

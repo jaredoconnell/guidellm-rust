@@ -375,6 +375,10 @@ impl Backend for OpenaiHttpBackend {
         }
     }
 
+    async fn discover_model(&self) -> Result<Option<String>, BackendError> {
+        OpenaiHttpBackend::discover_model(self).await
+    }
+
     async fn resolve(
         &self,
         request: &GenerationRequest,
@@ -590,5 +594,35 @@ fn apply_stream_timings(info: &mut RequestInfo, state: &StreamState) {
         info.timings.request_iterations = 1;
         info.timings.first_request_iteration = state.request_start;
         info.timings.last_request_iteration = state.last_token_at.or(info.timings.request_end);
+    }
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use guidellm_config::OpenaiHttpBackendArgs;
+
+    /// Chat bodies include history, stream usage options, and max tokens.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn chat_body_snapshot() {
+        let args = OpenaiHttpBackendArgs {
+            model: "m".into(),
+            stream: true,
+            ..Default::default()
+        };
+        let request = GenerationRequest::new("next", 3, Some(5));
+        let history = [HistoryMessage {
+            role: "user".into(),
+            content: "prev".into(),
+        }];
+        let body = build_chat_body(&args, &request, &history);
+        assert_eq!(body["model"], "m");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["max_tokens"], 5);
+        assert_eq!(body["messages"][0]["content"][0]["text"], "prev");
+        assert_eq!(body["messages"][1]["content"][0]["text"], "next");
     }
 }

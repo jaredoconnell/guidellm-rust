@@ -5,7 +5,9 @@ use guidellm_schemas::{
     ConversationGraph, ConversationGraphData, ConversationParentRef, ConversationTurnData,
     GenerationRequest, HistoryContext, RequestSettings,
 };
-use guidellm_tokenizer::HfTokenizer;
+use std::sync::Arc;
+
+use guidellm_tokenizer::Tokenizer;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use serde_json::{json, Map, Value};
@@ -27,7 +29,7 @@ pub enum DataError {
 
 pub struct SyntheticTextGenerator {
     config: SyntheticTextDataArgs,
-    tokenizer: HfTokenizer,
+    tokenizer: Arc<dyn Tokenizer>,
     seed: u64,
     iteration: u64,
 }
@@ -35,7 +37,7 @@ pub struct SyntheticTextGenerator {
 impl SyntheticTextGenerator {
     pub fn new(
         config: SyntheticTextDataArgs,
-        tokenizer: HfTokenizer,
+        tokenizer: Arc<dyn Tokenizer>,
         seed: u64,
     ) -> Result<Self, DataError> {
         config.validate().map_err(DataError::Message)?;
@@ -49,7 +51,7 @@ impl SyntheticTextGenerator {
 
     pub fn from_data_args(
         data: &DataArgs,
-        tokenizer: HfTokenizer,
+        tokenizer: Arc<dyn Tokenizer>,
         seed: u64,
     ) -> Result<Self, DataError> {
         match data {
@@ -147,7 +149,7 @@ impl SyntheticTextGenerator {
 
             let unique = format!("{} {samples_count} m{turn_idx} ", self.iteration);
             let text = create_prompt(
-                &self.tokenizer,
+                self.tokenizer.as_ref(),
                 prompt_tokens as usize,
                 &unique,
                 &mut text_rng,
@@ -266,7 +268,12 @@ impl SyntheticTextGenerator {
             };
 
             let unique = format!("{} {samples_count} b{b_idx}_{t} ", self.iteration);
-            let text = create_prompt(&self.tokenizer, prompt_tokens as usize, &unique, text_rng)?;
+            let text = create_prompt(
+                self.tokenizer.as_ref(),
+                prompt_tokens as usize,
+                &unique,
+                text_rng,
+            )?;
 
             let mut columns = Map::new();
             columns.insert("text_column".into(), json!([text]));
@@ -289,7 +296,7 @@ impl SyntheticTextGenerator {
 
 /// Port of Python `_SyntheticTextExamplesIterable._create_prompt`.
 fn create_prompt(
-    tokenizer: &HfTokenizer,
+    tokenizer: &dyn Tokenizer,
     prompt_tokens_count: usize,
     unique: &str,
     rng: &mut StdRng,

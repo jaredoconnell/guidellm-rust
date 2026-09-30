@@ -1,0 +1,7 @@
+{
+  "backend": "kind=openai_http,target=http://localhost:8000,model=meta-llama/Llama-3.1-8B-Instruct,request_format=/v1/chat/completions",
+  "profile": "kind=concurrent,streams=6",
+  "constraints": ["kind=max_requests,count=30"],
+  "data": ["kind=synthetic_text,prompt_tokens=128,output_tokens=64,turns=3"],
+  "outputs": ["kind=console"]
+}

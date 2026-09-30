@@ -1,0 +1,10 @@
+{
+  "backend": "kind=openai_http,target=http://localhost:8000",
+  "profile": "kind=concurrent,streams=16",
+  "data": ["kind=synthetic_text,prompt_tokens=128,output_tokens=64"],
+  "constraints": [
+    "kind=max_duration,seconds=120",
+    "kind=over_saturation,min_seconds=30,mode=enforce"
+  ],
+  "outputs": ["kind=json,path=benchmarks.json"]
+}

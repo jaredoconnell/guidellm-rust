@@ -143,22 +143,33 @@ fn console_includes_python_table_titles() {
     assert!(text.contains("TPOT"));
 }
 
-/// Python benchmarks.json can be rendered via the raw JSON console path.
+/// Checked-in Python-shaped report loads and prints console tables.
 ///
 /// ## WRITTEN BY AI ##
 #[test]
-fn console_from_python_json_if_present() {
-    let path = "/Users/joconnel/Documents/projects/ai/guidellm/benchmarks.json";
-    let Ok(text) = std::fs::read_to_string(path) else {
-        // Optional: only runs when a local Python report is available.
-        return;
-    };
+fn console_from_python_shaped_fixture() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/parity/python_shaped_minimal.json"
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    let loaded = guidellm_report::load_report_for_export(path).unwrap();
+    let paths = loaded
+        .write_outputs(&[guidellm_config::OutputArgs::Console])
+        .unwrap();
+    assert!(paths.is_empty());
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
     let mut buf = Vec::new();
     guidellm_report::print_console_from_json_value_to(&mut buf, &value).unwrap();
     let out = String::from_utf8(buf).unwrap();
     assert!(out.contains("Run Summary Info"));
-    assert!(out.contains("synchronous") || out.contains("concurrent"));
-    assert!(out.contains("Request Latency Statistics (Completed Requests)"));
-    assert!(out.contains("Server Throughput Statistics (All Requests)"));
+    assert!(out.contains("synchronous"));
+    assert!(report_has_request_buckets(&value));
+}
+
+fn report_has_request_buckets(value: &serde_json::Value) -> bool {
+    let req = &value["benchmarks"][0]["requests"];
+    req.get("successful").is_some()
+        && req.get("errored").is_some()
+        && req.get("incomplete").is_some()
 }

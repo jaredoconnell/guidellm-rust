@@ -1,0 +1,7 @@
+{
+  "backend": "kind=openai_http,target=http://localhost:8000,request_format=/v1/embeddings",
+  "profile": "kind=synchronous",
+  "data": ["kind=synthetic_text,prompt_tokens=128"],
+  "constraints": ["kind=max_requests,count=4"],
+  "outputs": ["kind=console"]
+}
