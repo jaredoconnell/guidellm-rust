@@ -82,6 +82,20 @@ Logs use `RUST_LOG` / `tracing` (default `info`).
 - When handling variant-specific logic, encapsulate it (enums/traits/impls) rather than leaking if/else into generic callers
 - Implementations must fully encapsulate unique logic; that logic must not leak into caller code paths
 
+### Rust-specific requirements
+
+#### 1. Error Handling & Panics
+- **No In-Production Panics:** Do NOT use `.unwrap()`, `.expect()`, or `panic!()` in non-test code. If doing so would be necessary to prevent over-engineering a solution, prefer `.expect()` over `unwrap()`.
+- **Explicit Errors:** Use `thiserror` for library/domain crate error enums and `anyhow` for top-level application binaries/CLI tasks.
+
+#### 2. Ownership & Memory Management
+- **Type Signatures First:** Prefer borrowing (`&str`, `&[T]`) in function arguments over taking owned types (`String`, `Vec<T>`) unless ownership transfer is required.
+- **Avoid Over-Cloning:** Do NOT resolve borrow-checker issues by arbitrarily adding `.clone()` or wrapping types in `Arc<Mutex<T>>`. If ownership is unclear, ask to refine the module architecture first.
+
+#### 3. Execution & Verification Workflow
+- **Incremental Verification:** Before writing full implementations, scaffold types and functions using `todo!()` and verify with `cargo check`.
+- **Linting & Testing:** Run `cargo check` and `cargo clippy` after implementing each milestone before declaring a task complete.
+
 ## Interop tips
 
 - Reports used with extract scripts should include `benchmarks[].requests.{successful,errored,incomplete}`
