@@ -260,6 +260,14 @@ pub fn parse_scalar(raw: &str) -> Value {
     Value::String(raw.to_string())
 }
 
+/// Decode `key=value` pairs, or keep the original scalar when decode fails.
+fn decode_key_values_or_string(trimmed: &str) -> Value {
+    match ArgStringParser::default().decode(trimmed) {
+        Ok(map) => Value::Object(map),
+        Err(_) => Value::String(trimmed.to_string()),
+    }
+}
+
 pub fn parse_arguments(value: &str) -> Result<Value, ArgStringParseError> {
     let trimmed = value.trim();
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
@@ -273,7 +281,10 @@ pub fn parse_arguments(value: &str) -> Result<Value, ArgStringParseError> {
     if let Ok(v) = serde_yaml::from_str::<Value>(trimmed) {
         if let Value::String(s) = &v {
             if s.as_str() == trimmed && trimmed.contains('=') {
-                return Ok(Value::Object(ArgStringParser::default().decode(trimmed)?));
+                // YAML accepted a plain scalar. A failed ArgString decode keeps
+                // that string so registry options can report a kind-usage error
+                // (Python `cli.parse_arguments`).
+                return Ok(decode_key_values_or_string(trimmed));
             }
         } else {
             return Ok(v);

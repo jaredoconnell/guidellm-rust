@@ -8,7 +8,10 @@ use clap::{Parser, Subcommand};
 use guidellm_benchmark::{
     benchmark_generative_text, export_report, AboveBarsWriter, ConsoleOptions, InteractiveConsole,
 };
-use guidellm_config::{cli_field_list, BenchmarkScenario, OutputArgs, RunSpec};
+use guidellm_config::{
+    cli_field_list, require_kind_config, BenchmarkScenario, OutputArgs, RunSpec, ScenarioError,
+    OUTPUT_KINDS,
+};
 use indicatif::MultiProgress;
 use tracing::info;
 use tracing_subscriber::fmt::MakeWriter;
@@ -160,7 +163,7 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
         .map(|c| (c[0].clone(), c[1].clone()))
         .collect();
 
-    let scenario = guidellm_config::build_run_scenario(&RunSpec {
+    let scenario = match guidellm_config::build_run_scenario(&RunSpec {
         config: base,
         backend: args.backend,
         tokenizer: args.tokenizer,
@@ -169,8 +172,11 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
         data: args.data,
         outputs: args.outputs,
         overrides,
-    })
-    .context("merge scenario/cli")?;
+    }) {
+        Ok(scenario) => scenario,
+        Err(ScenarioError::KindConfig(msg)) => bail!("{msg}"),
+        Err(err) => return Err(anyhow::Error::from(err).context("merge scenario/cli")),
+    };
     info!("resolved benchmark configuration; starting run");
     let console = ConsoleOptions {
         interactive: live.is_some(),
@@ -196,6 +202,15 @@ async fn export(args: ExportArgs) -> Result<()> {
         vec![OutputArgs::Console]
     } else {
         let (_k, v) = cli_field_list("outputs", &args.outputs)?;
+        if let Some(items) = v.as_array() {
+            for item in items {
+                if let Err(ScenarioError::KindConfig(msg)) =
+                    require_kind_config("--output", item, OUTPUT_KINDS)
+                {
+                    bail!("{msg}");
+                }
+            }
+        }
         serde_json::from_value(v).context("parse outputs")?
     };
     export_report(&args.path, &outputs).await?;

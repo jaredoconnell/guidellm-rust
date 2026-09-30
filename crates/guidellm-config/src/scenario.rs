@@ -16,6 +16,9 @@ pub enum ScenarioError {
     Io(#[from] std::io::Error),
     #[error("parse error: {0}")]
     Parse(String),
+    /// Registry CLI value failed the kind check. Display is the full user message.
+    #[error("{0}")]
+    KindConfig(String),
     #[error("{0}")]
     Override(#[from] OverrideError),
 }

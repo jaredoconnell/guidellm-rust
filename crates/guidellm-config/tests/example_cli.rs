@@ -1,6 +1,9 @@
 //! Parse the two prototype example CLI shapes end-to-end.
 
-use guidellm_config::{cli_field, cli_field_list, parse_overrides, BenchmarkScenario, ProfileArgs};
+use guidellm_config::{
+    build_run_scenario, cli_field, cli_field_list, parse_overrides, BenchmarkScenario, ProfileArgs,
+    RunSpec,
+};
 use serde_json::{Map, Value};
 
 /// First example: synchronous + DAG branches + dual constraints.
@@ -309,5 +312,77 @@ fn override_merges_error_constraint_lists() {
             assert_eq!(rate.as_list(), vec![0.1, 0.2, 0.3]);
         }
         _ => panic!("expected max_error_rate"),
+    }
+}
+
+fn constraint_spec(constraint: &str) -> RunSpec {
+    RunSpec {
+        backend: Some(
+            "kind=openai_http,target=http://localhost:8000,validate_backend=false".into(),
+        ),
+        profile: Some("kind=synchronous".into()),
+        data: vec!["kind=synthetic_text,prompt_tokens=1".into()],
+        constraints: vec![constraint.into()],
+        outputs: vec!["kind=console".into()],
+        ..Default::default()
+    }
+}
+
+const CONSTRAINT_USAGE: &str = "Expected format: kind=<type>,key=value,... or JSON/YAML object with a 'kind' field\n  Valid kinds: max_errors, max_error_rate, max_global_error_rate, max_duration, max_requests, over_saturation";
+
+/// A bare constraint type is not a config object.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn bare_constraint_reports_invalid_config_value() {
+    let err = build_run_scenario(&constraint_spec("max_duration,seconds=15"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        format!(
+            "Invalid value for '--constraint': invalid config value (expected key=value pairs or JSON/YAML object).\n{CONSTRAINT_USAGE}"
+        )
+    );
+}
+
+/// Key=value without `kind` names the missing discriminator.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn constraint_without_kind_reports_missing_key() {
+    let err = build_run_scenario(&constraint_spec("seconds=15"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("Invalid value for '--constraint': missing required key 'kind'."));
+    assert!(err.contains(CONSTRAINT_USAGE));
+}
+
+/// An unregistered kind lists the valid ones.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn unknown_constraint_kind_reports_invalid_kind() {
+    let err = build_run_scenario(&constraint_spec("kind=min_requests"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("Invalid value for '--constraint': invalid kind 'min_requests'."));
+    assert!(err.contains(CONSTRAINT_USAGE));
+}
+
+/// `kind=max_duration,seconds=15` still builds a scenario.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn kind_max_duration_still_parses() {
+    let scenario = build_run_scenario(&constraint_spec("kind=max_duration,seconds=15")).unwrap();
+    match &scenario.spec.constraints[0] {
+        guidellm_config::ConstraintArgs::MaxDuration {
+            seconds: Some(seconds),
+            ..
+        } => {
+            assert_eq!(seconds.at(0), 15.0);
+        }
+        _ => panic!("expected max_duration"),
     }
 }
