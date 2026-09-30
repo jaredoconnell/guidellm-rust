@@ -72,7 +72,9 @@ async fn constraint_all_skips_second_strategy() {
             backend: Arc::new(ScriptedBackend::default()),
             tokenizer: Arc::new(WordTokenizer),
             install_ctrl_c: false,
+            console: guidellm_benchmark::ConsoleOptions::default(),
         },
+        None,
     )
     .await
     .unwrap();

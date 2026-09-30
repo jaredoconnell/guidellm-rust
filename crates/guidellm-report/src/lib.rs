@@ -172,8 +172,26 @@ pub fn write_outputs(
     report: &GenerativeBenchmarksReport,
     outputs: &[guidellm_config::OutputArgs],
 ) -> Result<Vec<PathBuf>, ReportError> {
-    // Always print — Python does not gate finalize() on console being in outputs.
-    print_console_report(report).map_err(ReportError::Io)?;
+    write_outputs_inner(report, outputs, true)
+}
+
+/// File outputs only. Used when `--disable-console` skips the summary tables.
+pub fn write_outputs_files_only(
+    report: &GenerativeBenchmarksReport,
+    outputs: &[guidellm_config::OutputArgs],
+) -> Result<Vec<PathBuf>, ReportError> {
+    write_outputs_inner(report, outputs, false)
+}
+
+fn write_outputs_inner(
+    report: &GenerativeBenchmarksReport,
+    outputs: &[guidellm_config::OutputArgs],
+    print_console: bool,
+) -> Result<Vec<PathBuf>, ReportError> {
+    if print_console {
+        // Python does not gate finalize() on console being in outputs.
+        print_console_report(report).map_err(ReportError::Io)?;
+    }
 
     let mut written = Vec::new();
     let mut wrote_file = false;

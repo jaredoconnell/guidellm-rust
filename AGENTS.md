@@ -23,7 +23,7 @@ How this port is built (do not reopen without asking):
 - Single-process multi-threaded Tokio (not multi-process workers)
 - Binary name `guidellm`; The CLI should be identical to the Python implementation such that identical commands do the same thing.
 - HTTP client: `reqwest`; tokenizer: Hugging Face `tokenizers` + `hf-hub`
-- Console summary tables always printed at end of `run` (Python finalize parity); live progress via `tracing` (~1s status logs), not a TUI
+- Console summary tables always printed at end of `run` (Python finalize parity); live progress is an in-place console (logs print above the bars). Interval status logs remain for non-TTY runs
 - Keep CLI ArgString / `--override` semantics aligned with upstream GuideLLM
 - The output formats should be identical between the Python and Rust implementations, and should be cross-importable for the `export` command.
 

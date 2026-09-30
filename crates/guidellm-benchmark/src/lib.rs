@@ -1,5 +1,6 @@
 //! Benchmark orchestration for GuideLLM Rust.
 
+mod live;
 mod progress;
 
 use std::sync::Arc;
@@ -20,7 +21,28 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::progress::consume_with_progress;
+use crate::live::LiveConsole;
+use crate::progress::{consume_with_progress, LiveTick};
+
+pub use crate::live::{AboveBarsWriter, LiveConsole as InteractiveConsole};
+
+/// Whether `run` draws the live console and the final tables.
+#[derive(Debug, Clone)]
+pub struct ConsoleOptions {
+    /// Draw in-place bars when stderr is a terminal.
+    pub interactive: bool,
+    /// Print the finalize summary tables.
+    pub print_tables: bool,
+}
+
+impl Default for ConsoleOptions {
+    fn default() -> Self {
+        Self {
+            interactive: false,
+            print_tables: true,
+        }
+    }
+}
 
 /// How often to emit live progress lines during a strategy.
 const STATUS_LOG_INTERVAL: Duration = Duration::from_secs(1);
@@ -45,10 +67,13 @@ pub struct BenchmarkDeps {
     pub tokenizer: Arc<dyn Tokenizer>,
     /// Production installs a ctrl-c handler. Tests leave this false.
     pub install_ctrl_c: bool,
+    pub console: ConsoleOptions,
 }
 
 pub async fn benchmark_generative_text(
     scenario: BenchmarkScenario,
+    console: ConsoleOptions,
+    live: Option<&mut LiveConsole>,
 ) -> Result<GenerativeBenchmarksReport, BenchmarkError> {
     scenario.spec.validate().map_err(BenchmarkError::Message)?;
 
@@ -107,7 +132,9 @@ pub async fn benchmark_generative_text(
             backend,
             tokenizer,
             install_ctrl_c: true,
+            console,
         },
+        live,
     )
     .await
 }
@@ -115,6 +142,7 @@ pub async fn benchmark_generative_text(
 pub async fn benchmark_with_deps(
     scenario: BenchmarkScenario,
     deps: BenchmarkDeps,
+    live: Option<&mut LiveConsole>,
 ) -> Result<GenerativeBenchmarksReport, BenchmarkError> {
     scenario.spec.validate().map_err(BenchmarkError::Message)?;
 
@@ -135,6 +163,17 @@ pub async fn benchmark_with_deps(
         "starting benchmark run"
     );
 
+    let mut owned_live =
+        if live.is_none() && deps.console.interactive && crate::live::stderr_is_terminal() {
+            Some(LiveConsole::start(true))
+        } else {
+            None
+        };
+    let mut live = match live {
+        Some(ui) => Some(ui),
+        None => owned_live.as_mut(),
+    };
+
     if deps.install_ctrl_c {
         let cancel = parent_cancel.clone();
         tokio::spawn(async move {
@@ -144,14 +183,17 @@ pub async fn benchmark_with_deps(
         });
     }
 
+    if let Some(ui) = live.as_mut() {
+        // Python pre-creates one row per strategy: finished rows stay, later ones wait.
+        for index in 0..streams.len() {
+            let label = strategy_label(&scenario.spec.profile, index);
+            ui.add_strategy(&label);
+        }
+    }
+
     for (strategy_index, &_streams) in streams.iter().enumerate() {
         let strategy = StrategyConfig::from_profile(&scenario.spec.profile, strategy_index);
-        let strategy_label = match &scenario.spec.profile {
-            guidellm_config::ProfileArgs::Synchronous { .. } => "synchronous".to_string(),
-            guidellm_config::ProfileArgs::Concurrent { .. } => {
-                format!("concurrent@{}", strategy.streams)
-            }
-        };
+        let strategy_label = strategy_label(&scenario.spec.profile, strategy_index);
 
         info!(
             strategy = %strategy_label,
@@ -189,6 +231,24 @@ pub async fn benchmark_with_deps(
 
         let label = strategy_label.clone();
         let streams_n = strategy.streams;
+        let (max_requests, max_seconds) =
+            finite_targets(&scenario.spec.constraints, strategy_index);
+        let status_interval = STATUS_LOG_INTERVAL;
+        let live_tick = live.as_mut().and_then(|ui| {
+            let strategy_bar = ui.bar(strategy_index)?;
+            let tokens = ui.token_bar(strategy_index)?;
+            Some(LiveTick {
+                strategy: strategy_bar,
+                tokens,
+                overall: ui.overall(),
+                strategy_index,
+                strategy_count: streams.len(),
+                max_requests,
+                max_seconds,
+                start_hm: chrono::Local::now().format("%H:%M:%S").to_string(),
+                label: strategy_label.clone(),
+            })
+        });
         let consumer = tokio::spawn(async move {
             consume_with_progress(
                 rx,
@@ -196,7 +256,8 @@ pub async fn benchmark_with_deps(
                 label,
                 strategy_index,
                 streams_n,
-                STATUS_LOG_INTERVAL,
+                status_interval,
+                live_tick,
             )
             .await
         });
@@ -268,7 +329,15 @@ pub async fn benchmark_with_deps(
         "benchmark run finished; writing outputs"
     );
 
-    let paths = write_outputs(&report, &scenario.spec.outputs)?;
+    if let Some(ui) = live.as_mut() {
+        ui.clear();
+    }
+
+    let paths = if deps.console.print_tables {
+        write_outputs(&report, &scenario.spec.outputs)?
+    } else {
+        guidellm_report::write_outputs_files_only(&report, &scenario.spec.outputs)?
+    };
     for p in &paths {
         info!(path = %p.display(), "wrote report");
     }
@@ -286,6 +355,45 @@ pub async fn export_report(
         info!(path = %p.display(), "exported report");
     }
     Ok(())
+}
+
+fn strategy_label(profile: &guidellm_config::ProfileArgs, index: usize) -> String {
+    match profile {
+        guidellm_config::ProfileArgs::Synchronous { .. } => "synchronous".to_string(),
+        guidellm_config::ProfileArgs::Concurrent { .. } => {
+            let strategy = StrategyConfig::from_profile(profile, index);
+            format!("concurrent@{}", strategy.streams)
+        }
+    }
+}
+
+/// Tightest finite request-count and duration limits for this strategy index.
+fn finite_targets(
+    constraints: &[guidellm_config::ConstraintArgs],
+    index: usize,
+) -> (Option<u64>, Option<f64>) {
+    let mut max_requests = None;
+    let mut max_seconds = None;
+    for constraint in constraints {
+        match constraint {
+            guidellm_config::ConstraintArgs::MaxRequests { count: Some(v), .. } => {
+                let n = v.at(index);
+                if n > 0 {
+                    max_requests = Some(max_requests.map(|m: u64| m.min(n)).unwrap_or(n));
+                }
+            }
+            guidellm_config::ConstraintArgs::MaxDuration {
+                seconds: Some(v), ..
+            } => {
+                let secs = v.at(index);
+                if secs > 0.0 {
+                    max_seconds = Some(max_seconds.map(|m: f64| m.min(secs)).unwrap_or(secs));
+                }
+            }
+            _ => {}
+        }
+    }
+    (max_requests, max_seconds)
 }
 
 /// Ensure DataArgs reference is used (avoid unused import warnings in some cfgs).

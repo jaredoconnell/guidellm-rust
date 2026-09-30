@@ -1,12 +1,18 @@
 //! GuideLLM Rust CLI — `run` and `export` with Python-compatible flag shapes.
 
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use guidellm_benchmark::{benchmark_generative_text, export_report};
+use guidellm_benchmark::{
+    benchmark_generative_text, export_report, AboveBarsWriter, ConsoleOptions, InteractiveConsole,
+};
 use guidellm_config::{cli_field_list, BenchmarkScenario, OutputArgs, RunSpec};
+use indicatif::MultiProgress;
 use tracing::info;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -61,6 +67,29 @@ struct RunArgs {
     /// Per-strategy overrides: `--override KEY VALUES` (repeatable).
     #[arg(long = "override", num_args = 2, value_names = ["KEY", "VALUES"])]
     overrides: Vec<String>,
+
+    /// Disable setup logs, interactive progress, and the final summary tables.
+    #[arg(long = "disable-console", visible_alias = "disable-console-outputs")]
+    disable_console: bool,
+
+    /// Disable the in-place progress bars. Interval status logs still print.
+    #[arg(
+        long = "disable-console-interactive",
+        visible_alias = "disable-progress"
+    )]
+    disable_console_interactive: bool,
+}
+
+/// Sends each tracing event to `MultiProgress::println` so it stays above the bars.
+#[derive(Clone)]
+struct AboveBarsMakeWriter(MultiProgress);
+
+impl<'a> MakeWriter<'a> for AboveBarsMakeWriter {
+    type Writer = AboveBarsWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        AboveBarsWriter::new(self.0.clone())
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -74,23 +103,48 @@ struct ExportArgs {
     outputs: Vec<String>,
 }
 
+fn env_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
-
     let cli = Cli::parse();
     match cli.command {
-        Commands::Run(args) => run(args).await,
-        Commands::Export(args) => export(args).await,
+        Commands::Run(args) => {
+            let interactive = !args.disable_console
+                && !args.disable_console_interactive
+                && io::stderr().is_terminal();
+            // Bars exist before the subscriber so every log line can print above them.
+            let live = interactive.then(|| InteractiveConsole::start(true));
+            let _logs = if let Some(ui) = &live {
+                tracing_subscriber::fmt()
+                    .with_env_filter(env_filter())
+                    .with_target(false)
+                    .with_ansi(true)
+                    .with_writer(AboveBarsMakeWriter(ui.multi()))
+                    .set_default()
+            } else {
+                tracing_subscriber::fmt()
+                    .with_env_filter(env_filter())
+                    .with_target(false)
+                    .with_writer(io::stderr)
+                    .set_default()
+            };
+            run(args, live).await
+        }
+        Commands::Export(args) => {
+            let _logs = tracing_subscriber::fmt()
+                .with_env_filter(env_filter())
+                .with_target(false)
+                .with_writer(io::stderr)
+                .set_default();
+            export(args).await
+        }
     }
 }
 
-async fn run(args: RunArgs) -> Result<()> {
+async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> {
     let base = if let Some(path) = &args.config {
         Some(BenchmarkScenario::load_file(path).context("load scenario")?)
     } else {
@@ -118,7 +172,17 @@ async fn run(args: RunArgs) -> Result<()> {
     })
     .context("merge scenario/cli")?;
     info!("resolved benchmark configuration; starting run");
-    let report = benchmark_generative_text(scenario).await?;
+    let console = ConsoleOptions {
+        interactive: live.is_some(),
+        print_tables: !args.disable_console,
+    };
+    // The display is owned here so a panic or early return still drops it and
+    // shows the cursor. `benchmark_generative_text` clears it before tables.
+    let report = benchmark_generative_text(scenario, console, live.as_mut()).await?;
+    if let Some(ui) = live.as_mut() {
+        ui.clear();
+    }
+    drop(live);
     info!(
         benchmarks = report.benchmarks.len(),
         "benchmark run finished"

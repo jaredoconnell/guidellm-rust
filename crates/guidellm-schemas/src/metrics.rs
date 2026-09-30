@@ -59,6 +59,14 @@ impl DistributionStats {
     }
 }
 
+fn mean_of(sum: f64, n: u64) -> Option<f64> {
+    if n == 0 {
+        None
+    } else {
+        Some(sum / n as f64)
+    }
+}
+
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -150,6 +158,13 @@ struct BucketAcc {
     output_words: Vec<f64>,
     input_chars: Vec<f64>,
     output_chars: Vec<f64>,
+    /// Running sums so live progress can show means without sorting samples.
+    latency_sum_ms: f64,
+    latency_n: u64,
+    ttft_sum_ms: f64,
+    ttft_n: u64,
+    itl_sum_ms: f64,
+    itl_n: u64,
 }
 
 impl BucketAcc {
@@ -178,13 +193,19 @@ impl BucketAcc {
         }
 
         if let (Some(start), Some(end)) = (info.timings.request_start, info.timings.request_end) {
-            self.latencies_ms.push((end - start) * 1000.0);
+            let ms = (end - start) * 1000.0;
+            self.latencies_ms.push(ms);
+            self.latency_sum_ms += ms;
+            self.latency_n += 1;
         }
         if let (Some(start), Some(first)) = (
             info.timings.request_start,
             info.timings.first_token_iteration,
         ) {
-            self.ttft_ms.push((first - start) * 1000.0);
+            let ms = (first - start) * 1000.0;
+            self.ttft_ms.push(ms);
+            self.ttft_sum_ms += ms;
+            self.ttft_n += 1;
         }
         let first_out = info
             .timings
@@ -202,6 +223,8 @@ impl BucketAcc {
                 let tpot = (gen_s / (out_tokens - 1) as f64) * 1000.0;
                 self.tpot_ms.push(tpot);
                 self.itl_ms.push(tpot);
+                self.itl_sum_ms += tpot;
+                self.itl_n += 1;
             }
         }
     }
@@ -240,6 +263,12 @@ pub struct ProgressSnapshot {
     pub requests_per_second: f64,
     pub input_tokens_per_second: f64,
     pub output_tokens_per_second: f64,
+    /// Mean request latency of completed requests, in seconds.
+    pub request_latency_s: Option<f64>,
+    pub ttft_ms: Option<f64>,
+    pub itl_ms: Option<f64>,
+    pub prompt_tokens_mean: Option<f64>,
+    pub total_tokens_mean: Option<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -303,9 +332,15 @@ impl MetricsAccumulator {
             + self.incomplete.request_count
             + self.errored.request_count;
         let denom = if elapsed > 0.0 { elapsed } else { 1.0 };
+        let completed = self.successful.request_count;
+        let prompt_tokens_mean = mean_of(self.successful.input_tokens as f64, completed);
+        let total_tokens_mean = mean_of(
+            (self.successful.input_tokens + self.successful.output_tokens) as f64,
+            completed,
+        );
         ProgressSnapshot {
             elapsed_seconds: elapsed,
-            completed: self.successful.request_count,
+            completed,
             incomplete: self.incomplete.request_count,
             errored: self.errored.request_count,
             total_requests,
@@ -314,6 +349,12 @@ impl MetricsAccumulator {
             requests_per_second: total_requests as f64 / denom,
             input_tokens_per_second: input_tokens as f64 / denom,
             output_tokens_per_second: output_tokens as f64 / denom,
+            request_latency_s: mean_of(self.successful.latency_sum_ms, self.successful.latency_n)
+                .map(|ms| ms / 1000.0),
+            ttft_ms: mean_of(self.successful.ttft_sum_ms, self.successful.ttft_n),
+            itl_ms: mean_of(self.successful.itl_sum_ms, self.successful.itl_n),
+            prompt_tokens_mean,
+            total_tokens_mean,
         }
     }
 
