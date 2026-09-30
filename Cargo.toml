@@ -9,6 +9,7 @@ members = [
     "crates/guidellm-scheduler",
     "crates/guidellm-benchmark",
     "crates/guidellm-report",
+    "crates/guidellm-mock-server",
     "crates/guidellm-cli",
 ]
 
@@ -28,6 +29,7 @@ guidellm-backend = { path = "crates/guidellm-backend" }
 guidellm-scheduler = { path = "crates/guidellm-scheduler" }
 guidellm-benchmark = { path = "crates/guidellm-benchmark" }
 guidellm-report = { path = "crates/guidellm-report" }
+guidellm-mock-server = { path = "crates/guidellm-mock-server" }
 
 anyhow = "1"
 bytes = "1"
@@ -58,3 +60,8 @@ parking_lot = "0.12"
 pin-project-lite = "0.2"
 url = "2"
 fastrand = "2"
+libc = "0.2"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body = "1"
+http-body-util = "0.1"

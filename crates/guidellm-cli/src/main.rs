@@ -2,6 +2,7 @@
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
+use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -34,6 +35,9 @@ enum Commands {
     Run(RunArgs),
     /// Load a saved benchmark report and re-export to JSON/YAML.
     Export(ExportArgs),
+    /// Start a mock OpenAI/vLLM-compatible server for testing.
+    #[command(name = "mock-server")]
+    MockServer(MockServerArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -94,6 +98,229 @@ impl<'a> MakeWriter<'a> for AboveBarsMakeWriter {
     }
 }
 
+/// Flags match `guidellm mock-server` in the Python project, including
+/// `GUIDELLM_MOCK_SERVER_*` environment variables.
+#[derive(Parser, Debug)]
+struct MockServerArgs {
+    /// Host address to bind the server to.
+    #[arg(long, default_value = "127.0.0.1", env = "GUIDELLM_MOCK_SERVER_HOST")]
+    host: String,
+
+    /// Port number to bind the server to.
+    #[arg(long, default_value_t = 8000, env = "GUIDELLM_MOCK_SERVER_PORT")]
+    port: u16,
+
+    /// Number of worker processes. Each process uses every core. Values above 1
+    /// re-exec that many processes with SO_REUSEPORT.
+    #[arg(long, default_value_t = 1, env = "GUIDELLM_MOCK_SERVER_WORKERS")]
+    workers: u16,
+
+    /// Name of the model to mock.
+    #[arg(
+        long,
+        default_value = "llama-3.1-8b-instruct",
+        env = "GUIDELLM_MOCK_SERVER_MODEL"
+    )]
+    model: String,
+
+    /// Processor or tokenizer to use for requests.
+    #[arg(long, env = "GUIDELLM_MOCK_SERVER_PROCESSOR")]
+    processor: Option<String>,
+
+    /// Request latency in seconds for non-streaming requests.
+    /// Accepted for CLI compatibility. Timing uses TTFT and inter-token latency.
+    #[arg(
+        long,
+        default_value_t = 3.0,
+        env = "GUIDELLM_MOCK_SERVER_REQUEST_LATENCY"
+    )]
+    request_latency: f64,
+
+    /// Request latency standard deviation in seconds (normal distribution).
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        env = "GUIDELLM_MOCK_SERVER_REQUEST_LATENCY_STD"
+    )]
+    request_latency_std: f64,
+
+    /// Time to first token in milliseconds for streaming requests.
+    #[arg(long, default_value_t = 150.0, env = "GUIDELLM_MOCK_SERVER_TTFT_MS")]
+    ttft_ms: f64,
+
+    /// Time to first token standard deviation in milliseconds.
+    #[arg(long, default_value_t = 0.0, env = "GUIDELLM_MOCK_SERVER_TTFT_MS_STD")]
+    ttft_ms_std: f64,
+
+    /// Inter-token latency in milliseconds for streaming requests.
+    #[arg(long, default_value_t = 10.0, env = "GUIDELLM_MOCK_SERVER_ITL_MS")]
+    itl_ms: f64,
+
+    /// Inter-token latency standard deviation in milliseconds.
+    #[arg(long, default_value_t = 0.0, env = "GUIDELLM_MOCK_SERVER_ITL_MS_STD")]
+    itl_ms_std: f64,
+
+    /// Number of output tokens for streaming requests.
+    #[arg(
+        long,
+        default_value_t = 128,
+        env = "GUIDELLM_MOCK_SERVER_OUTPUT_TOKENS"
+    )]
+    output_tokens: u64,
+
+    /// Output tokens standard deviation (normal distribution).
+    #[arg(
+        long,
+        default_value_t = 0.0,
+        env = "GUIDELLM_MOCK_SERVER_OUTPUT_TOKENS_STD"
+    )]
+    output_tokens_std: f64,
+
+    /// Prompt tokens charged per image content part in multimodal requests.
+    #[arg(long, default_value_t = 576, env = "GUIDELLM_MOCK_SERVER_IMAGE_TOKENS")]
+    image_tokens: u64,
+
+    /// Prompt tokens charged per video content part in multimodal requests.
+    #[arg(
+        long,
+        default_value_t = 1024,
+        env = "GUIDELLM_MOCK_SERVER_VIDEO_TOKENS"
+    )]
+    video_tokens: u64,
+
+    /// Prompt tokens charged per estimated second of audio input.
+    #[arg(
+        long,
+        default_value_t = 25.0,
+        env = "GUIDELLM_MOCK_SERVER_AUDIO_TOKENS_PER_SECOND"
+    )]
+    audio_tokens_per_second: f64,
+
+    /// After this many generation requests, return HTTP 500 for subsequent
+    /// generation requests.
+    #[arg(long, env = "GUIDELLM_MOCK_SERVER_FAIL_AFTER_REQUESTS")]
+    fail_after_requests: Option<u64>,
+
+    /// Limit in-flight generation requests (others wait).
+    #[arg(long, env = "GUIDELLM_MOCK_SERVER_MAX_CONCURRENT_REQUESTS")]
+    max_concurrent_requests: Option<usize>,
+
+    /// Log each request when it arrives.
+    #[arg(
+        long,
+        default_value_t = false,
+        env = "GUIDELLM_MOCK_SERVER_LOG_REQUEST_RECEIVED"
+    )]
+    log_request_received: bool,
+}
+
+impl MockServerArgs {
+    fn to_config(&self) -> guidellm_mock_server::MockServerConfig {
+        guidellm_mock_server::MockServerConfig {
+            host: self.host.clone(),
+            port: self.port,
+            workers: self.workers,
+            model: self.model.clone(),
+            processor: self.processor.clone().filter(|value| !value.is_empty()),
+            request_latency: self.request_latency,
+            request_latency_std: self.request_latency_std,
+            ttft_ms: self.ttft_ms,
+            ttft_ms_std: self.ttft_ms_std,
+            itl_ms: self.itl_ms,
+            itl_ms_std: self.itl_ms_std,
+            output_tokens: self.output_tokens,
+            output_tokens_std: self.output_tokens_std,
+            image_tokens: self.image_tokens,
+            video_tokens: self.video_tokens,
+            audio_tokens_per_second: self.audio_tokens_per_second,
+            fail_after_requests: self.fail_after_requests,
+            max_concurrent_requests: self.max_concurrent_requests,
+            log_request_received: self.log_request_received,
+            reuseport: std::env::var("GUIDELLM_MOCK_SERVER_REUSEPORT")
+                .ok()
+                .as_deref()
+                == Some("1"),
+        }
+    }
+}
+
+fn supervise_workers(args: &MockServerArgs) -> Result<()> {
+    let exe = std::env::current_exe().context("locate current executable")?;
+    let mut children = Vec::with_capacity(usize::from(args.workers));
+    for _ in 0..args.workers {
+        let mut cmd = Command::new(&exe);
+        cmd.arg("mock-server")
+            .arg("--host")
+            .arg(&args.host)
+            .arg("--port")
+            .arg(args.port.to_string())
+            .arg("--workers")
+            .arg("1")
+            .arg("--model")
+            .arg(&args.model)
+            .arg("--request-latency")
+            .arg(args.request_latency.to_string())
+            .arg("--request-latency-std")
+            .arg(args.request_latency_std.to_string())
+            .arg("--ttft-ms")
+            .arg(args.ttft_ms.to_string())
+            .arg("--ttft-ms-std")
+            .arg(args.ttft_ms_std.to_string())
+            .arg("--itl-ms")
+            .arg(args.itl_ms.to_string())
+            .arg("--itl-ms-std")
+            .arg(args.itl_ms_std.to_string())
+            .arg("--output-tokens")
+            .arg(args.output_tokens.to_string())
+            .arg("--output-tokens-std")
+            .arg(args.output_tokens_std.to_string())
+            .arg("--image-tokens")
+            .arg(args.image_tokens.to_string())
+            .arg("--video-tokens")
+            .arg(args.video_tokens.to_string())
+            .arg("--audio-tokens-per-second")
+            .arg(args.audio_tokens_per_second.to_string())
+            .env("GUIDELLM_MOCK_SERVER_REUSEPORT", "1");
+        if let Some(processor) = &args.processor {
+            cmd.arg("--processor").arg(processor);
+        }
+        if let Some(limit) = args.fail_after_requests {
+            cmd.arg("--fail-after-requests").arg(limit.to_string());
+        }
+        if let Some(limit) = args.max_concurrent_requests {
+            cmd.arg("--max-concurrent-requests").arg(limit.to_string());
+        }
+        if args.log_request_received {
+            cmd.arg("--log-request-received");
+        }
+        children.push(cmd.spawn().context("spawn mock server worker")?);
+    }
+    let mut failed = false;
+    for child in &mut children {
+        let status = child.wait().context("wait for mock server worker")?;
+        if !status.success() {
+            failed = true;
+        }
+    }
+    if failed {
+        bail!("one or more mock server workers exited with an error");
+    }
+    Ok(())
+}
+
+async fn mock_server(args: MockServerArgs) -> Result<()> {
+    info!(
+        host = %args.host,
+        port = args.port,
+        model = %args.model,
+        "GuideLLM mock server starting"
+    );
+    guidellm_mock_server::serve(args.to_config())
+        .await
+        .context("mock server")?;
+    Ok(())
+}
+
 #[derive(Parser, Debug)]
 struct ExportArgs {
     /// Path to the saved benchmark report (default: ./benchmarks.json).
@@ -109,9 +336,26 @@ fn env_filter() -> EnvFilter {
     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Re-exec worker processes before the runtime starts. Forking a live
+    // multi-thread runtime is unsafe; a fresh exec is not.
+    if let Commands::MockServer(args) = &cli.command {
+        if args.workers == 0 {
+            bail!("--workers must be at least 1");
+        }
+        if args.workers > 1 {
+            return supervise_workers(args);
+        }
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?
+        .block_on(dispatch(cli))
+}
+
+async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Run(args) => {
             let interactive = !args.disable_console
@@ -142,6 +386,14 @@ async fn main() -> Result<()> {
                 .with_writer(io::stderr)
                 .set_default();
             export(args).await
+        }
+        Commands::MockServer(args) => {
+            let _logs = tracing_subscriber::fmt()
+                .with_env_filter(env_filter())
+                .with_target(false)
+                .with_writer(io::stderr)
+                .set_default();
+            mock_server(args).await
         }
     }
 }

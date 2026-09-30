@@ -40,6 +40,7 @@ How this port is built (do not reopen without asking):
 | `crates/guidellm-scheduler` | Tokio sync/concurrent + DAG exec |
 | `crates/guidellm-benchmark` | Orchestration |
 | `crates/guidellm-report` | Shared JSON/YAML IO |
+| `crates/guidellm-mock-server` | OpenAI-compatible mock HTTP server |
 
 ## Development commands
 
