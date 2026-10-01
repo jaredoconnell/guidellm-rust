@@ -24,6 +24,21 @@ cargo build --release -p guidellm-cli
 
 Binary: `target/release/guidellm`
 
+## Tests
+
+Library unit tests live in each crate's `src/` modules. End-to-end runs are `guidellm-benchmark`'s `mock_e2e` target: the benchmark pipeline against the built-in mock server, stopped by request counts and injected HTTP failures rather than timers.
+
+```bash
+# Unit tests only
+cargo test --workspace --lib
+
+# End-to-end mock-server runs only
+cargo test -p guidellm-benchmark --test mock_e2e
+
+# Unit tests, other integration tests, and end-to-end
+cargo test --workspace
+```
+
 ## Example
 
 ```bash
