@@ -9,10 +9,10 @@ High-performance Rust reimplementation of [GuideLLM](https://github.com/vllm-pro
 Prototype focused on:
 
 - `guidellm run` / `guidellm export`
-- Backends: `openai_http` (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/pooling`)
-- Profiles: `synchronous`, `concurrent`
-- Constraints: `max_requests`, `max_duration`, `max_errors`, `max_error_rate`, `max_global_error_rate`, `over_saturation`
-- Data: `synthetic_text` conversation DAGs (including branches)
+- Backends: `openai_http` (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/pooling`, `/v1/audio/transcriptions`, `/v1/audio/translations`)
+- Profiles: `synchronous`, `concurrent`, `throughput`, `constant`, `poisson`, `sweep` (adaptive knee-detection search)
+- Constraints: `max_requests`, `min_requests`, `max_duration`, `max_errors`, `max_error_rate`, `max_global_error_rate`, `over_saturation`
+- Data: `synthetic_text` conversation DAGs (including branches), `json_file`, `parquet_file`, `text_file`, `csv_file`, `arrow_file`, `tar_file`, `db_file`, `huggingface`, `trace_synthetic`
 - Outputs: JSON and YAML (Python schema v2 compatible)
 - Cancel-safe streaming token accounting via vLLM `continuous_usage_stats`
 
@@ -83,3 +83,4 @@ Re-print a saved report (Python or Rust JSON/YAML):
 | `guidellm-scheduler` | Tokio sync/concurrent + DAG exec |
 | `guidellm-benchmark` | Orchestration |
 | `guidellm-report` | Shared JSON/YAML IO |
+| `guidellm-mock-server` | OpenAI-compatible mock HTTP server |
