@@ -244,6 +244,7 @@ impl State {
             ("POST", "/v1/completions") => self.generate(request, FrameSet::Completions).await,
             ("POST", "/v1/responses") => self.generate(request, FrameSet::Responses).await,
             ("POST", "/v1/embeddings") => self.embeddings(request).await,
+            ("POST", "/pooling") => json(StatusCode::OK, full(body::pooling_body())),
             ("POST", "/tokenize") => self.tokenize(request).await,
             ("POST", "/detokenize") => self.detokenize(request).await,
             _ => json(

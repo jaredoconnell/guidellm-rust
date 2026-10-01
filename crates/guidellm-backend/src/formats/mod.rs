@@ -1,0 +1,77 @@
+//! Per-endpoint request bodies and response decoding.
+
+mod embeddings;
+mod pooling;
+mod responses;
+
+pub(crate) use embeddings::build_embeddings_body;
+pub(crate) use pooling::build_pooling_body;
+pub(crate) use responses::build_responses_body;
+
+use guidellm_schemas::ToolCall;
+use serde_json::Value;
+
+/// Which usage field names a decoded payload uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageStyle {
+    /// `prompt_tokens` / `completion_tokens`.
+    Chat,
+    /// `input_tokens` / `output_tokens`.
+    Responses,
+    /// `prompt_tokens` only. Output metrics stay unset.
+    Embeddings,
+}
+
+/// Fields pulled out of one HTTP response body.
+#[derive(Debug, Clone)]
+pub(crate) struct Decoded {
+    pub text: Option<String>,
+    pub tool_calls: Option<Vec<ToolCall>>,
+    pub response_id: Option<String>,
+    pub usage: Option<Value>,
+    pub response_metrics: Option<Value>,
+    pub usage_style: UsageStyle,
+}
+
+/// One Responses SSE `data:` line, applied by the shared stream accumulator.
+#[derive(Debug, Clone)]
+pub(crate) struct SseStep {
+    pub done: bool,
+    pub text_delta: Option<String>,
+    pub tool_start: Option<ToolStart>,
+    pub tool_arguments: Option<ToolArguments>,
+    pub usage: Option<Value>,
+    pub response_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ToolStart {
+    pub index: usize,
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ToolArguments {
+    pub index: usize,
+    /// Replace the accumulated string when the server sends the final payload.
+    pub replace: bool,
+    pub text: String,
+}
+
+pub(crate) fn decode_responses(data: &Value) -> Decoded {
+    responses::decode(data)
+}
+
+pub(crate) fn decode_embeddings(data: &Value) -> Decoded {
+    embeddings::decode(data)
+}
+
+pub(crate) fn decode_pooling(data: &Value) -> Decoded {
+    pooling::decode(data)
+}
+
+pub(crate) fn responses_sse_line(line: &str) -> Option<SseStep> {
+    responses::sse_line(line)
+}

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use guidellm_backend::{Backend, OpenaiHttpBackend};
 use guidellm_config::{BackendArgs, BenchmarkScenario, DataArgs, TokenizerArgs};
-use guidellm_data::{load_trace_graphs, SyntheticTextGenerator};
+use guidellm_data::{load_pooling_graphs, load_trace_graphs, SyntheticTextGenerator};
 use guidellm_report::{
     load_report_for_export, write_outputs, GenerativeBenchmark, GenerativeBenchmarksReport,
 };
@@ -213,7 +213,13 @@ pub async fn benchmark_with_deps(
             .data
             .first()
             .ok_or_else(|| BenchmarkError::Message("no data configured".into()))?;
-        let trace_graphs = if data_is_trace(data) {
+        let trace_graphs = if scenario.spec.data_column_mapper.is_some() {
+            Some(
+                load_pooling_graphs(data)
+                    .await
+                    .map_err(|e| BenchmarkError::Message(e.to_string()))?,
+            )
+        } else if data_is_trace(data) {
             Some(
                 load_trace_graphs(data, tokenizer.as_ref(), scenario.spec.seed)
                     .await

@@ -9,7 +9,7 @@ High-performance Rust reimplementation of [GuideLLM](https://github.com/vllm-pro
 Prototype focused on:
 
 - `guidellm run` / `guidellm export`
-- Backends: `openai_http` (`/v1/chat/completions`, `/v1/completions`)
+- Backends: `openai_http` (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/pooling`)
 - Profiles: `synchronous`, `concurrent`
 - Constraints: `max_requests`, `max_duration`, `max_errors`, `max_error_rate`, `max_global_error_rate`, `over_saturation`
 - Data: `synthetic_text` conversation DAGs (including branches)

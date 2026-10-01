@@ -59,6 +59,8 @@ pub struct HistoryMessage {
     pub content: String,
     pub tool_calls: Option<Vec<ToolCall>>,
     pub tool_call_id: Option<String>,
+    /// Server id of this turn's response, used as `previous_response_id`.
+    pub response_id: Option<String>,
 }
 
 /// One recorded chat message, preserving tool calls and tool-role ids.
@@ -89,5 +91,6 @@ pub fn history_from_recorded(value: &Value) -> Option<HistoryMessage> {
         content,
         tool_calls,
         tool_call_id,
+        response_id: None,
     })
 }

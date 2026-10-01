@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use guidellm_config::{DataArgs, TraceDataArgs};
-use guidellm_schemas::ConversationGraph;
+use guidellm_schemas::{ConversationGraph, ConversationTurnData, GenerationRequest};
 use guidellm_tokenizer::Tokenizer;
 use serde_json::{Map, Value};
 use tracing::warn;
@@ -127,6 +127,38 @@ fn finalize(built: BuiltGraph) -> Result<ConversationGraph, DataError> {
     }
     let pairs = data.turns.into_iter().zip(requests).collect();
     Ok(ConversationGraph::from_turns(data.graph_id, pairs)?)
+}
+
+/// One single-turn graph per row, using the `prompt` object as the pooling payload.
+pub async fn load_pooling_graphs(data: &DataArgs) -> Result<Vec<ConversationGraph>, DataError> {
+    let rows = load_source(data).await?;
+    let mut graphs = Vec::with_capacity(rows.len());
+    for (index, row) in rows.into_iter().enumerate() {
+        let prompt = row.get("prompt").cloned().ok_or_else(|| {
+            DataError::Message(format!("row {index} missing pooling column 'prompt'"))
+        })?;
+        if !prompt.is_object() {
+            return Err(DataError::Message(format!(
+                "row {index} column 'prompt' must be an object"
+            )));
+        }
+        let mut request = GenerationRequest::new("", 0, None);
+        request.text = None;
+        request.input_metrics = Default::default();
+        request.pooling = Some(prompt);
+        let turn = ConversationTurnData {
+            node_id: format!("pool_{index}"),
+            agent_id: "default".into(),
+            parents: Vec::new(),
+            columns: Map::new(),
+            settings: None,
+        };
+        graphs.push(ConversationGraph::from_turns(
+            Some(format!("pool-{index}")),
+            vec![(turn, request)],
+        )?);
+    }
+    Ok(graphs)
 }
 
 async fn load_source(source: &DataArgs) -> Result<Vec<Map<String, Value>>, DataError> {
@@ -326,7 +358,8 @@ fn read_parquet_rows(path: &Path) -> Result<Vec<Map<String, Value>>, DataError> 
 
 #[cfg(test)]
 mod snapshot_tests {
-    use super::{read_parquet_rows, select_snapshot_files};
+    use super::{load_pooling_graphs, read_parquet_rows, select_snapshot_files};
+    use guidellm_config::DataArgs;
 
     /// Config directories and root JSONL files select without a second registry.
     ///
@@ -396,6 +429,31 @@ mod snapshot_tests {
         assert_eq!(rows[0]["timestamp"], 10);
         assert_eq!(rows[0]["prompt"], "hello");
         assert_eq!(rows[0]["hash_ids"], serde_json::json!([1, 2]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A JSONL `prompt` object becomes the pooling payload on one request.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[tokio::test]
+    async fn pooling_jsonl_maps_prompt_column() {
+        let dir = std::env::temp_dir().join(format!("guidellm-pool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rows.jsonl");
+        std::fs::write(
+            &path,
+            "{\"prompt\":{\"data\":{\"data\":\"https://example.com/a.tif\"},\"priority\":1}}\n",
+        )
+        .unwrap();
+        let graphs = load_pooling_graphs(&DataArgs::JsonFile {
+            path: path.to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(graphs.len(), 1);
+        let request = &graphs[0].nodes.values().next().unwrap().request;
+        assert!(request.text.is_none());
+        assert_eq!(request.pooling.as_ref().unwrap()["priority"], 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

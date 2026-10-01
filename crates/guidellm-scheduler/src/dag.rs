@@ -290,11 +290,12 @@ fn append_pair(messages: &mut Vec<HistoryMessage>, data: &CompletedNodeData) {
                 ..Default::default()
             });
         }
-        if resp.text.is_some() || resp.tool_calls.is_some() {
+        if resp.text.is_some() || resp.tool_calls.is_some() || resp.response_id.is_some() {
             messages.push(HistoryMessage {
                 role: "assistant".into(),
                 content: resp.text.clone().unwrap_or_default(),
                 tool_calls: resp.tool_calls.clone(),
+                response_id: resp.response_id.clone(),
                 ..Default::default()
             });
         }

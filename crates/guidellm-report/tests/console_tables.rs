@@ -57,6 +57,7 @@ fn sample_report() -> GenerativeBenchmarksReport {
             tool_response_tokens_max: None,
         })],
         outputs: vec![OutputArgs::Console],
+        data_column_mapper: None,
         metrics: Default::default(),
         seed: 42,
     }));

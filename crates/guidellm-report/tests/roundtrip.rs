@@ -57,6 +57,7 @@ fn sample_scenario() -> BenchmarkScenario {
         outputs: vec![OutputArgs::Json {
             path: "benchmarks.json".into(),
         }],
+        data_column_mapper: None,
         metrics: Default::default(),
         seed: 42,
     })

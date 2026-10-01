@@ -1,5 +1,6 @@
 //! OpenAI-compatible HTTP backend.
 
+mod formats;
 mod mock;
 mod openai;
 mod traits;

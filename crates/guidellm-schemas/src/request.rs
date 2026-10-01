@@ -194,6 +194,9 @@ pub struct GenerationRequest {
     /// Mock tool results for an injection turn, one string per expected call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_responses: Vec<String>,
+    /// vLLM `/pooling` object (`data` plus optional `priority`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pooling: Option<Value>,
 }
 
 fn new_request_id() -> String {
@@ -217,6 +220,7 @@ impl GenerationRequest {
             tools: None,
             tool_choice: None,
             tool_responses: Vec::new(),
+            pooling: None,
         }
     }
 }

@@ -1,0 +1,466 @@
+//! `/v1/responses` body, JSON decode, and SSE events.
+
+use guidellm_config::OpenaiHttpBackendArgs;
+use guidellm_schemas::{
+    GenerationRequest, ToolCall, ToolCallFunction, TurnType, DEFAULT_SYNTHETIC_TOOL_RESPONSE,
+};
+use serde_json::{json, Map, Value};
+
+use crate::HistoryMessage;
+
+use super::{Decoded, SseStep, ToolArguments, ToolStart, UsageStyle};
+
+const FUNCTION_DETAIL_KEYS: &[&str] = &["name", "description", "parameters", "strict"];
+
+pub(crate) fn build_responses_body(
+    args: &OpenaiHttpBackendArgs,
+    request: &GenerationRequest,
+    history: &[HistoryMessage],
+) -> Value {
+    let mut body = Map::new();
+    if !args.model.is_empty() {
+        body.insert("model".into(), json!(args.model));
+    }
+    if args.stream {
+        // Responses usage arrives on `response.completed`, not via stream_options.
+        body.insert("stream".into(), json!(true));
+    }
+    let chained = request.tools.is_some() && request.turn_type == TurnType::ToolResponseInjection;
+    let constrain = request.turn_type == TurnType::ClientToolCall || chained;
+    if !constrain {
+        if let Some(max) = request.output_metrics.text_tokens.or(args.max_tokens) {
+            body.insert("max_output_tokens".into(), json!(max));
+            body.insert("stop".into(), Value::Null);
+            body.insert("ignore_eos".into(), json!(true));
+        }
+    }
+    if let Some(prefix) = &request.prefix {
+        if !prefix.is_empty() {
+            body.insert("instructions".into(), json!(prefix));
+        }
+    }
+
+    let use_server_history = args.server_history && !history.is_empty();
+    let mut input = Vec::new();
+    if !use_server_history {
+        for message in history {
+            push_history_item(&mut input, message);
+        }
+    }
+    if request.turn_type == TurnType::ToolResponseInjection && !use_server_history {
+        input.extend(function_call_outputs(pending_tool_calls(history), request));
+    } else if request.turn_type != TurnType::ToolResponseInjection {
+        if let Some(text) = &request.text {
+            input.push(json!({
+                "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+            }));
+        }
+    }
+    if use_server_history {
+        if let Some(id) = history
+            .iter()
+            .rev()
+            .find_map(|message| message.response_id.clone())
+        {
+            body.insert("previous_response_id".into(), json!(id));
+        }
+        if request.turn_type == TurnType::ToolResponseInjection {
+            let outputs = function_call_outputs(pending_tool_calls(history), request);
+            input.splice(0..0, outputs);
+        }
+    }
+    body.insert("input".into(), Value::Array(input));
+    apply_response_tools(&mut body, request);
+    Value::Object(body)
+}
+
+fn push_history_item(items: &mut Vec<Value>, message: &HistoryMessage) {
+    if message.role == "tool" {
+        items.push(json!({
+            "type": "function_call_output",
+            "call_id": message.tool_call_id.clone().unwrap_or_default(),
+            "output": message.content,
+        }));
+        return;
+    }
+    if message.role == "assistant" {
+        if let Some(calls) = &message.tool_calls {
+            for call in calls {
+                items.push(tool_call_item(call));
+            }
+            return;
+        }
+        items.push(json!({"role": "assistant", "content": message.content}));
+        return;
+    }
+    items.push(json!({
+        "role": "user",
+        "content": [{"type": "input_text", "text": message.content}],
+    }));
+}
+
+fn tool_call_item(call: &ToolCall) -> Value {
+    json!({
+        "type": "function_call",
+        "call_id": call.id,
+        "name": call.function.name,
+        "arguments": call.function.arguments,
+    })
+}
+
+fn pending_tool_calls(history: &[HistoryMessage]) -> Vec<ToolCall> {
+    history
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant")
+        .and_then(|message| message.tool_calls.clone())
+        .unwrap_or_default()
+}
+
+fn function_call_outputs(calls: Vec<ToolCall>, request: &GenerationRequest) -> Vec<Value> {
+    calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, call)| {
+            let output = request
+                .tool_responses
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_SYNTHETIC_TOOL_RESPONSE.to_string());
+            json!({
+                "type": "function_call_output",
+                "call_id": call.id,
+                "output": output,
+            })
+        })
+        .collect()
+}
+
+fn apply_response_tools(body: &mut Map<String, Value>, request: &GenerationRequest) {
+    let Some(tools) = &request.tools else {
+        return;
+    };
+    if request.turn_type == TurnType::ServerToolCall {
+        return;
+    }
+    let flattened: Vec<Value> = tools.iter().map(flatten_tool).collect();
+    body.insert("tools".into(), Value::Array(flattened));
+    let requests_tools = request.turn_type == TurnType::ClientToolCall
+        || request.turn_type == TurnType::ToolResponseInjection;
+    let choice = if requests_tools {
+        request.tool_choice.as_deref().unwrap_or("required")
+    } else {
+        "none"
+    };
+    body.insert("tool_choice".into(), json!(choice));
+}
+
+/// Chat tool defs nest fields under `function`. Responses expects them at the top level.
+fn flatten_tool(tool: &Value) -> Value {
+    let Some(function) = tool.get("function") else {
+        return tool.clone();
+    };
+    if tool.get("name").is_some() {
+        return tool.clone();
+    }
+    let mut converted = Map::new();
+    converted.insert(
+        "type".into(),
+        tool.get("type")
+            .cloned()
+            .unwrap_or_else(|| json!("function")),
+    );
+    for key in FUNCTION_DETAIL_KEYS {
+        if let Some(value) = function.get(*key) {
+            converted.insert((*key).to_string(), value.clone());
+        }
+    }
+    Value::Object(converted)
+}
+
+pub(crate) fn decode(data: &Value) -> Decoded {
+    let mut texts = Vec::new();
+    let mut calls = Vec::new();
+    let mut saw_message = false;
+    if let Some(output) = data.get("output").and_then(Value::as_array) {
+        for item in output {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    saw_message = true;
+                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                        for part in parts {
+                            if part.get("type").and_then(Value::as_str) == Some("output_text") {
+                                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                    texts.push(text.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("function_call") => calls.push(ToolCall {
+                    id: item
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    type_: "function".into(),
+                    function: ToolCallFunction {
+                        name: item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        arguments: item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    },
+                }),
+                _ => {}
+            }
+        }
+    }
+    let tool_calls = if calls.is_empty() { None } else { Some(calls) };
+    let text = if saw_message {
+        Some(texts.concat())
+    } else if tool_calls.is_none() {
+        Some(String::new())
+    } else {
+        None
+    };
+    Decoded {
+        text,
+        tool_calls,
+        response_id: data.get("id").and_then(Value::as_str).map(str::to_string),
+        usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
+        response_metrics: data.get("metrics").filter(|v| !v.is_null()).cloned(),
+        usage_style: UsageStyle::Responses,
+    }
+}
+
+/// Parse one Responses SSE line. `event:` lines are ignored; the type is on the JSON.
+pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
+    let line = line.trim();
+    if line.is_empty() || !line.starts_with("data:") {
+        return None;
+    }
+    let data = line.trim_start_matches("data:").trim();
+    if data == "[DONE]" {
+        return Some(SseStep {
+            done: true,
+            text_delta: None,
+            tool_start: None,
+            tool_arguments: None,
+            usage: None,
+            response_id: None,
+        });
+    }
+    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+        return None;
+    };
+    let event_type = chunk.get("type").and_then(Value::as_str).unwrap_or("");
+    if event_type == "response.output_text.delta" {
+        let delta = chunk.get("delta").and_then(Value::as_str).unwrap_or("");
+        if delta.is_empty() {
+            return None;
+        }
+        return Some(SseStep {
+            done: false,
+            text_delta: Some(delta.to_string()),
+            tool_start: None,
+            tool_arguments: None,
+            usage: None,
+            response_id: None,
+        });
+    }
+    if event_type == "response.output_item.added"
+        && chunk.pointer("/item/type").and_then(Value::as_str) == Some("function_call")
+    {
+        let item = &chunk["item"];
+        return Some(SseStep {
+            done: false,
+            text_delta: None,
+            tool_start: Some(ToolStart {
+                index: chunk
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                id: item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                arguments: item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            }),
+            tool_arguments: None,
+            usage: None,
+            response_id: None,
+        });
+    }
+    if event_type == "response.function_call_arguments.delta"
+        || event_type == "response.function_call_arguments.done"
+    {
+        let text = if event_type.ends_with(".done") {
+            chunk.get("arguments").and_then(Value::as_str).unwrap_or("")
+        } else {
+            chunk.get("delta").and_then(Value::as_str).unwrap_or("")
+        };
+        return Some(SseStep {
+            done: false,
+            text_delta: None,
+            tool_start: None,
+            tool_arguments: Some(ToolArguments {
+                index: chunk
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                replace: event_type.ends_with(".done"),
+                text: text.to_string(),
+            }),
+            usage: None,
+            response_id: None,
+        });
+    }
+    if matches!(
+        event_type,
+        "response.completed" | "response.failed" | "response.incomplete"
+    ) {
+        let resp = chunk.get("response").cloned().unwrap_or(Value::Null);
+        return Some(SseStep {
+            done: true,
+            text_delta: None,
+            tool_start: None,
+            tool_arguments: None,
+            usage: resp.get("usage").filter(|v| !v.is_null()).cloned(),
+            response_id: resp.get("id").and_then(Value::as_str).map(str::to_string),
+        });
+    }
+    if let Some(id) = chunk.pointer("/response/id").and_then(Value::as_str) {
+        return Some(SseStep {
+            done: false,
+            text_delta: None,
+            tool_start: None,
+            tool_arguments: None,
+            usage: None,
+            response_id: Some(id.to_string()),
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Responses uses `input`, `instructions`, and `max_output_tokens` without stream_options.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn responses_body_shape() {
+        let args = OpenaiHttpBackendArgs {
+            model: "m".into(),
+            stream: true,
+            ..Default::default()
+        };
+        let mut request = GenerationRequest::new("next", 3, Some(5));
+        request.prefix = Some("be brief".into());
+        let history = [HistoryMessage {
+            role: "user".into(),
+            content: "prev".into(),
+            ..Default::default()
+        }];
+        let body = build_responses_body(&args, &request, &history);
+        assert_eq!(body["stream"], true);
+        assert!(body.get("stream_options").is_none());
+        assert_eq!(body["max_output_tokens"], 5);
+        assert_eq!(body["instructions"], "be brief");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(body["input"][0]["content"][0]["text"], "prev");
+        assert_eq!(body["input"][1]["content"][0]["text"], "next");
+    }
+
+    /// Server history sends the previous response id and skips replayed turns.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn server_history_uses_previous_response_id() {
+        let args = OpenaiHttpBackendArgs {
+            model: "m".into(),
+            stream: false,
+            server_history: true,
+            ..Default::default()
+        };
+        let request = GenerationRequest::new("next", 1, Some(2));
+        let history = [HistoryMessage {
+            role: "assistant".into(),
+            content: "old".into(),
+            response_id: Some("resp_1".into()),
+            ..Default::default()
+        }];
+        let body = build_responses_body(&args, &request, &history);
+        assert_eq!(body["previous_response_id"], "resp_1");
+        assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(body["input"][0]["content"][0]["text"], "next");
+    }
+
+    /// Chat-shaped tool definitions are flattened, and usage uses input/output token names.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn tools_flatten_and_usage_decodes() {
+        let args = OpenaiHttpBackendArgs {
+            model: "m".into(),
+            stream: false,
+            ..Default::default()
+        };
+        let mut request = GenerationRequest::new("ask", 1, Some(4));
+        request.turn_type = TurnType::ClientToolCall;
+        request.tools = Some(guidellm_schemas::default_synthetic_tools());
+        let body = build_responses_body(&args, &request, &[]);
+        assert_eq!(body["tools"][0]["name"], "get_data");
+        assert!(body["tools"][0].get("function").is_none());
+        assert!(body.get("max_output_tokens").is_none());
+
+        let data = json!({
+            "id": "resp_9",
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": "hi"}]
+            }],
+            "usage": {"input_tokens": 3, "output_tokens": 1}
+        });
+        let decoded = decode(&data);
+        assert_eq!(decoded.text.as_deref(), Some("hi"));
+        assert_eq!(decoded.response_id.as_deref(), Some("resp_9"));
+        assert_eq!(decoded.usage.unwrap()["output_tokens"], 1);
+    }
+
+    /// Text deltas and the completed event finish the stream and carry usage.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn sse_text_and_completed() {
+        assert!(sse_line("event: response.output_text.delta").is_none());
+        let step = sse_line(r#"data: {"type":"response.output_text.delta","delta":"Hi"}"#).unwrap();
+        assert_eq!(step.text_delta.as_deref(), Some("Hi"));
+        assert!(!step.done);
+        let done = sse_line(
+            r#"data: {"type":"response.completed","response":{"id":"resp_2","usage":{"input_tokens":2,"output_tokens":1}}}"#,
+        )
+        .unwrap();
+        assert!(done.done);
+        assert_eq!(done.response_id.as_deref(), Some("resp_2"));
+        assert_eq!(done.usage.unwrap()["input_tokens"], 2);
+    }
+}

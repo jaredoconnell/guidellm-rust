@@ -7,7 +7,10 @@
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
-use crate::args::{BackendArgs, ConstraintArgs, DataArgs, OutputArgs, ProfileArgs, TokenizerArgs};
+use crate::args::{
+    BackendArgs, ConstraintArgs, DataArgs, DataColumnMapperArgs, OutputArgs, ProfileArgs,
+    TokenizerArgs,
+};
 use crate::overrides::parse_overrides;
 use crate::scenario::{cli_field, cli_field_list, BenchmarkScenario, ScenarioError};
 
@@ -126,6 +129,7 @@ pub struct RunSpec {
     pub profile: Option<String>,
     pub constraints: Vec<String>,
     pub data: Vec<String>,
+    pub data_column_mapper: Option<String>,
     pub outputs: Vec<String>,
     /// `--override KEY VALUES` pairs.
     pub overrides: Vec<(String, String)>,
@@ -162,6 +166,14 @@ pub fn build_run_scenario(spec: &RunSpec) -> Result<BenchmarkScenario, ScenarioE
     }
     if !spec.data.is_empty() {
         insert_registry_list::<DataArgs>(&mut fields, "data", "--data", &spec.data)?;
+    }
+    if let Some(raw) = &spec.data_column_mapper {
+        insert_registry::<DataColumnMapperArgs>(
+            &mut fields,
+            "data_column_mapper",
+            "--data-column-mapper",
+            raw,
+        )?;
     }
     if !spec.outputs.is_empty() {
         insert_registry_list::<OutputArgs>(&mut fields, "outputs", "--output", &spec.outputs)?;

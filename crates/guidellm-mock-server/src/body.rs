@@ -417,6 +417,10 @@ pub(crate) fn detokenize_body(pool: &Pool, tokens: u64) -> Bytes {
     pool.freeze(buf)
 }
 
+pub(crate) fn pooling_body() -> Bytes {
+    Bytes::from_static(br#"{"id":"pool_mock","data":[0.0]}"#)
+}
+
 pub(crate) fn embeddings_body(pool: &Pool, usage: &UsageStats) -> Bytes {
     let mut buf = pool.take();
     put(

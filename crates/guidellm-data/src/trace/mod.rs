@@ -5,4 +5,4 @@ mod load;
 mod prompt;
 mod session;
 
-pub use load::load_trace_graphs;
+pub use load::{load_pooling_graphs, load_trace_graphs};

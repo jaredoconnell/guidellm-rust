@@ -35,6 +35,10 @@ pub struct OpenaiHttpBackendArgs {
     pub validate_backend: bool,
     #[serde(default = "default_true")]
     pub stream: bool,
+    /// Send `previous_response_id` instead of replaying history.
+    /// Valid only with `request_format=/v1/responses`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub server_history: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
     /// What to do when a client tool-call turn returns no tool calls.
@@ -58,6 +62,12 @@ pub enum RequestFormat {
     ChatCompletions,
     #[serde(rename = "/v1/completions")]
     Completions,
+    #[serde(rename = "/v1/responses")]
+    Responses,
+    #[serde(rename = "/v1/embeddings")]
+    Embeddings,
+    #[serde(rename = "/pooling")]
+    Pooling,
 }
 
 impl RequestFormat {
@@ -65,6 +75,9 @@ impl RequestFormat {
         match self {
             Self::ChatCompletions => "/v1/chat/completions",
             Self::Completions => "/v1/completions",
+            Self::Responses => "/v1/responses",
+            Self::Embeddings => "/v1/embeddings",
+            Self::Pooling => "/pooling",
         }
     }
 }
@@ -82,6 +95,9 @@ fn default_true() -> bool {
 }
 fn default_tool_call_missing() -> String {
     "error_stop".into()
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 fn is_default_tool_call_missing(value: &str) -> bool {
     value == "error_stop"
@@ -101,6 +117,7 @@ impl Default for OpenaiHttpBackendArgs {
             verify: false,
             validate_backend: true,
             stream: true,
+            server_history: false,
             max_tokens: None,
             tool_call_missing_behavior: default_tool_call_missing(),
         }
@@ -1264,6 +1281,8 @@ pub struct BenchmarkArgs {
     pub data: Vec<DataArgs>,
     #[serde(default = "default_outputs")]
     pub outputs: Vec<OutputArgs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_column_mapper: Option<DataColumnMapperArgs>,
     #[serde(default)]
     pub metrics: GenerativeMetricsArgs,
     #[serde(default = "default_seed")]
@@ -1282,8 +1301,40 @@ fn default_seed() -> u64 {
     42
 }
 
+/// Column mapping for file datasets. Only the pooling mapper is implemented.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DataColumnMapperArgs {
+    /// Map dataset column `prompt` onto the pooling request object.
+    #[serde(rename = "pooling_column_mapper")]
+    PoolingColumnMapper,
+}
+
 impl BenchmarkArgs {
     pub fn validate(&self) -> Result<(), String> {
+        if self.backend.as_openai().server_history
+            && self.backend.as_openai().request_format != RequestFormat::Responses
+        {
+            return Err(format!(
+                "server_history=true is only supported with request_format=/v1/responses. Current request_format: '{}'",
+                self.backend.as_openai().request_format
+            ));
+        }
+        if self.data_column_mapper.is_some() {
+            for d in &self.data {
+                match d {
+                    DataArgs::JsonFile { .. }
+                    | DataArgs::ParquetFile { .. }
+                    | DataArgs::HuggingFace { .. } => {}
+                    _ => {
+                        return Err(
+                            "pooling_column_mapper requires json_file, parquet_file, or huggingface data"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
         if self.data.is_empty() {
             return Err("at least one --data source is required".into());
         }

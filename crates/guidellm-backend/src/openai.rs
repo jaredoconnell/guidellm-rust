@@ -14,6 +14,10 @@ use reqwest::Client;
 use serde_json::{json, Map, Value};
 use tracing::{debug, warn};
 
+use crate::formats::{
+    build_embeddings_body, build_pooling_body, build_responses_body, decode_embeddings,
+    decode_pooling, decode_responses, responses_sse_line, UsageStyle,
+};
 use crate::{Backend, BackendError, HistoryMessage, ResolveOutcome};
 
 fn now() -> f64 {
@@ -43,23 +47,40 @@ impl OpenaiHttpBackend {
         format!("{base}/{path}")
     }
 
+    /// Body plus whether this call should read an SSE stream.
+    /// Embeddings ignore `args.stream` and always use one JSON response.
     fn build_body(
         &self,
         request: &GenerationRequest,
         history: &[HistoryMessage],
-    ) -> Result<Value, BackendError> {
+    ) -> Result<(Value, bool), BackendError> {
         match self.args.request_format {
-            RequestFormat::ChatCompletions => Ok(build_chat_body(&self.args, request, history)),
+            RequestFormat::ChatCompletions => Ok((
+                build_chat_body(&self.args, request, history),
+                self.args.stream,
+            )),
             RequestFormat::Completions => {
                 if matches!(
                     request.turn_type,
                     TurnType::ClientToolCall | TurnType::ToolResponseInjection
                 ) {
                     return Err(BackendError::UnsupportedFormat(
-                        "tool turns require request_format=/v1/chat/completions".into(),
+                        "tool turns require request_format=/v1/chat/completions or /v1/responses"
+                            .into(),
                     ));
                 }
-                Ok(build_completions_body(&self.args, request, history))
+                Ok((
+                    build_completions_body(&self.args, request, history),
+                    self.args.stream,
+                ))
+            }
+            RequestFormat::Responses => Ok((
+                build_responses_body(&self.args, request, history),
+                self.args.stream,
+            )),
+            RequestFormat::Embeddings => Ok((build_embeddings_body(&self.args, request), false)),
+            RequestFormat::Pooling => {
+                Ok((build_pooling_body(&self.args, request), self.args.stream))
             }
         }
     }
@@ -316,7 +337,14 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn add_line(&mut self, line: &str, is_chat: bool) -> bool {
+    fn add_line(&mut self, line: &str, format: RequestFormat) -> bool {
+        if format == RequestFormat::Responses {
+            return self.add_responses_line(line);
+        }
+        let is_chat = matches!(
+            format,
+            RequestFormat::ChatCompletions | RequestFormat::Pooling
+        );
         let line = line.trim();
         if line.is_empty() {
             return false;
@@ -377,6 +405,57 @@ impl StreamState {
         false
     }
 
+    fn add_responses_line(&mut self, line: &str) -> bool {
+        let Some(step) = responses_sse_line(line) else {
+            return false;
+        };
+        if self.response_id.is_none() {
+            self.response_id = step.response_id.clone();
+        }
+        if let Some(usage) = step.usage {
+            self.usage = Some(usage);
+        }
+        if let Some(delta) = step.text_delta {
+            self.note_token();
+            self.text.push_str(&delta);
+        }
+        if let Some(start) = step.tool_start {
+            self.note_token();
+            self.ensure_tool_slot(start.index);
+            let call = &mut self.tool_calls[start.index];
+            call.id = start.id;
+            call.function.name = start.name;
+            call.function.arguments = start.arguments;
+        }
+        if let Some(arguments) = step.tool_arguments {
+            self.note_token();
+            self.ensure_tool_slot(arguments.index);
+            let call = &mut self.tool_calls[arguments.index];
+            if arguments.replace {
+                call.function.arguments = arguments.text;
+            } else {
+                call.function.arguments.push_str(&arguments.text);
+            }
+        }
+        step.done
+    }
+
+    fn ensure_tool_slot(&mut self, index: usize) {
+        if self.tool_calls.len() <= index {
+            self.tool_calls.resize(
+                index + 1,
+                ToolCall {
+                    id: String::new(),
+                    type_: "function".into(),
+                    function: ToolCallFunction {
+                        name: String::new(),
+                        arguments: String::new(),
+                    },
+                },
+            );
+        }
+    }
+
     fn note_token(&mut self) {
         let t = now();
         if self.first_token_at.is_none() {
@@ -427,6 +506,7 @@ impl StreamState {
         &self,
         request: &GenerationRequest,
         history: &[HistoryMessage],
+        usage_style: UsageStyle,
     ) -> GenerationResponse {
         let text = if self.text.is_empty() {
             None
@@ -438,15 +518,41 @@ impl StreamState {
         } else {
             Some(self.tool_calls.clone())
         };
-        finish_response(
-            request,
-            history,
-            self.response_id.clone(),
+        let decoded = crate::formats::Decoded {
             text,
             tool_calls,
-            self.usage.as_ref(),
-            self.response_metrics.clone(),
-        )
+            response_id: self.response_id.clone(),
+            usage: self.usage.clone(),
+            response_metrics: self.response_metrics.clone(),
+            usage_style,
+        };
+        finish_response(request, history, &decoded)
+    }
+}
+
+fn decode_chat(data: &Value) -> crate::formats::Decoded {
+    let raw_text = data
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str());
+    crate::formats::Decoded {
+        text: raw_text.filter(|text| !text.is_empty()).map(str::to_string),
+        tool_calls: parse_tool_calls(data.pointer("/choices/0/message/tool_calls")),
+        response_id: data.get("id").and_then(|v| v.as_str()).map(str::to_string),
+        usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
+        response_metrics: data.get("metrics").filter(|v| !v.is_null()).cloned(),
+        usage_style: UsageStyle::Chat,
+    }
+}
+
+fn decode_completions(data: &Value) -> crate::formats::Decoded {
+    let raw_text = data.pointer("/choices/0/text").and_then(|v| v.as_str());
+    crate::formats::Decoded {
+        text: raw_text.filter(|text| !text.is_empty()).map(str::to_string),
+        tool_calls: None,
+        response_id: data.get("id").and_then(|v| v.as_str()).map(str::to_string),
+        usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
+        response_metrics: data.get("metrics").filter(|v| !v.is_null()).cloned(),
+        usage_style: UsageStyle::Chat,
     }
 }
 
@@ -462,17 +568,17 @@ fn parse_tool_calls(value: Option<&Value>) -> Option<Vec<ToolCall>> {
 fn finish_response(
     request: &GenerationRequest,
     history: &[HistoryMessage],
-    response_id: Option<String>,
-    text: Option<String>,
-    tool_calls: Option<Vec<ToolCall>>,
-    usage: Option<&Value>,
-    response_metrics: Option<Value>,
+    decoded: &crate::formats::Decoded,
 ) -> GenerationResponse {
-    let text_for_metrics = text.as_deref().unwrap_or("");
-    let (input, mut output) = extract_metrics(usage, text_for_metrics);
-    if let Some(calls) = &tool_calls {
+    let text_for_metrics = decoded.text.as_deref().unwrap_or("");
+    let (input, mut output) = extract_metrics(
+        decoded.usage.as_ref(),
+        text_for_metrics,
+        decoded.usage_style,
+    );
+    if let Some(calls) = &decoded.tool_calls {
         output.tool_call_count = Some(calls.len() as u64);
-        if text.is_none() {
+        if decoded.text.is_none() {
             output.tool_call_tokens = output.text_tokens;
         } else {
             output.mixed_content_tool_tokens = output.text_tokens;
@@ -480,12 +586,12 @@ fn finish_response(
     }
     GenerationResponse {
         request_id: Some(request.request_id.clone()),
-        response_id,
-        text,
+        response_id: decoded.response_id.clone(),
+        text: decoded.text.clone(),
         input_metrics: input,
         output_metrics: output,
-        response_metrics,
-        tool_calls,
+        response_metrics: decoded.response_metrics.clone(),
+        tool_calls: decoded.tool_calls.clone(),
         injected_tool_messages: injection_tool_messages(request, history),
     }
 }
@@ -512,32 +618,74 @@ fn apply_missing_tool_call(
     }
 }
 
-fn extract_metrics(usage: Option<&Value>, text: &str) -> (UsageMetrics, UsageMetrics) {
+fn token_field(usage: &Value, details: &str, detail_key: &str, top_key: &str) -> Option<u64> {
+    usage
+        .pointer(&format!("/{details}/{detail_key}"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get(top_key).and_then(|v| v.as_u64()))
+}
+
+fn extract_metrics(
+    usage: Option<&Value>,
+    text: &str,
+    style: UsageStyle,
+) -> (UsageMetrics, UsageMetrics) {
     let mut input = UsageMetrics::default();
     let mut output = UsageMetrics::default();
     if let Some(u) = usage {
-        if let Some(p) = u
-            .pointer("/prompt_tokens_details/prompt_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| u.get("prompt_tokens").and_then(|v| v.as_u64()))
-        {
-            input.text_tokens = Some(p);
-            input.total_tokens = Some(p);
-        }
-        if let Some(c) = u
-            .get("prompt_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(|v| v.as_u64())
-        {
-            input.cached_tokens = Some(c);
-        }
-        if let Some(c) = u
-            .pointer("/completion_tokens_details/completion_tokens")
-            .and_then(|v| v.as_u64())
-            .or_else(|| u.get("completion_tokens").and_then(|v| v.as_u64()))
-        {
-            output.text_tokens = Some(c);
-            output.total_tokens = Some(c);
+        match style {
+            UsageStyle::Embeddings => {
+                if let Some(p) = u.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                    input.text_tokens = Some(p);
+                    input.total_tokens = Some(p);
+                }
+                return (input, output);
+            }
+            UsageStyle::Chat => {
+                if let Some(p) =
+                    token_field(u, "prompt_tokens_details", "prompt_tokens", "prompt_tokens")
+                {
+                    input.text_tokens = Some(p);
+                    input.total_tokens = Some(p);
+                }
+                if let Some(c) = u
+                    .get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(|v| v.as_u64())
+                {
+                    input.cached_tokens = Some(c);
+                }
+                if let Some(c) = token_field(
+                    u,
+                    "completion_tokens_details",
+                    "completion_tokens",
+                    "completion_tokens",
+                ) {
+                    output.text_tokens = Some(c);
+                    output.total_tokens = Some(c);
+                }
+            }
+            UsageStyle::Responses => {
+                if let Some(p) =
+                    token_field(u, "input_tokens_details", "text_tokens", "input_tokens")
+                {
+                    input.text_tokens = Some(p);
+                    input.total_tokens = Some(p);
+                }
+                if let Some(c) = u
+                    .get("input_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(|v| v.as_u64())
+                {
+                    input.cached_tokens = Some(c);
+                }
+                if let Some(c) =
+                    token_field(u, "output_tokens_details", "text_tokens", "output_tokens")
+                {
+                    output.text_tokens = Some(c);
+                    output.total_tokens = Some(c);
+                }
+            }
         }
     }
     if !text.is_empty() {
@@ -628,8 +776,8 @@ impl Backend for OpenaiHttpBackend {
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<ResolveOutcome, BackendError> {
         let client = self.client.as_ref().ok_or(BackendError::NotStarted)?;
-        let body = self.build_body(request, history)?;
-        let request_args = Some(encode_request_args(&body, self.args.stream));
+        let (body, stream) = self.build_body(request, history)?;
+        let request_args = Some(encode_request_args(&body, stream));
         let url = self.endpoint();
 
         info.status = RequestStatus::InProgress;
@@ -641,9 +789,14 @@ impl Backend for OpenaiHttpBackend {
             req = req.bearer_auth(key);
         }
 
-        let is_chat = matches!(self.args.request_format, RequestFormat::ChatCompletions);
+        let format = self.args.request_format;
+        let usage_style = match format {
+            RequestFormat::Responses => UsageStyle::Responses,
+            RequestFormat::Embeddings => UsageStyle::Embeddings,
+            _ => UsageStyle::Chat,
+        };
 
-        if !self.args.stream {
+        if !stream {
             let send = req.send();
             let resp = tokio::select! {
                 biased;
@@ -678,29 +831,15 @@ impl Backend for OpenaiHttpBackend {
                     request_args: request_args.clone(),
                 });
             }
-            let raw_text = if is_chat {
-                data.pointer("/choices/0/message/content")
-                    .and_then(|v| v.as_str())
-            } else {
-                data.pointer("/choices/0/text").and_then(|v| v.as_str())
+            let decoded = match format {
+                RequestFormat::Responses => decode_responses(&data),
+                RequestFormat::Embeddings => decode_embeddings(&data),
+                RequestFormat::Pooling => decode_pooling(&data),
+                RequestFormat::ChatCompletions => decode_chat(&data),
+                RequestFormat::Completions => decode_completions(&data),
             };
-            let text = raw_text.filter(|text| !text.is_empty()).map(str::to_string);
-            let tool_calls = if is_chat {
-                parse_tool_calls(data.pointer("/choices/0/message/tool_calls"))
-            } else {
-                None
-            };
-            let response_id = data.get("id").and_then(|v| v.as_str()).map(str::to_string);
             info.status = RequestStatus::Completed;
-            let response = finish_response(
-                request,
-                history,
-                response_id,
-                text,
-                tool_calls,
-                data.get("usage"),
-                data.get("metrics").filter(|v| !v.is_null()).cloned(),
-            );
+            let response = finish_response(request, history, &decoded);
             apply_missing_tool_call(
                 &mut info,
                 request,
@@ -770,13 +909,13 @@ impl Backend for OpenaiHttpBackend {
                             while let Some(idx) = buffer.find('\n') {
                                 let line = buffer[..idx].to_string();
                                 buffer.drain(..=idx);
-                                if state.add_line(&line, is_chat) {
+                                if state.add_line(&line, format) {
                                     // Stream completed normally.
                                     info.timings.request_end = Some(now());
                                     apply_stream_timings(&mut info, &state);
                                     info.status = RequestStatus::Completed;
                                     info.timings.resolve_end = Some(now());
-                                    let response = state.compile(request, history);
+                                    let response = state.compile(request, history, usage_style);
                                     apply_missing_tool_call(
                                         &mut info,
                                         request,
@@ -803,7 +942,7 @@ impl Backend for OpenaiHttpBackend {
                             info.timings.resolve_end = Some(now());
                             apply_stream_timings(&mut info, &state);
                             return Ok(ResolveOutcome {
-                                response: state.compile(request, history),
+                                response: state.compile(request, history, usage_style),
                                 info,
                                 request_args: request_args.clone(),
                             });
@@ -816,7 +955,7 @@ impl Backend for OpenaiHttpBackend {
 
         // Process any remaining buffered lines.
         for line in buffer.lines() {
-            let _ = state.add_line(line, is_chat);
+            let _ = state.add_line(line, format);
         }
 
         apply_stream_timings(&mut info, &state);
@@ -824,7 +963,7 @@ impl Backend for OpenaiHttpBackend {
         info.timings.resolve_end = Some(now());
 
         // Critical: compile partial usage before surfacing cancel.
-        let response = state.compile(request, history);
+        let response = state.compile(request, history, usage_style);
         if cancelled || cancel.is_cancelled() {
             debug!(
                 tokens = ?response.output_metrics.text_tokens,
@@ -933,6 +1072,7 @@ mod body_tests {
                 },
             }]),
             tool_call_id: None,
+            response_id: None,
         }];
         let injected = build_chat_body(&args, &injection, &history);
         assert_eq!(injected["messages"][1]["role"], "tool");
@@ -948,14 +1088,14 @@ mod body_tests {
         let mut state = StreamState::default();
         assert!(!state.add_line(
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_data","arguments":""}}]}}]}"#,
-            true,
+            RequestFormat::ChatCompletions,
         ));
         assert!(!state.add_line(
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#,
-            true,
+            RequestFormat::ChatCompletions,
         ));
         let request = GenerationRequest::new("ask", 1, None);
-        let response = state.compile(&request, &[]);
+        let response = state.compile(&request, &[], UsageStyle::Chat);
         let calls = response.tool_calls.unwrap();
         assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].function.name, "get_data");

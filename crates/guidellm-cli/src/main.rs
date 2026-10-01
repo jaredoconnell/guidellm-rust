@@ -66,6 +66,10 @@ struct RunArgs {
     #[arg(long = "data")]
     data: Vec<String>,
 
+    /// Map file-dataset columns (`kind=pooling_column_mapper`).
+    #[arg(long = "data-column-mapper")]
+    data_column_mapper: Option<String>,
+
     /// Output formats (repeatable; `kind=console|json|yaml|html`). Default: console + json.
     #[arg(long = "output")]
     outputs: Vec<String>,
@@ -421,6 +425,7 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
         profile: args.profile,
         constraints: args.constraints,
         data: args.data,
+        data_column_mapper: args.data_column_mapper,
         outputs: args.outputs,
         overrides,
     }) {

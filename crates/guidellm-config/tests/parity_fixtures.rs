@@ -51,6 +51,10 @@ fn load_spec(dir: &Path) -> RunSpec {
             .map(|s| s.to_string()),
         constraints: strings("constraints"),
         data: strings("data"),
+        data_column_mapper: input
+            .get("data_column_mapper")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
         outputs: strings("outputs"),
         overrides,
     }
@@ -113,7 +117,7 @@ fn unsupported_docs_examples_error() {
             dir.display()
         );
     }
-    assert!(saw >= 5, "expected unsupported feature exemplars");
+    assert!(saw >= 4, "expected unsupported feature exemplars");
 }
 
 /// Scenario files accept kebab-case keys.
@@ -168,6 +172,7 @@ fn validation_matrix() {
             )),
             profile: profile.map(|s| s.to_string()),
             data: vec![data.into()],
+            data_column_mapper: None,
             constraints: constraints.iter().map(|s| (*s).to_string()).collect(),
             outputs: vec!["kind=console".into()],
             ..Default::default()
@@ -193,6 +198,7 @@ fn validation_matrix() {
         ),
         profile: Some("kind=concurrent".into()),
         data: vec!["kind=synthetic_text,prompt_tokens=1".into()],
+        data_column_mapper: None,
         outputs: vec!["kind=console".into()],
         ..Default::default()
     };
@@ -206,10 +212,30 @@ fn validation_matrix() {
         "kind=synthetic_text,prompt_tokens=1",
         "/v1/embeddings",
     );
-    assert!(build_run_scenario(&fmt)
+    assert_eq!(
+        build_run_scenario(&fmt)
+            .unwrap()
+            .spec
+            .backend
+            .as_openai()
+            .request_format,
+        guidellm_config::RequestFormat::Embeddings
+    );
+    let history = base(
+        None,
+        &[],
+        "kind=synthetic_text,prompt_tokens=1",
+        "/v1/chat/completions",
+    );
+    let mut history = history;
+    history.backend = Some(
+        "kind=openai_http,target=http://localhost:8000,request_format=/v1/chat/completions,server_history=true,validate_backend=false"
+            .into(),
+    );
+    assert!(build_run_scenario(&history)
         .unwrap_err()
         .to_string()
-        .contains("/v1/embeddings"));
+        .contains("server_history"));
     let window = base(
         None,
         &["kind=max_error_rate,rate=0.05,window=0"],

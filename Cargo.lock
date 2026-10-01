@@ -909,6 +909,7 @@ dependencies = [
  "bytes",
  "futures",
  "guidellm-config",
+ "guidellm-mock-server",
  "guidellm-schemas",
  "reqwest",
  "serde",
