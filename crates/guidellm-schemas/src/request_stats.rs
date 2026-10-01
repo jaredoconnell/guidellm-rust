@@ -94,21 +94,26 @@ impl GenerativeRequestStats {
                 completed,
                 result.info.timings.token_iterations,
             ),
-            None => {
-                if completed {
-                    (
-                        result.request.input_metrics.clone(),
-                        result.request.output_metrics.clone(),
-                    )
-                } else {
-                    (
-                        result.request.input_metrics.clone(),
-                        UsageMetrics::default(),
-                    )
-                }
-            }
+            None if completed => (
+                result.request.input_metrics.clone(),
+                result.request.output_metrics.clone(),
+            ),
+            None => (
+                result.request.input_metrics.clone(),
+                UsageMetrics::default(),
+            ),
         };
+        Self::from_result_with_metrics(result, input, output)
+    }
 
+    /// Same as `from_result`, but takes already-computed `(input, output)`
+    /// usage metrics. Lets callers that already ran `compile_stats` (e.g.
+    /// `MetricsAccumulator::update`) avoid recomputing it.
+    pub fn from_result_with_metrics(
+        result: &RequestResult,
+        input: UsageMetrics,
+        output: UsageMetrics,
+    ) -> Self {
         let mut info = result.info.clone();
         // Python serializes these computed fields on RequestInfo.
         info.started_at = info.timings.request_start.or(info.timings.resolve_start);

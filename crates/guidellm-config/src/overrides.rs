@@ -141,9 +141,7 @@ pub fn resolve_to_single_benchmark(
                     ));
                 }
                 // rate lists extend like concurrent streams
-                let mut rates = a.rate.clone();
-                rates.extend(b.rate.iter().copied());
-                a.rate = rates;
+                a.rate.extend(b.rate.iter().copied());
             }
             _ => {
                 return Err(OverrideError::Message(

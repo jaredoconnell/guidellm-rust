@@ -18,7 +18,7 @@ use guidellm_report::{
     load_report_for_export, write_outputs, GenerativeBenchmark, GenerativeBenchmarksReport,
 };
 use guidellm_scheduler::{ArrivalPlan, Scheduler, StrategyConfig, StrategyStopReason};
-use guidellm_schemas::MetricsAccumulator;
+use guidellm_schemas::{ConversationGraph, MetricsAccumulator};
 use guidellm_tokenizer::{HfTokenizer, Tokenizer};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -197,6 +197,45 @@ pub async fn benchmark_with_deps(
         }
     }
 
+    // Finite (non-synthetic) datasets are the same across every strategy in a
+    // sweep, so load/tokenize them once here instead of per-strategy below.
+    // Each strategy still gets its own fresh `GraphSequence` cursor (via
+    // `GraphSequence::once`) over a clone of the cached graphs.
+    let data = scenario
+        .spec
+        .data
+        .first()
+        .ok_or_else(|| BenchmarkError::Message("no data configured".into()))?;
+    let cached_finite: Option<Vec<ConversationGraph>> = if matches!(
+        scenario.spec.data_column_mapper.as_deref(),
+        Some(guidellm_config::DataColumnMapperArgs::PoolingColumnMapper)
+    ) {
+        Some(
+            load_pooling_graphs(data)
+                .await
+                .map_err(|e| BenchmarkError::Message(e.to_string()))?,
+        )
+    } else if data.is_trace() {
+        Some(
+            load_trace_graphs(data, tokenizer.as_ref(), scenario.spec.seed)
+                .await
+                .map_err(|e| BenchmarkError::Message(e.to_string()))?,
+        )
+    } else if data.is_synthetic() {
+        None
+    } else {
+        Some(
+            load_finite_dataset(
+                &scenario.spec.data,
+                scenario.spec.data_column_mapper.as_deref(),
+                scenario.spec.data_loader.as_deref(),
+            )
+            .await
+            .map_err(|e| BenchmarkError::Message(e.to_string()))?
+            .into_graphs(),
+        )
+    };
+
     let mut strategy_index = 0usize;
     while let Some(strategy) = driver.next_strategy(strategy_index) {
         let strategy_label = strategy.label();
@@ -211,39 +250,7 @@ pub async fn benchmark_with_deps(
             "starting strategy"
         );
 
-        let data = scenario
-            .spec
-            .data
-            .first()
-            .ok_or_else(|| BenchmarkError::Message("no data configured".into()))?;
-        let finite = if matches!(
-            scenario.spec.data_column_mapper.as_deref(),
-            Some(guidellm_config::DataColumnMapperArgs::PoolingColumnMapper)
-        ) {
-            Some(GraphSequence::once(
-                load_pooling_graphs(data)
-                    .await
-                    .map_err(|e| BenchmarkError::Message(e.to_string()))?,
-            ))
-        } else if data.is_trace() {
-            Some(GraphSequence::once(
-                load_trace_graphs(data, tokenizer.as_ref(), scenario.spec.seed)
-                    .await
-                    .map_err(|e| BenchmarkError::Message(e.to_string()))?,
-            ))
-        } else if data.is_synthetic() {
-            None
-        } else {
-            Some(
-                load_finite_dataset(
-                    &scenario.spec.data,
-                    scenario.spec.data_column_mapper.as_deref(),
-                    scenario.spec.data_loader.as_deref(),
-                )
-                .await
-                .map_err(|e| BenchmarkError::Message(e.to_string()))?,
-            )
-        };
+        let finite = cached_finite.clone().map(GraphSequence::once);
         let mut generator = if finite.is_none() {
             Some(SyntheticTextGenerator::from_data_args(
                 data,
@@ -399,9 +406,7 @@ pub async fn benchmark_with_deps(
                 environment: serde_json::json!({"kind": "rust"}),
             },
             scheduler_state: guidellm_report::SchedulerState {
-                start_time: strategy_metrics
-                    .start_time
-                    .unwrap_or(window.request_start),
+                start_time: strategy_metrics.start_time.unwrap_or(window.request_start),
                 end_time: Some(end_time),
                 created_requests: metrics.request_totals.total,
                 successful_requests: metrics.request_totals.successful,

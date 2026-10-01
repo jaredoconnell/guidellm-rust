@@ -154,7 +154,7 @@ fn history_message_json(message: &HistoryMessage) -> Value {
     if message.role == "tool" {
         return json!({
             "role": "tool",
-            "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
+            "tool_call_id": message.tool_call_id.as_deref().unwrap_or(""),
             "content": message.content,
         });
     }
@@ -298,7 +298,10 @@ fn build_completions_body(
         prompt.push('\n');
     }
     for h in history {
-        prompt.push_str(&format!("{}: {}\n", h.role, h.content));
+        prompt.push_str(&h.role);
+        prompt.push_str(": ");
+        prompt.push_str(&h.content);
+        prompt.push('\n');
     }
     if let Some(text) = &request.text {
         prompt.push_str(text);
@@ -416,7 +419,7 @@ impl StreamState {
             return false;
         };
         if self.response_id.is_none() {
-            self.response_id = step.response_id.clone();
+            self.response_id = step.response_id;
         }
         if let Some(usage) = step.usage {
             self.usage = Some(usage);
@@ -626,8 +629,9 @@ fn apply_missing_tool_call(
 
 fn token_field(usage: &Value, details: &str, detail_key: &str, top_key: &str) -> Option<u64> {
     usage
-        .pointer(&format!("/{details}/{detail_key}"))
-        .and_then(|v| v.as_u64())
+        .get(details)
+        .and_then(|d| d.get(detail_key))
+        .and_then(Value::as_u64)
         .or_else(|| usage.get(top_key).and_then(|v| v.as_u64()))
 }
 
@@ -918,11 +922,17 @@ impl Backend for OpenaiHttpBackend {
                     match next {
                         Some(Ok(chunk)) => {
                             buffer.push_str(&String::from_utf8_lossy(&chunk));
-                            while let Some(idx) = buffer.find('\n') {
-                                let line = buffer[..idx].to_string();
-                                buffer.drain(..=idx);
-                                if state.add_line(&line, format) {
-                                    // Stream completed normally.
+                            // Scan with a cursor and drain all fully-consumed
+                            // lines once per chunk, instead of once per line.
+                            let mut consumed = 0;
+                            while let Some(idx) = buffer[consumed..].find('\n') {
+                                let line_end = consumed + idx;
+                                let completed =
+                                    state.add_line(&buffer[consumed..line_end], format);
+                                consumed = line_end + 1;
+                                if completed {
+                                    // Stream completed normally; `buffer` is
+                                    // dropped on return, so no need to drain it.
                                     info.timings.request_end = Some(now());
                                     apply_stream_timings(&mut info, &state);
                                     info.status = RequestStatus::Completed;
@@ -937,10 +947,11 @@ impl Backend for OpenaiHttpBackend {
                                     return Ok(ResolveOutcome {
                                         response,
                                         info,
-                                        request_args: request_args.clone(),
+                                        request_args,
                                     });
                                 }
                             }
+                            buffer.drain(..consumed);
                         }
                         Some(Err(e)) => {
                             if cancel.is_cancelled() {

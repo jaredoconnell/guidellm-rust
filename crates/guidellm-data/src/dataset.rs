@@ -74,11 +74,14 @@ pub async fn load_finite_dataset(
 }
 
 fn text_request(prompt: String) -> GenerationRequest {
+    // Compute metrics from `prompt` before moving it into the request, instead
+    // of cloning it back out of `request.text` afterward.
+    let input = guidellm_schemas::UsageMetrics {
+        text_characters: Some(prompt.chars().count() as u64),
+        text_words: Some(prompt.split_whitespace().count() as u64),
+        ..Default::default()
+    };
     let mut request = GenerationRequest::new(prompt, 0, None);
-    let mut input = guidellm_schemas::UsageMetrics::default();
-    let text = request.text.clone().unwrap_or_default();
-    input.text_characters = Some(text.chars().count() as u64);
-    input.text_words = Some(text.split_whitespace().count() as u64);
     request.input_metrics = input;
     request
 }

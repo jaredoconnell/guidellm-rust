@@ -553,7 +553,10 @@ impl MetricsAccumulator {
             self.end = Some(self.end.map_or(t, |e| e.max(t)));
         }
 
-        let stats = GenerativeRequestStats::from_result(result, self.prefer_response_metrics);
+        // `input`/`output` were already computed above; avoid recomputing
+        // them inside `from_result` via a second `compile_stats` call.
+        let stats =
+            GenerativeRequestStats::from_result_with_metrics(result, input.clone(), output.clone());
         self.terminal.push(stats.clone());
         match result.info.status {
             RequestStatus::Completed => {
@@ -892,10 +895,9 @@ fn output_tokens_inside(stats: &GenerativeRequestStats, window: &MeasurementWind
         return 0.0;
     };
     let inside = |t: f64| t >= window.measure_start && t <= window.measure_end;
-    if first.is_none() || iters <= 1 {
+    let Some(first) = first.filter(|_| iters > 1) else {
         return if inside(last) { tokens } else { 0.0 };
-    }
-    let first = first.unwrap();
+    };
     if iters == 1 {
         return if inside(first) { tokens } else { 0.0 };
     }
@@ -1092,9 +1094,12 @@ fn status_dist(
         .filter(|s| s.errored)
         .filter_map(&pick)
         .collect();
-    let mut all = ok.clone();
-    all.extend(inc.iter().copied());
-    all.extend(err.iter().copied());
+    let all: Vec<f64> = ok
+        .iter()
+        .chain(inc.iter())
+        .chain(err.iter())
+        .copied()
+        .collect();
     StatusDistribution {
         successful: Some(py_distribution(&ok, confidence)),
         incomplete: Some(py_distribution(&inc, confidence)),

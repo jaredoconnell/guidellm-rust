@@ -542,7 +542,12 @@ async fn execute_graph(
             }
         }
 
-        let permit = branch_sem.clone().acquire_owned().await.unwrap();
+        // `branch_sem` is never closed, so acquiring a permit cannot fail.
+        let permit = branch_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("branch_sem is never closed");
         let backend = Arc::clone(&backend);
         let state_c = Arc::clone(&state);
         let results_tx = results_tx.clone();
@@ -557,7 +562,13 @@ async fn execute_graph(
             let _permit = permit;
             let (request, history, mut info) = {
                 let guard = state_c.lock();
-                let node = guard.graph().nodes.get(&node_id).unwrap();
+                // `claim_node` just confirmed `node_id` is in the graph, and
+                // `graph.nodes` never changes after construction.
+                let node = guard
+                    .graph()
+                    .nodes
+                    .get(&node_id)
+                    .expect("claim_node validated node_id above");
                 let request = node.request.clone();
                 let history = guard.assemble_history(&node_id);
                 let mut info = guard
@@ -574,9 +585,10 @@ async fn execute_graph(
                 info.scheduler_start_time = now();
                 (request, history, info)
             };
-            info.timings.queued = Some(now());
-            info.timings.dequeued = Some(now());
-            info.timings.scheduled_at = Some(now());
+            let dequeued_at = now();
+            info.timings.queued = Some(dequeued_at);
+            info.timings.dequeued = Some(dequeued_at);
+            info.timings.scheduled_at = Some(dequeued_at);
             let target = if matches!(arrival, ArrivalPlan::Scheduled { .. }) {
                 scheduled_target(&arrival, bench_start, &info, &completions_c)
             } else {

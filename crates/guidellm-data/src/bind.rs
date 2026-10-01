@@ -271,7 +271,8 @@ fn merge_partials(parts: Vec<PartialRequest>) -> Option<GenerationRequest> {
         input.text_tokens = Some(tokens);
         input.total_tokens = Some(tokens);
     }
-    let mut request = GenerationRequest::new(text.clone().unwrap_or_default(), 0, output_tokens);
+    // `text` is overwritten right below either way; `new()`'s placeholder is discarded.
+    let mut request = GenerationRequest::new(String::new(), 0, output_tokens);
     if text_empty {
         request.text = None;
     } else {
@@ -447,6 +448,13 @@ impl GraphSequence {
             index: 0,
             cycle: true,
         }
+    }
+
+    /// Take back the underlying graphs, discarding cursor state. Lets a caller
+    /// cache the loaded data and build a fresh `GraphSequence` per use (e.g. once
+    /// per sweep strategy) without re-reading/re-tokenizing the source.
+    pub fn into_graphs(self) -> Vec<ConversationGraph> {
+        self.graphs
     }
 
     pub fn next_graph(&mut self) -> Option<ConversationGraph> {

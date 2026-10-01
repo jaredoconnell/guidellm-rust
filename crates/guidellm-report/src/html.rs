@@ -499,14 +499,9 @@ fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
                 let input_p95 = input.get("p95").cloned().unwrap_or(Value::Null);
                 let output_mean = output.get("mean").cloned().unwrap_or(Value::Null);
                 let output_p95 = output.get("p95").cloned().unwrap_or(Value::Null);
-                if [
-                    input_mean.clone(),
-                    input_p95.clone(),
-                    output_mean.clone(),
-                    output_p95.clone(),
-                ]
-                .iter()
-                .all(|v| v.is_null() || v.as_f64() == Some(0.0))
+                if [&input_mean, &input_p95, &output_mean, &output_p95]
+                    .iter()
+                    .all(|v| v.is_null() || v.as_f64() == Some(0.0))
                 {
                     continue;
                 }
@@ -682,13 +677,13 @@ fn build_metrics_by_turn(benchmark: &Value) -> Option<Value> {
         return None;
     }
     let turn_samples: Vec<Value> = successful.iter().map(turn_sample_from_request).collect();
-    let mut indexes = turn_samples
+    // Only the count of distinct turn indexes is needed, so collect directly
+    // into a set instead of sorting + deduping a `Vec`.
+    let distinct_turn_indexes = turn_samples
         .iter()
         .filter_map(|s| s.get("turn_index").and_then(Value::as_i64))
-        .collect::<Vec<_>>();
-    indexes.sort_unstable();
-    indexes.dedup();
-    if indexes.len() <= 1 {
+        .collect::<std::collections::HashSet<_>>();
+    if distinct_turn_indexes.len() <= 1 {
         return None;
     }
 
@@ -710,7 +705,10 @@ fn build_metrics_by_turn(benchmark: &Value) -> Option<Value> {
     let has_subagents = turn_agents.iter().any(|a| a.3);
     let has_parents = turn_agents.iter().any(|a| !a.3);
     let total_successful = successful.len();
-    let (default_samples, default_note) = if has_subagents && has_parents {
+    // Compute `rows` directly in each branch instead of unifying into a
+    // `default_samples` binding, so the all-requests case can aggregate from
+    // `&turn_samples` without cloning it (it's still needed below).
+    let (rows, default_note) = if has_subagents && has_parents {
         let samples: Vec<Value> = turn_samples
             .iter()
             .filter(|s| !is_subagent(s.get("agent_id").unwrap_or(&Value::Null)))
@@ -721,14 +719,13 @@ fn build_metrics_by_turn(benchmark: &Value) -> Option<Value> {
             samples.len(),
             total_successful
         );
-        (samples, note)
+        (aggregate_turn_rows(&samples), note)
     } else {
         let note = format!(
             "Turn curves use all requests ({total_successful}/{total_successful} requests)."
         );
-        (turn_samples.clone(), note)
+        (aggregate_turn_rows(&turn_samples), note)
     };
-    let rows = aggregate_turn_rows(&default_samples);
     let agents: Vec<Value> = turn_agents
         .into_iter()
         .map(|(id, label, count, is_subagent)| {

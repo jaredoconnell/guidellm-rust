@@ -443,18 +443,21 @@ impl<'a> Parser<'a> {
         if key == Key::ToolChoice && literal == "required" {
             self.scan.tool_choice_required = true;
         }
-        if key == Key::Name
-            && self.tools_depth > 0
-            && self.scan.tool_name.is_none()
-            && !literal.is_empty()
-        {
-            self.scan.tool_name = Some(literal.clone());
-        }
-        if key == Key::Format && self.audio_depth > 0 {
-            let lower = literal.to_ascii_lowercase();
-            if lower.contains("wav") || lower.contains("pcm") {
-                self.audio_wav = true;
+        // `Name`/`Format` are distinct `Key` variants, so this match lets the
+        // `Name` arm move `literal` instead of cloning it.
+        match key {
+            Key::Name
+                if self.tools_depth > 0 && self.scan.tool_name.is_none() && !literal.is_empty() =>
+            {
+                self.scan.tool_name = Some(literal);
             }
+            Key::Format if self.audio_depth > 0 => {
+                let lower = literal.to_ascii_lowercase();
+                if lower.contains("wav") || lower.contains("pcm") {
+                    self.audio_wav = true;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }

@@ -113,7 +113,6 @@ impl HashPromptBuilder {
         size: u64,
         prev: Option<i64>,
     ) -> Result<Vec<u32>, DataError> {
-        let siblings = self.siblings.get(&prev).cloned().unwrap_or_default();
         for attempt in 0..20 {
             self.attempts_used += 1;
             let unique = format!(
@@ -133,7 +132,15 @@ impl HashPromptBuilder {
             if block.len() as u64 != size {
                 continue;
             }
-            if siblings.iter().any(|s| s == &block) {
+            // Borrow the sibling list fresh each attempt instead of cloning it
+            // once up front, regardless of how many attempts are needed.
+            let is_duplicate = self
+                .siblings
+                .get(&prev)
+                .into_iter()
+                .flatten()
+                .any(|s| s == &block);
+            if is_duplicate {
                 continue;
             }
             return Ok(block);

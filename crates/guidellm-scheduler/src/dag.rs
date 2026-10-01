@@ -1,6 +1,6 @@
 //! DAG execution state and history assembly (port of Python scheduler/dag.py).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use guidellm_backend::HistoryMessage;
@@ -47,16 +47,21 @@ impl DAGExecutionState {
         let mut parent_count: HashMap<String, usize> =
             graph.nodes.keys().map(|k| (k.clone(), 0usize)).collect();
 
+        // `incoming`/`outgoing`/`parent_count` are keyed from every node in
+        // `graph`, and `graph.edges` is validated (by `ConversationGraph::validate`)
+        // to only reference existing node ids, so every lookup below succeeds.
         for edge in &graph.edges {
             incoming
                 .get_mut(&edge.target_node_id)
-                .unwrap()
+                .expect("edge target validated against graph nodes")
                 .push(edge.clone());
             outgoing
                 .get_mut(&edge.source_node_id)
-                .unwrap()
+                .expect("edge source validated against graph nodes")
                 .push(edge.clone());
-            *parent_count.get_mut(&edge.target_node_id).unwrap() += 1;
+            *parent_count
+                .get_mut(&edge.target_node_id)
+                .expect("edge target validated against graph nodes") += 1;
         }
 
         let available_after = graph.nodes.keys().map(|k| (k.clone(), 0.0)).collect();
@@ -152,20 +157,27 @@ impl DAGExecutionState {
         let unlock_at = now() + delay;
 
         let mut newly_ready = Vec::new();
-        let outgoing = self.outgoing.get(node_id).cloned().unwrap_or_default();
-        for edge in outgoing {
-            let child = edge.target_node_id;
-            let rem = self.remaining_parents.get_mut(&child).unwrap();
+        // Borrow the outgoing edge list directly: it's a different field from
+        // `remaining_parents`/`available_after`/`graph`, so no clone is needed.
+        for edge in self.outgoing.get(node_id).into_iter().flatten() {
+            let child = &edge.target_node_id;
+            let rem = self
+                .remaining_parents
+                .get_mut(child)
+                .expect("edge target is a node id, present in remaining_parents");
             *rem -= 1;
-            if *rem == 0 && !self.completed.contains_key(&child) {
+            if *rem == 0 && !self.completed.contains_key(child) {
                 let completed_at = now();
-                if let Some(info) = self.graph.request_infos.get_mut(&child) {
+                if let Some(info) = self.graph.request_infos.get_mut(child) {
                     // Think time stays on available_after and is not predecessor delay.
                     info.timings.predecessor_completed = Some(completed_at);
                 }
-                let entry = self.available_after.get_mut(&child).unwrap();
+                let entry = self
+                    .available_after
+                    .get_mut(child)
+                    .expect("edge target is a node id, present in available_after");
                 *entry = (*entry).max(unlock_at);
-                newly_ready.push(child);
+                newly_ready.push(child.clone());
             }
         }
         newly_ready
@@ -201,9 +213,8 @@ impl DAGExecutionState {
 
     pub fn assemble_history(&self, node_id: &str) -> Vec<HistoryMessage> {
         let mut messages = Vec::new();
-        let incoming = self.incoming.get(node_id).cloned().unwrap_or_default();
 
-        for edge in &incoming {
+        for edge in self.incoming.get(node_id).into_iter().flatten() {
             match edge.history_context {
                 HistoryContext::New => {
                     // Fresh context — no history from this parent.
@@ -214,31 +225,8 @@ impl DAGExecutionState {
                     }
                 }
                 HistoryContext::Full => {
-                    let mut walk = VecDeque::new();
-                    let mut visited = HashSet::new();
-                    walk.push_back(edge.source_node_id.clone());
-                    let mut chain = Vec::new();
-                    while let Some(nid) = walk.pop_front() {
-                        if !visited.insert(nid.clone()) {
-                            continue;
-                        }
-                        chain.push(nid.clone());
-                        for parent_edge in self.incoming.get(&nid).into_iter().flatten() {
-                            if parent_edge.history_context == HistoryContext::Full {
-                                walk.push_back(parent_edge.source_node_id.clone());
-                            } else if parent_edge.history_context == HistoryContext::Last {
-                                // Boundary: include only that parent's pair later via chain order.
-                                if let Some(data) = self.completed.get(&parent_edge.source_node_id)
-                                {
-                                    // Insert at front of this segment after walk.
-                                    chain.push(format!("__last__:{}", parent_edge.source_node_id));
-                                    let _ = data;
-                                }
-                            }
-                        }
-                    }
-                    // Replay in chronological order: reverse discovery then append pairs.
-                    // Prefer topological order among ancestors.
+                    // Replay in topological order among `edge.source_node_id`'s
+                    // full-walked ancestors.
                     let ordered = topological_ancestors(self, &edge.source_node_id);
                     for nid in ordered {
                         if let Some(data) = self.completed.get(&nid) {

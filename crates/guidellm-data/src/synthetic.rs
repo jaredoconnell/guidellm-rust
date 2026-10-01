@@ -410,8 +410,11 @@ pub(crate) fn create_prompt(
             / 2;
         let fill = faker_like_text(num_chars.max(5), rng);
         let text = format!("{unique}{fill}");
-        if tokenizer.encode_len(&text)? >= prompt_tokens_count {
-            return Ok(tokenizer.trim_to_token_count(&text, prompt_tokens_count)?);
+        // Encode once and reuse `ids` for the trim below, instead of encoding
+        // `text` again inside `trim_to_token_count`.
+        let ids = tokenizer.encode_ids(&text)?;
+        if ids.len() >= prompt_tokens_count {
+            return Ok(tokenizer.decode(&ids[..prompt_tokens_count])?);
         }
         if attempts > 32 {
             return Err(DataError::Message(format!(

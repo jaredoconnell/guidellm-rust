@@ -111,16 +111,20 @@ impl ConversationGraph {
             .map(|k| (k.as_str(), Vec::new()))
             .collect();
 
+        // `in_degree`/`children`/`full_parent_count` are keyed from `self.nodes`,
+        // the same universe just validated above, so every edge endpoint is present.
         for edge in &self.edges {
-            *in_degree.get_mut(edge.target_node_id.as_str()).unwrap() += 1;
+            *in_degree
+                .get_mut(edge.target_node_id.as_str())
+                .expect("edge target validated against node_ids above") += 1;
             children
                 .get_mut(edge.source_node_id.as_str())
-                .unwrap()
+                .expect("edge source validated against node_ids above")
                 .push(edge.target_node_id.as_str());
             if edge.history_context == HistoryContext::Full {
                 *full_parent_count
                     .get_mut(edge.target_node_id.as_str())
-                    .unwrap() += 1;
+                    .expect("edge target validated against node_ids above") += 1;
             }
         }
 
@@ -140,7 +144,9 @@ impl ConversationGraph {
         while let Some(nid) = queue.pop_front() {
             visited += 1;
             for child in children.get(nid).into_iter().flatten() {
-                let d = in_degree.get_mut(*child).unwrap();
+                let d = in_degree
+                    .get_mut(*child)
+                    .expect("child came from children, keyed from the same node set");
                 *d -= 1;
                 if *d == 0 {
                     queue.push_back(*child);
@@ -161,12 +167,16 @@ impl ConversationGraph {
         let mut nodes = IndexMap::new();
         let mut edges = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        // Built alongside `edges` below instead of in a second pass over them.
+        let mut parent_map: IndexMap<String, Vec<String>> = IndexMap::new();
 
         for (turn, request) in turns {
             if !seen.insert(turn.node_id.clone()) {
                 return Err(GraphError::DuplicateNodeIds);
             }
+            let parents_for_node = parent_map.entry(turn.node_id.clone()).or_default();
             for parent in &turn.parents {
+                parents_for_node.push(parent.parent_node_id.clone());
                 edges.push(ConversationEdge {
                     source_node_id: parent.parent_node_id.clone(),
                     target_node_id: turn.node_id.clone(),
@@ -185,14 +195,6 @@ impl ConversationGraph {
         }
 
         let graph_id = graph_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let mut parent_map: IndexMap<String, Vec<String>> =
-            nodes.keys().map(|k| (k.clone(), Vec::new())).collect();
-        for edge in &edges {
-            parent_map
-                .get_mut(&edge.target_node_id)
-                .unwrap()
-                .push(edge.source_node_id.clone());
-        }
 
         let mut request_infos = IndexMap::new();
         for (nid, node) in &nodes {

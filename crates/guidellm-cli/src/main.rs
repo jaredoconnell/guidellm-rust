@@ -436,11 +436,13 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
     if !args.overrides.len().is_multiple_of(2) {
         bail!("--override expects KEY VALUES pairs");
     }
-    let overrides: Vec<(String, String)> = args
-        .overrides
-        .chunks(2)
-        .map(|c| (c[0].clone(), c[1].clone()))
-        .collect();
+    // `args.overrides.len()` is confirmed even above, so this consumes the
+    // flat KEY, VALUE, KEY, VALUE, ... list in pairs without cloning strings.
+    let mut overrides_iter = args.overrides.into_iter();
+    let mut overrides = Vec::with_capacity(overrides_iter.len() / 2);
+    while let (Some(key), Some(value)) = (overrides_iter.next(), overrides_iter.next()) {
+        overrides.push((key, value));
+    }
 
     let scenario = match guidellm_config::build_run_scenario(&RunSpec {
         config: base,
@@ -469,11 +471,10 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
         print_tables: !args.disable_console,
     };
     // The display is owned here so a panic or early return still drops it and
-    // shows the cursor. `benchmark_generative_text` clears it before tables.
+    // shows the cursor. `benchmark_generative_text` already clears it before
+    // printing tables, so dropping it here is enough (`clear()` is also
+    // idempotent via `Drop`, in case of an early return above).
     let report = benchmark_generative_text(scenario, console, live.as_mut()).await?;
-    if let Some(ui) = live.as_mut() {
-        ui.clear();
-    }
     drop(live);
     info!(
         benchmarks = report.benchmarks.len(),

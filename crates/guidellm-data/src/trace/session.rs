@@ -55,11 +55,11 @@ impl SessionTiming {
     }
 
     pub fn apply_wait_caps(&mut self, graph: &mut ConversationGraphData) {
-        if self.max_wait.is_some() {
-            compress_intra(graph, self.max_wait.unwrap());
+        if let Some(cap) = self.max_wait {
+            compress_intra(graph, cap);
         }
-        if self.max_session_wait.is_some() {
-            self.compress_inter(graph, self.max_session_wait.unwrap());
+        if let Some(cap) = self.max_session_wait {
+            self.compress_inter(graph, cap);
         }
     }
 

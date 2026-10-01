@@ -61,16 +61,10 @@ pub fn adaptive_plan(
     };
     let (anchor, step, candidates) = adaptive_grid(center, points_each_side, max_step);
     let measured: std::collections::HashSet<u64> = measured.iter().copied().collect();
-    let excluded: Vec<u64> = candidates
+    let (excluded, concurrencies): (Vec<u64>, Vec<u64>) = candidates
         .iter()
         .copied()
-        .filter(|c| measured.contains(c))
-        .collect();
-    let concurrencies: Vec<u64> = candidates
-        .iter()
-        .copied()
-        .filter(|c| !measured.contains(c))
-        .collect();
+        .partition(|c| measured.contains(c));
     if concurrencies.is_empty() {
         return json!({
             "status": "skipped",
@@ -149,7 +143,8 @@ fn find_knee(xs: &[f64], ys: &[f64]) -> Value {
         });
     }
     let x_min = xs[0];
-    let x_max = *xs.last().unwrap();
+    // `xs.len() >= MIN_POINTS` was checked above, so `xs` is non-empty.
+    let x_max = *xs.last().expect("xs.len() >= MIN_POINTS was checked above");
     let y_min = ys.iter().copied().fold(f64::INFINITY, f64::min);
     let y_max = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if x_max == x_min || y_max == y_min {

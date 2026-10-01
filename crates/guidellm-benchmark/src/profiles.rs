@@ -357,12 +357,12 @@ fn goodput_observe(
         search.stop_reason = Some("constraint_stopped_escalation".into());
         return;
     }
-    if !aborted {
-        if passed {
-            search.best = Some(search.best.map(|b| b.max(streams)).unwrap_or(streams));
-        } else {
-            search.worst = Some(search.worst.map(|w| w.min(streams)).unwrap_or(streams));
-        }
+    // The `aborted` branch above already returned, so execution only reaches
+    // here when `!aborted`.
+    if passed {
+        search.best = Some(search.best.map(|b| b.max(streams)).unwrap_or(streams));
+    } else {
+        search.worst = Some(search.worst.map(|w| w.min(streams)).unwrap_or(streams));
     }
     search.next = advance_goodput(search.best, search.worst, *max_streams, *tolerance);
     if search.next.is_none() && search.stop_reason.is_none() {

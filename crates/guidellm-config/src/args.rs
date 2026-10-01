@@ -950,6 +950,8 @@ pub enum ConstraintValue<T> {
 }
 
 impl<T: Clone> ConstraintValue<T> {
+    /// Panics if this is an empty `List`. `BenchmarkArgs::validate` rejects
+    /// empty lists before this is ever reached in practice.
     pub fn at(&self, index: usize) -> T {
         match self {
             Self::Scalar(v) => v.clone(),
@@ -969,10 +971,22 @@ impl<T: Clone> ConstraintValue<T> {
         }
     }
 
+    /// `true` when this is a `List` with zero elements, which would otherwise
+    /// make `at()` panic. Scalars are never empty.
+    pub fn is_empty_list(&self) -> bool {
+        matches!(self, Self::List(list) if list.is_empty())
+    }
+
     pub fn extend_from(&mut self, other: &Self) {
-        let mut list = self.as_list();
-        list.extend(other.as_list());
-        *self = Self::List(list);
+        match self {
+            // Already a list: extend in place instead of cloning self's list too.
+            Self::List(list) => list.extend(other.as_list()),
+            Self::Scalar(v) => {
+                let mut list = vec![v.clone()];
+                list.extend(other.as_list());
+                *self = Self::List(list);
+            }
+        }
     }
 }
 
@@ -1137,24 +1151,22 @@ fn default_copy_offset() -> f64 {
 
 impl TraceDataArgs {
     pub fn timestamp_column(&self, default: &str) -> String {
-        self.timestamp_column
-            .clone()
-            .unwrap_or_else(|| default.to_string())
+        self.timestamp_column.as_deref().unwrap_or(default).into()
     }
     pub fn prompt_tokens_column(&self, default: &str) -> String {
         self.prompt_tokens_column
-            .clone()
-            .unwrap_or_else(|| default.to_string())
+            .as_deref()
+            .unwrap_or(default)
+            .into()
     }
     pub fn output_tokens_column(&self, default: &str) -> String {
         self.output_tokens_column
-            .clone()
-            .unwrap_or_else(|| default.to_string())
+            .as_deref()
+            .unwrap_or(default)
+            .into()
     }
     pub fn duration_column(&self) -> String {
-        self.duration_column
-            .clone()
-            .unwrap_or_else(|| "duration".to_string())
+        self.duration_column.as_deref().unwrap_or("duration").into()
     }
 }
 
@@ -1903,6 +1915,21 @@ impl BenchmarkArgs {
             _ => {}
         }
         for (i, c) in self.constraints.iter().enumerate() {
+            // An empty `List` would otherwise panic later in `ConstraintValue::at`.
+            let empty_list = match c {
+                ConstraintArgs::MaxRequests { count: Some(v), .. }
+                | ConstraintArgs::MinRequests { count: Some(v), .. }
+                | ConstraintArgs::MaxErrors { count: Some(v), .. } => v.is_empty_list(),
+                ConstraintArgs::MaxDuration {
+                    seconds: Some(v), ..
+                } => v.is_empty_list(),
+                ConstraintArgs::MaxErrorRate { rate: Some(v), .. }
+                | ConstraintArgs::MaxGlobalErrorRate { rate: Some(v), .. } => v.is_empty_list(),
+                _ => false,
+            };
+            if empty_list {
+                return Err(format!("constraints[{i}]: value list must not be empty"));
+            }
             match c {
                 ConstraintArgs::MaxDuration { seconds: None, .. } => {
                     return Err(format!(

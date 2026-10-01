@@ -50,7 +50,9 @@ impl ArgStringParser {
                 }
                 return Err(ArgStringParseError::InvalidPair(format!("at {idx}: '{s}'")));
             }
-            let (key_raw, value_raw) = pair.split_once('=').unwrap();
+            let (key_raw, value_raw) = pair
+                .split_once('=')
+                .expect("contains('=') was checked above");
             let key = key_raw.trim();
             if key.is_empty() {
                 if self.skip_invalid {
@@ -112,7 +114,9 @@ fn ensure_container(
                 if !list.is_array() {
                     *list = Value::Array(vec![]);
                 }
-                let arr = list.as_array_mut().unwrap();
+                let arr = list
+                    .as_array_mut()
+                    .expect("just coerced to Value::Array above");
                 while arr.len() <= idx {
                     arr.push(fill.clone());
                 }
@@ -126,7 +130,9 @@ fn ensure_container(
             if !list.is_array() {
                 *list = Value::Array(vec![]);
             }
-            let arr = list.as_array_mut().unwrap();
+            let arr = list
+                .as_array_mut()
+                .expect("just coerced to Value::Array above");
             while arr.len() <= idx {
                 arr.push(Value::Object(Map::new()));
             }
@@ -157,7 +163,7 @@ fn set_path(
     }
     ensure_container(root, segments, fill)?;
 
-    let (name, index) = segments.last().unwrap();
+    let (name, index) = segments.last().expect("checked non-empty above");
     let parent = if segments.len() == 1 {
         root
     } else {

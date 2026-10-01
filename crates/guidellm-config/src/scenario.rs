@@ -79,18 +79,16 @@ impl BenchmarkScenario {
         } else {
             Value::Object(Map::new())
         };
-        if !root.as_object().unwrap().contains_key("spec") {
-            root.as_object_mut()
-                .unwrap()
-                .insert("spec".into(), Value::Object(Map::new()));
+        let root_obj = root
+            .as_object_mut()
+            .ok_or_else(|| ScenarioError::Parse("scenario root must be an object".into()))?;
+        if !root_obj.contains_key("spec") {
+            root_obj.insert("spec".into(), Value::Object(Map::new()));
         }
-        let spec = root
-            .as_object_mut()
-            .unwrap()
+        let spec = root_obj
             .get_mut("spec")
-            .unwrap()
-            .as_object_mut()
-            .unwrap();
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| ScenarioError::Parse("scenario spec must be an object".into()))?;
 
         // CLI fields are already under their BenchmarkArgs names.
         for (k, v) in cli_fields {
@@ -113,11 +111,9 @@ impl BenchmarkScenario {
             let mut copy = root.clone();
             let spec = copy
                 .as_object_mut()
-                .unwrap()
-                .get_mut("spec")
-                .unwrap()
-                .as_object_mut()
-                .unwrap();
+                .and_then(|obj| obj.get_mut("spec"))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| ScenarioError::Parse("scenario spec must be an object".into()))?;
             apply_override_map(spec, ov)?;
             normalize_keys(&mut copy);
             let scenario: BenchmarkScenario =

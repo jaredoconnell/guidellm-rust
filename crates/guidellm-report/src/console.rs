@@ -10,6 +10,7 @@
 
 use std::io::{self, IsTerminal, Write};
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use guidellm_schemas::{DistributionStats, GenerativeMetrics};
@@ -148,25 +149,26 @@ fn render_console_from_json(out: &mut impl Write, root: &Value, color: bool) -> 
 }
 
 fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io::Result<()> {
-    let benches = root
+    // Borrow the array in-place instead of cloning it; nothing below mutates it.
+    let empty = Vec::new();
+    let benches: &[Value] = root
         .get("benchmarks")
         .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+        .unwrap_or(&empty);
     if benches.is_empty() {
         writeln!(out, "(no benchmarks in report)")?;
         return Ok(());
     }
     writeln!(out)?;
-    print_python_run_summary(out, &benches, color)?;
+    print_python_run_summary(out, benches, color)?;
     writeln!(out)?;
-    print_python_text_metrics(out, &benches, color)?;
+    print_python_text_metrics(out, benches, color)?;
     writeln!(out)?;
-    print_python_request_counts(out, &benches, color)?;
+    print_python_request_counts(out, benches, color)?;
     writeln!(out)?;
-    print_python_latency(out, &benches, color)?;
+    print_python_latency(out, benches, color)?;
     writeln!(out)?;
-    print_python_throughput(out, &benches, color)?;
+    print_python_throughput(out, benches, color)?;
     writeln!(out)?;
     Ok(())
 }
@@ -223,9 +225,11 @@ fn flat_benches(benches: &[Value]) -> Vec<FlatBench> {
             duration: b.get("duration").and_then(|v| v.as_f64()),
             warmup_duration: b.get("warmup_duration").and_then(|v| v.as_f64()),
             cooldown_duration: b.get("cooldown_duration").and_then(|v| v.as_f64()),
+            // Deserialize directly from the borrowed `&Value` instead of cloning
+            // it first for `serde_json::from_value`.
             metrics: b
                 .get("metrics")
-                .and_then(|m| serde_json::from_value(m.clone()).ok())
+                .and_then(|m| GenerativeMetrics::deserialize(m).ok())
                 .unwrap_or_default(),
         })
         .collect()
@@ -395,7 +399,9 @@ fn print_table(
 fn write_divider(out: &mut impl Write, widths: &[usize], ch: char, color: bool) -> io::Result<()> {
     let mut line = String::from("|");
     for w in widths {
-        line.push_str(&ch.to_string().repeat(w + 2));
+        // Extend `line` directly with repeated `ch` instead of allocating a
+        // throwaway `String` via `ch.to_string().repeat(...)`.
+        line.extend(std::iter::repeat_n(ch, w + 2));
         line.push('|');
     }
     write_bold_line(out, &line, color)

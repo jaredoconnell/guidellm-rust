@@ -60,15 +60,16 @@ pub async fn load_trace_graphs(
 }
 
 fn warn_missing_duration(rows: &[Map<String, Value>], column: &str) {
-    let present = rows.iter().any(|row| row.contains_key(column))
-        || rows.iter().any(|row| {
-            row.get("requests")
+    let present = rows.iter().any(|row| {
+        row.contains_key(column)
+            || row
+                .get("requests")
                 .and_then(Value::as_array)
                 .is_some_and(|list| {
                     list.iter()
                         .any(|item| item.as_object().is_some_and(|o| o.contains_key(column)))
                 })
-        });
+    });
     if !present {
         warn!(
             column,

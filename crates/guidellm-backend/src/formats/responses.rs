@@ -61,7 +61,7 @@ pub(crate) fn build_responses_body(
         if let Some(id) = history
             .iter()
             .rev()
-            .find_map(|message| message.response_id.clone())
+            .find_map(|message| message.response_id.as_deref())
         {
             body.insert("previous_response_id".into(), json!(id));
         }
@@ -79,7 +79,7 @@ fn push_history_item(items: &mut Vec<Value>, message: &HistoryMessage) {
     if message.role == "tool" {
         items.push(json!({
             "type": "function_call_output",
-            "call_id": message.tool_call_id.clone().unwrap_or_default(),
+            "call_id": message.tool_call_id.as_deref().unwrap_or(""),
             "output": message.content,
         }));
         return;
@@ -180,7 +180,7 @@ fn flatten_tool(tool: &Value) -> Value {
 }
 
 pub(crate) fn decode(data: &Value) -> Decoded {
-    let mut texts = Vec::new();
+    let mut texts = String::new();
     let mut calls = Vec::new();
     let mut saw_message = false;
     if let Some(output) = data.get("output").and_then(Value::as_array) {
@@ -192,7 +192,7 @@ pub(crate) fn decode(data: &Value) -> Decoded {
                         for part in parts {
                             if part.get("type").and_then(Value::as_str) == Some("output_text") {
                                 if let Some(text) = part.get("text").and_then(Value::as_str) {
-                                    texts.push(text.to_string());
+                                    texts.push_str(text);
                                 }
                             }
                         }
@@ -224,7 +224,7 @@ pub(crate) fn decode(data: &Value) -> Decoded {
     }
     let tool_calls = if calls.is_empty() { None } else { Some(calls) };
     let text = if saw_message {
-        Some(texts.concat())
+        Some(texts)
     } else if tool_calls.is_none() {
         Some(String::new())
     } else {

@@ -31,8 +31,12 @@ impl IntegerRangeSampler {
     pub fn sample(&mut self) -> u64 {
         let mut value = if let Some(stdev) = self.stdev {
             if stdev > 0.0 {
-                let normal = Normal::new(self.average, stdev).unwrap();
-                normal.sample(&mut self.rng)
+                // `average`/`stdev` are user-controlled; fall back to the mean
+                // rather than panicking if they produce an invalid distribution.
+                match Normal::new(self.average, stdev) {
+                    Ok(normal) => normal.sample(&mut self.rng),
+                    Err(_) => self.average,
+                }
             } else {
                 self.average
             }
@@ -79,8 +83,12 @@ impl FloatRangeSampler {
     pub fn sample(&mut self) -> f64 {
         let mut value = if let Some(stdev) = self.stdev {
             if stdev > 0.0 {
-                let normal = Normal::new(self.average, stdev).unwrap();
-                normal.sample(&mut self.rng)
+                // `average`/`stdev` are user-controlled; fall back to the mean
+                // rather than panicking if they produce an invalid distribution.
+                match Normal::new(self.average, stdev) {
+                    Ok(normal) => normal.sample(&mut self.rng),
+                    Err(_) => self.average,
+                }
             } else {
                 self.average
             }
@@ -331,10 +339,14 @@ const FILLER_WORDS: &[&str] = &[
 
 /// Generate `n` random words joined by spaces (deterministic given `rng` state).
 pub fn lorem_words(n: usize, rng: &mut StdRng) -> String {
-    (0..n)
-        .map(|_| FILLER_WORDS[rng.gen_range(0..FILLER_WORDS.len())])
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::new();
+    for i in 0..n {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(FILLER_WORDS[rng.gen_range(0..FILLER_WORDS.len())]);
+    }
+    out
 }
 
 /// Faker-like sentence filler roughly `max_nb_chars` characters (Python `faker.text`).
