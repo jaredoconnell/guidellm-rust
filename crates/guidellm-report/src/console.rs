@@ -22,6 +22,74 @@ const INFO_TITLE: &str = "\x1b[1;38;2;176;196;222m";
 const REPR_NUMBER: &str = "\x1b[1;36m";
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
+/// Rich `Colors.success` (`chartreuse1`) in bold, matching `StatusStyles["success"]`.
+const SUCCESS: &str = "\x1b[1;38;2;127;255;0m";
+/// Rich `StatusStyles["debug"]`.
+const DIM: &str = "\x1b[2m";
+
+/// One finalized output, shown after the console tables.
+///
+/// `kind` is the output discriminator (`console`, `json`, …) and `value` is the
+/// finalize result (`printed to console` or the saved path).
+pub struct GeneratedOutput {
+    pub kind: String,
+    pub value: String,
+}
+
+/// Print the post-report summary Python emits after `finalize`.
+///
+/// When `benchmark_count` is set (a `run`, not `export`), the success line is
+/// `Benchmarking complete, generated N benchmark(s)`. Each output is a dim
+/// line `  {kind:<8}: {value}`.
+pub fn print_generated_outputs(
+    benchmark_count: Option<usize>,
+    outputs: &[GeneratedOutput],
+) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    render_generated_outputs(&mut out, benchmark_count, outputs, stdout_wants_color())?;
+    out.flush()
+}
+
+pub fn print_generated_outputs_to(
+    out: &mut impl Write,
+    benchmark_count: Option<usize>,
+    outputs: &[GeneratedOutput],
+) -> io::Result<()> {
+    render_generated_outputs(out, benchmark_count, outputs, false)
+}
+
+fn render_generated_outputs(
+    out: &mut impl Write,
+    benchmark_count: Option<usize>,
+    outputs: &[GeneratedOutput],
+    color: bool,
+) -> io::Result<()> {
+    writeln!(out)?;
+    writeln!(out)?;
+    if let Some(count) = benchmark_count {
+        let title = format!("Benchmarking complete, generated {count} benchmark(s)");
+        write_status_line(out, "✔", &title, SUCCESS, color)?;
+    }
+    for output in outputs {
+        let title = format!("  {:<8}: {}", output.kind, output.value);
+        write_status_line(out, "…", &title, DIM, color)?;
+    }
+    Ok(())
+}
+
+fn write_status_line(
+    out: &mut impl Write,
+    icon: &str,
+    title: &str,
+    style: &str,
+    color: bool,
+) -> io::Result<()> {
+    if color {
+        writeln!(out, "{icon} {style}{title}{RESET}")
+    } else {
+        writeln!(out, "{icon} {title}")
+    }
+}
 
 /// Print the same core tables Python emits (summary, text, tokens, latency, throughput).
 pub fn print_console_report(report: &GenerativeBenchmarksReport) -> io::Result<()> {

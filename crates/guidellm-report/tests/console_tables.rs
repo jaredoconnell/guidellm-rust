@@ -174,6 +174,29 @@ fn console_from_python_shaped_fixture() {
     assert!(report_has_request_buckets(&value));
 }
 
+/// Run summary lists each finalized output after the tables, Python-style.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn generated_outputs_follow_console_report() {
+    let outputs = vec![
+        guidellm_report::GeneratedOutput {
+            kind: "console".into(),
+            value: "printed to console".into(),
+        },
+        guidellm_report::GeneratedOutput {
+            kind: "json".into(),
+            value: "benchmarks.json".into(),
+        },
+    ];
+    let mut buf = Vec::new();
+    guidellm_report::print_generated_outputs_to(&mut buf, Some(2), &outputs).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.contains("✔ Benchmarking complete, generated 2 benchmark(s)"));
+    assert!(text.contains("…   console : printed to console"));
+    assert!(text.contains("…   json    : benchmarks.json"));
+}
+
 fn report_has_request_buckets(value: &serde_json::Value) -> bool {
     let req = &value["benchmarks"][0]["requests"];
     req.get("successful").is_some()

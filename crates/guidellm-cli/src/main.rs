@@ -66,7 +66,7 @@ struct RunArgs {
     #[arg(long = "data")]
     data: Vec<String>,
 
-    /// Output formats (repeatable; `kind=console|json|yaml`). Default: console + json.
+    /// Output formats (repeatable; `kind=console|json|yaml|html`). Default: console + json.
     #[arg(long = "output")]
     outputs: Vec<String>,
 
@@ -327,7 +327,7 @@ struct ExportArgs {
     #[arg(default_value = "benchmarks.json")]
     path: PathBuf,
 
-    /// Output formats (repeatable; `kind=console|json|yaml`). Default: console.
+    /// Output formats (repeatable; `kind=console|json|yaml|html`). Default: console.
     #[arg(long = "output")]
     outputs: Vec<String>,
 }

@@ -1,6 +1,7 @@
-//! Shared JSON/YAML/console report output for `guidellm run` and `guidellm export`.
+//! Shared JSON/YAML/HTML/console report output for `guidellm run` and `guidellm export`.
 
 mod console;
+mod html;
 
 use std::path::{Path, PathBuf};
 
@@ -11,8 +12,9 @@ use thiserror::Error;
 
 pub use console::{
     print_console_from_json_value, print_console_from_json_value_to, print_console_report,
-    print_console_report_to,
+    print_console_report_to, print_generated_outputs, print_generated_outputs_to, GeneratedOutput,
 };
+pub use html::{build_report_view, render_html_report};
 
 #[derive(Debug, Error)]
 pub enum ReportError {
@@ -193,7 +195,7 @@ pub fn write_outputs(
     report: &GenerativeBenchmarksReport,
     outputs: &[guidellm_config::OutputArgs],
 ) -> Result<Vec<PathBuf>, ReportError> {
-    write_outputs_inner(report, outputs, true)
+    write_outputs_inner(report, outputs, true, true)
 }
 
 /// File outputs only. Used when `--disable-console` skips the summary tables.
@@ -201,13 +203,23 @@ pub fn write_outputs_files_only(
     report: &GenerativeBenchmarksReport,
     outputs: &[guidellm_config::OutputArgs],
 ) -> Result<Vec<PathBuf>, ReportError> {
-    write_outputs_inner(report, outputs, false)
+    write_outputs_inner(report, outputs, false, false)
+}
+
+/// Console tables plus per-output lines, without the run-complete banner.
+/// Matches Python `reimport_benchmarks_report`.
+pub fn write_outputs_for_export(
+    report: &GenerativeBenchmarksReport,
+    outputs: &[guidellm_config::OutputArgs],
+) -> Result<Vec<PathBuf>, ReportError> {
+    write_outputs_inner(report, outputs, true, false)
 }
 
 fn write_outputs_inner(
     report: &GenerativeBenchmarksReport,
     outputs: &[guidellm_config::OutputArgs],
     print_console: bool,
+    run_complete_banner: bool,
 ) -> Result<Vec<PathBuf>, ReportError> {
     if print_console {
         // Python does not gate finalize() on console being in outputs.
@@ -215,18 +227,44 @@ fn write_outputs_inner(
     }
 
     let mut written = Vec::new();
+    let mut generated = Vec::new();
     let mut wrote_file = false;
     for out in outputs {
         match out {
             guidellm_config::OutputArgs::Console => {
                 // Already printed above; keep for CLI parity with kind=console.
+                generated.push(GeneratedOutput {
+                    kind: "console".into(),
+                    value: "printed to console".into(),
+                });
             }
             guidellm_config::OutputArgs::Json { path } => {
-                written.push(report.save_file(path, Some("json"))?);
+                let saved = report.save_file(path, Some("json"))?;
+                generated.push(GeneratedOutput {
+                    kind: "json".into(),
+                    value: saved.display().to_string(),
+                });
+                written.push(saved);
                 wrote_file = true;
             }
             guidellm_config::OutputArgs::Yaml { path } => {
-                written.push(report.save_file(path, Some("yaml"))?);
+                let saved = report.save_file(path, Some("yaml"))?;
+                generated.push(GeneratedOutput {
+                    kind: "yaml".into(),
+                    value: saved.display().to_string(),
+                });
+                written.push(saved);
+                wrote_file = true;
+            }
+            guidellm_config::OutputArgs::Html { path } => {
+                let value =
+                    serde_json::to_value(report).map_err(|e| ReportError::Serde(e.to_string()))?;
+                let saved = html::write_html_file(&value, Path::new(path))?;
+                generated.push(GeneratedOutput {
+                    kind: "html".into(),
+                    value: saved.display().to_string(),
+                });
+                written.push(saved);
                 wrote_file = true;
             }
         }
@@ -235,12 +273,17 @@ fn write_outputs_inner(
         && outputs
             .iter()
             .all(|o| matches!(o, guidellm_config::OutputArgs::Console));
-    if only_console {
-        // export default / --output kind=console: tables only, no file.
-        return Ok(written);
+    if !only_console && !wrote_file {
+        let saved = report.save_file(GenerativeBenchmarksReport::DEFAULT_FILE, Some("json"))?;
+        generated.push(GeneratedOutput {
+            kind: "json".into(),
+            value: saved.display().to_string(),
+        });
+        written.push(saved);
     }
-    if !wrote_file {
-        written.push(report.save_file(GenerativeBenchmarksReport::DEFAULT_FILE, Some("json"))?);
+    if print_console {
+        let count = run_complete_banner.then_some(report.benchmarks.len());
+        print_generated_outputs(count, &generated).map_err(ReportError::Io)?;
     }
     Ok(written)
 }
@@ -284,14 +327,20 @@ impl ExportReport {
         outputs: &[guidellm_config::OutputArgs],
     ) -> Result<Vec<PathBuf>, ReportError> {
         match self {
-            Self::Typed(report) => write_outputs(report, outputs),
+            Self::Typed(report) => write_outputs_for_export(report, outputs),
             Self::RawJson(value) => {
                 // Always print console from Python (or unknown) JSON shape.
                 print_console_from_json_value(value).map_err(ReportError::Io)?;
                 let mut written = Vec::new();
+                let mut generated = Vec::new();
                 for out in outputs {
                     match out {
-                        guidellm_config::OutputArgs::Console => {}
+                        guidellm_config::OutputArgs::Console => {
+                            generated.push(GeneratedOutput {
+                                kind: "console".into(),
+                                value: "printed to console".into(),
+                            });
+                        }
                         guidellm_config::OutputArgs::Json { path } => {
                             let file_path = resolve_path(Path::new(path));
                             if let Some(parent) = file_path.parent() {
@@ -300,6 +349,10 @@ impl ExportReport {
                             let text = serde_json::to_string_pretty(value)
                                 .map_err(|e| ReportError::Serde(e.to_string()))?;
                             std::fs::write(&file_path, text)?;
+                            generated.push(GeneratedOutput {
+                                kind: "json".into(),
+                                value: file_path.display().to_string(),
+                            });
                             written.push(file_path);
                         }
                         guidellm_config::OutputArgs::Yaml { path } => {
@@ -310,10 +363,23 @@ impl ExportReport {
                             let text = serde_yaml::to_string(value)
                                 .map_err(|e| ReportError::Serde(e.to_string()))?;
                             std::fs::write(&file_path, text)?;
+                            generated.push(GeneratedOutput {
+                                kind: "yaml".into(),
+                                value: file_path.display().to_string(),
+                            });
                             written.push(file_path);
+                        }
+                        guidellm_config::OutputArgs::Html { path } => {
+                            let saved = html::write_html_file(value, Path::new(path))?;
+                            generated.push(GeneratedOutput {
+                                kind: "html".into(),
+                                value: saved.display().to_string(),
+                            });
+                            written.push(saved);
                         }
                     }
                 }
+                print_generated_outputs(None, &generated).map_err(ReportError::Io)?;
                 Ok(written)
             }
         }

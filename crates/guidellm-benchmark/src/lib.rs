@@ -14,7 +14,7 @@ use guidellm_data::{load_trace_graphs, SyntheticTextGenerator};
 use guidellm_report::{
     load_report_for_export, write_outputs, GenerativeBenchmark, GenerativeBenchmarksReport,
 };
-use guidellm_scheduler::{Scheduler, StrategyStopReason};
+use guidellm_scheduler::{ArrivalPlan, Scheduler, StrategyConfig, StrategyStopReason};
 use guidellm_schemas::MetricsAccumulator;
 use guidellm_tokenizer::{HfTokenizer, Tokenizer};
 use thiserror::Error;
@@ -338,10 +338,7 @@ pub async fn benchmark_with_deps(
         report.benchmarks.push(GenerativeBenchmark {
             run_id: run_id.clone(),
             run_index: strategy_index,
-            strategy: serde_json::json!({
-                "kind": strategy.kind,
-                "streams": strategy.streams,
-            }),
+            strategy: strategy_report_value(&strategy),
             start_time: strategy_metrics.start_time,
             end_time: strategy_metrics.end_time,
             duration: Some(window.run_duration()),
@@ -468,6 +465,35 @@ fn finite_targets(
     (max_requests, max_seconds)
 }
 
+/// Fields the HTML report uses for strategy labels (`constant@1.50`, concurrency cap).
+fn strategy_report_value(strategy: &StrategyConfig) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "kind": strategy.kind,
+        "streams": strategy.streams,
+    });
+    match &strategy.arrival {
+        ArrivalPlan::OpenLoop {
+            rate,
+            max_concurrency,
+            ..
+        } => {
+            value["rate"] = serde_json::json!(rate);
+            if let Some(n) = max_concurrency {
+                value["max_concurrency"] = serde_json::json!(n);
+            }
+        }
+        ArrivalPlan::ClosedLoop { permits, .. } => {
+            if let Some(n) = permits {
+                value["max_concurrency"] = serde_json::json!(n);
+            }
+        }
+        ArrivalPlan::Scheduled { time_scale, .. } => {
+            value["time_scale"] = serde_json::json!(time_scale);
+        }
+    }
+    value
+}
+
 /// Ensure DataArgs reference is used (avoid unused import warnings in some cfgs).
 pub fn _data_kind(data: &DataArgs) -> &'static str {
     match data {
@@ -479,5 +505,36 @@ pub fn _data_kind(data: &DataArgs) -> &'static str {
         DataArgs::Mooncake(_) => "mooncake",
         DataArgs::Weka(_) => "weka",
         DataArgs::Otel(_) => "otel",
+    }
+}
+
+#[cfg(test)]
+mod strategy_report_tests {
+    use super::*;
+    use guidellm_config::TransientPhaseConfig;
+
+    /// Sweep constant runs keep the targeted rate so the HTML label is not constant@0.00.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn open_loop_strategy_records_rate() {
+        let strategy = StrategyConfig {
+            kind: "constant".into(),
+            streams: 0,
+            strategy_index: 3,
+            warmup: TransientPhaseConfig::default(),
+            cooldown: TransientPhaseConfig::default(),
+            arrival: ArrivalPlan::OpenLoop {
+                rate: 12.5,
+                poisson: false,
+                max_concurrency: None,
+                rampup_duration: 0.0,
+                seed: 1,
+            },
+        };
+        let value = strategy_report_value(&strategy);
+        assert_eq!(value["kind"], "constant");
+        assert_eq!(value["rate"], 12.5);
+        assert!(value.get("max_concurrency").is_none());
     }
 }

@@ -1193,6 +1193,11 @@ pub enum OutputArgs {
         #[serde(default = "default_yaml_path")]
         path: String,
     },
+    /// Self-contained HTML report. Template, CSS, and JS match the Python package.
+    Html {
+        #[serde(default = "default_html_path")]
+        path: String,
+    },
 }
 
 fn default_json_path() -> String {
@@ -1200,6 +1205,9 @@ fn default_json_path() -> String {
 }
 fn default_yaml_path() -> String {
     "benchmarks.yaml".into()
+}
+fn default_html_path() -> String {
+    "benchmarks.html".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
