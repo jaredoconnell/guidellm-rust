@@ -107,6 +107,7 @@ pub fn default_synthetic_tools() -> Vec<Value> {
 }
 
 impl UsageMetrics {
+    /// Build text-only usage from a known token count (synthetic datasets).
     pub fn from_text_tokens(tokens: u64) -> Self {
         Self {
             text_tokens: Some(tokens),
@@ -115,6 +116,8 @@ impl UsageMetrics {
         }
     }
 
+    /// Overlay fields set on `other` onto `self` (`other` wins when present).
+    /// Used to merge a backend-reported usage onto an estimated one.
     pub fn merge_prefer_other(&mut self, other: &UsageMetrics) {
         if other.text_tokens.is_some() {
             self.text_tokens = other.text_tokens;
@@ -204,6 +207,7 @@ fn new_request_id() -> String {
 }
 
 impl GenerationRequest {
+    /// Build a standard single-turn text request with an estimated token budget.
     pub fn new(text: impl Into<String>, prompt_tokens: u64, output_tokens: Option<u64>) -> Self {
         Self {
             request_id: new_request_id(),
@@ -363,6 +367,7 @@ impl Default for RequestInfo {
 }
 
 impl RequestInfo {
+    /// Fresh scheduling info for a conversation-graph node, prior to dispatch.
     pub fn new_for_node(node_id: impl Into<String>) -> Self {
         let node_id = node_id.into();
         Self {

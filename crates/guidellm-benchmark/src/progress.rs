@@ -64,6 +64,8 @@ pub fn format_live_lines(label: &str, status: &str, snap: &ProgressSnapshot) -> 
     (req, tok)
 }
 
+/// Format one right-aligned metric field, optionally with a colored label
+/// (e.g. `  1.5 req/s`, or `0.25s Lat`).
 fn metric(value: f64, decimals: usize, units: &str, label: &str, width: usize) -> String {
     let number = format!("{value:width$.decimals$}");
     if label.is_empty() {
@@ -73,11 +75,15 @@ fn metric(value: f64, decimals: usize, units: &str, label: &str, width: usize) -
     }
 }
 
+/// Spaces to prefix the token line with so it visually aligns under the
+/// request line's metrics (which start after a timestamp/spinner/label/status).
 fn token_indent(label: &str) -> usize {
     // [HH:MM:SS] + spinner + percent + label + padded status, so Tok lines up with Req.
     10 + 1 + 1 + 1 + 4 + 1 + label.chars().count() + 1 + 10 + 1
 }
 
+/// Bar fill (0-1000) for this strategy, as the tighter of the request-count
+/// and duration fractions (whichever constraint is closer to being hit).
 fn progress_units(total_requests: u64, elapsed_s: f64, tick: &LiveTick) -> Option<u64> {
     let mut frac: Option<f64> = None;
     if let Some(n) = tick.max_requests.filter(|n| *n > 0) {
@@ -90,6 +96,8 @@ fn progress_units(total_requests: u64, elapsed_s: f64, tick: &LiveTick) -> Optio
     frac.map(|f| (f.clamp(0.0, 1.0) * 1000.0) as u64)
 }
 
+/// Redraw this strategy's progress bars and the shared overall bar from a
+/// metrics snapshot.
 fn paint(tick: &LiveTick, snap: &ProgressSnapshot, status: &str, wall_elapsed: f64) {
     let units = progress_units(snap.total_requests, wall_elapsed, tick).unwrap_or(0);
     tick.strategy.set_position(units);

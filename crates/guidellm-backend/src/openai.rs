@@ -27,6 +27,8 @@ fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// HTTP backend for any OpenAI-compatible server. One instance per benchmark
+/// run; `client` is built in `process_startup` and torn down in `process_shutdown`.
 #[derive(Clone)]
 pub struct OpenaiHttpBackend {
     args: OpenaiHttpBackendArgs,
@@ -41,6 +43,7 @@ impl OpenaiHttpBackend {
         }
     }
 
+    /// Full URL for `request_format`, e.g. `{target}/v1/chat/completions`.
     fn endpoint(&self) -> String {
         let base = self.args.target.trim_end_matches('/');
         let path = self.args.request_format.as_str().trim_start_matches('/');
@@ -123,6 +126,8 @@ impl OpenaiHttpBackend {
     }
 }
 
+/// Strip a trailing `/v1` or `/` from the configured target, since each
+/// `RequestFormat` path already starts with `/v1/...` where applicable.
 fn normalize_args(mut args: OpenaiHttpBackendArgs) -> OpenaiHttpBackendArgs {
     args.target = args
         .target
@@ -132,11 +137,14 @@ fn normalize_args(mut args: OpenaiHttpBackendArgs) -> OpenaiHttpBackendArgs {
     args
 }
 
+/// Wrap plain text in the chat-completions content-parts array shape.
 fn text_content_parts(text: &str) -> Value {
     // Match Python GuideLLM chat message content shape for extract scripts.
     json!([{ "type": "text", "text": text }])
 }
 
+/// Serialize the outbound request shape for `GenerativeRequestStats.request_args`
+/// (Python-compatible wire record of what was sent, for report round-tripping).
 fn encode_request_args(body: &Value, stream: bool) -> String {
     serde_json::to_string(&json!({
         "method": null,
@@ -150,6 +158,7 @@ fn encode_request_args(body: &Value, stream: bool) -> String {
     .unwrap_or_else(|_| "{}".into())
 }
 
+/// Render one replayed history turn into chat-completions message JSON.
 fn history_message_json(message: &HistoryMessage) -> Value {
     if message.role == "tool" {
         return json!({
@@ -185,6 +194,9 @@ fn pending_tool_calls(history: &[HistoryMessage]) -> Vec<ToolCall> {
         .unwrap_or_default()
 }
 
+/// Build `tool`-role result messages for an injection turn, pairing each
+/// pending tool call (from the live preceding assistant turn) with a
+/// dataset-provided response or a default placeholder.
 fn injection_tool_messages(
     request: &GenerationRequest,
     history: &[HistoryMessage],
@@ -206,6 +218,9 @@ fn injection_tool_messages(
         .collect()
 }
 
+/// Build the `/v1/chat/completions` request body: replays history (or uses
+/// `request.messages` verbatim if recorded), appends tool-result messages for
+/// an injection turn, and sets length caps unless this turn expects tool calls.
 fn build_chat_body(
     args: &OpenaiHttpBackendArgs,
     request: &GenerationRequest,
@@ -267,6 +282,9 @@ fn build_chat_body(
     Value::Object(body)
 }
 
+/// Set `tools`/`tool_choice` on a chat body for client-side tool turns.
+/// Server-side tool calls are configured on the server, so this is a no-op
+/// for `ServerToolCall` turns.
 fn apply_tool_fields(body: &mut Map<String, Value>, request: &GenerationRequest) {
     let Some(tools) = &request.tools else {
         body.remove("tool_choice");
@@ -287,6 +305,8 @@ fn apply_tool_fields(body: &mut Map<String, Value>, request: &GenerationRequest)
     body.insert("tool_choice".into(), json!(choice));
 }
 
+/// Build the `/v1/completions` request body by flattening prefix + history +
+/// current text into one `role: content` prompt string (no chat structure).
 fn build_completions_body(
     args: &OpenaiHttpBackendArgs,
     request: &GenerationRequest,
@@ -330,6 +350,9 @@ fn build_completions_body(
     Value::Object(body)
 }
 
+/// Accumulates a streamed response (SSE lines) into text, tool calls, usage,
+/// and token-arrival timings, so a cancelled stream can still be compiled
+/// into a partial [`GenerationResponse`].
 #[derive(Default)]
 struct StreamState {
     text: String,
@@ -346,6 +369,8 @@ struct StreamState {
 }
 
 impl StreamState {
+    /// Process one SSE `data:` line. Returns `true` once the stream is done
+    /// (`[DONE]` sentinel for chat/completions, or the Responses step `done` flag).
     fn add_line(&mut self, line: &str, format: RequestFormat) -> bool {
         if format == RequestFormat::Responses {
             return self.add_responses_line(line);
@@ -414,6 +439,8 @@ impl StreamState {
         false
     }
 
+    /// Handle one `/v1/responses` SSE event, delegating parsing to
+    /// [`responses_sse_line`] and merging its step into accumulated state.
     fn add_responses_line(&mut self, line: &str) -> bool {
         let Some(step) = responses_sse_line(line) else {
             return false;
@@ -449,6 +476,8 @@ impl StreamState {
         step.done
     }
 
+    /// Grow `tool_calls` so index `index` exists, backfilling empty slots
+    /// (stream deltas can arrive for tool calls in any order).
     fn ensure_tool_slot(&mut self, index: usize) {
         if self.tool_calls.len() <= index {
             self.tool_calls.resize(
@@ -465,6 +494,7 @@ impl StreamState {
         }
     }
 
+    /// Record a token-arrival timestamp for TTFT/TTFOT/ITL timings.
     fn note_token(&mut self) {
         let t = now();
         if self.first_token_at.is_none() {
@@ -477,6 +507,9 @@ impl StreamState {
         self.token_iterations += 1;
     }
 
+    /// Apply one chat-completions streamed tool-call delta onto the
+    /// accumulated call at the delta's index (id/type set once; name and
+    /// arguments append across chunks).
     fn merge_tool_delta(&mut self, delta: &Value) {
         let index = delta.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         if self.tool_calls.len() <= index {
@@ -511,6 +544,8 @@ impl StreamState {
         }
     }
 
+    /// Build the final (possibly partial, if cancelled) [`GenerationResponse`]
+    /// from accumulated stream state.
     fn compile(
         &self,
         request: &GenerationRequest,
@@ -539,6 +574,7 @@ impl StreamState {
     }
 }
 
+/// Decode a non-streamed `/v1/chat/completions` JSON response.
 fn decode_chat(data: &Value) -> crate::formats::Decoded {
     let raw_text = data
         .pointer("/choices/0/message/content")
@@ -553,6 +589,7 @@ fn decode_chat(data: &Value) -> crate::formats::Decoded {
     }
 }
 
+/// Decode a non-streamed `/v1/completions` JSON response.
 fn decode_completions(data: &Value) -> crate::formats::Decoded {
     let raw_text = data.pointer("/choices/0/text").and_then(|v| v.as_str());
     crate::formats::Decoded {
@@ -565,6 +602,7 @@ fn decode_completions(data: &Value) -> crate::formats::Decoded {
     }
 }
 
+/// Parse a `tool_calls` JSON array, treating an empty array the same as absent.
 fn parse_tool_calls(value: Option<&Value>) -> Option<Vec<ToolCall>> {
     let calls = serde_json::from_value::<Vec<ToolCall>>(value?.clone()).ok()?;
     if calls.is_empty() {
@@ -574,6 +612,8 @@ fn parse_tool_calls(value: Option<&Value>) -> Option<Vec<ToolCall>> {
     }
 }
 
+/// Assemble a [`GenerationResponse`] from a decoded completion, classifying
+/// output tokens as tool-only vs. mixed-content-with-tools when tool calls are present.
 fn finish_response(
     request: &GenerationRequest,
     history: &[HistoryMessage],
@@ -605,6 +645,8 @@ fn finish_response(
     }
 }
 
+/// Apply `tool_call_missing_behavior` when a client tool-call turn's response
+/// contains no tool calls: error the request, cancel it silently, or ignore.
 fn apply_missing_tool_call(
     info: &mut RequestInfo,
     request: &GenerationRequest,
@@ -627,6 +669,8 @@ fn apply_missing_tool_call(
     }
 }
 
+/// Prefer a token count nested under a `*_details` object, falling back to
+/// a top-level field (servers vary in which shape they report).
 fn token_field(usage: &Value, details: &str, detail_key: &str, top_key: &str) -> Option<u64> {
     usage
         .get(details)
@@ -635,6 +679,8 @@ fn token_field(usage: &Value, details: &str, detail_key: &str, top_key: &str) ->
         .or_else(|| usage.get(top_key).and_then(|v| v.as_u64()))
 }
 
+/// Map a server `usage` object (shape depends on `style`) plus the decoded
+/// text into input/output [`UsageMetrics`].
 fn extract_metrics(
     usage: Option<&Value>,
     text: &str,
@@ -778,6 +824,10 @@ impl Backend for OpenaiHttpBackend {
         OpenaiHttpBackend::discover_model(self).await
     }
 
+    /// Send one request and resolve its response. Cancellation is checked
+    /// before sending and racing the stream read loop (`tokio::select!`), so a
+    /// cancelled streaming request still compiles whatever partial text/usage
+    /// it received before the cancel landed, rather than discarding it.
     async fn resolve(
         &self,
         request: &GenerationRequest,
@@ -1010,6 +1060,7 @@ impl Backend for OpenaiHttpBackend {
     }
 }
 
+/// Copy token-arrival timings accumulated during streaming onto `info`.
 fn apply_stream_timings(info: &mut RequestInfo, state: &StreamState) {
     info.timings.first_token_iteration = state.first_token_at;
     info.timings.first_output_token_iteration = state.first_output_token_at;

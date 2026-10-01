@@ -12,6 +12,9 @@ use super::{Decoded, SseStep, ToolArguments, ToolStart, UsageStyle};
 
 const FUNCTION_DETAIL_KEYS: &[&str] = &["name", "description", "parameters", "strict"];
 
+/// Build a `/v1/responses` request body. History is either replayed inline
+/// as `input` items, or (when `server_history` is set) referenced via
+/// `previous_response_id`, letting the server retain context instead.
 pub(crate) fn build_responses_body(
     args: &OpenaiHttpBackendArgs,
     request: &GenerationRequest,
@@ -75,6 +78,9 @@ pub(crate) fn build_responses_body(
     Value::Object(body)
 }
 
+/// Convert one replayed `HistoryMessage` into a Responses `input` item
+/// (`function_call_output` for tool results, `function_call` per tool call
+/// on an assistant turn, or a plain role/content item otherwise).
 fn push_history_item(items: &mut Vec<Value>, message: &HistoryMessage) {
     if message.role == "tool" {
         items.push(json!({
@@ -100,6 +106,7 @@ fn push_history_item(items: &mut Vec<Value>, message: &HistoryMessage) {
     }));
 }
 
+/// Render one tool call as a Responses `function_call` input item.
 fn tool_call_item(call: &ToolCall) -> Value {
     json!({
         "type": "function_call",
@@ -109,6 +116,7 @@ fn tool_call_item(call: &ToolCall) -> Value {
     })
 }
 
+/// Live tool-call ids from the most recent assistant turn in `history`.
 fn pending_tool_calls(history: &[HistoryMessage]) -> Vec<ToolCall> {
     history
         .iter()
@@ -118,6 +126,8 @@ fn pending_tool_calls(history: &[HistoryMessage]) -> Vec<ToolCall> {
         .unwrap_or_default()
 }
 
+/// Build `function_call_output` items pairing each pending `calls` entry
+/// with a dataset-provided tool response (or a default placeholder).
 fn function_call_outputs(calls: Vec<ToolCall>, request: &GenerationRequest) -> Vec<Value> {
     calls
         .into_iter()
@@ -137,6 +147,8 @@ fn function_call_outputs(calls: Vec<ToolCall>, request: &GenerationRequest) -> V
         .collect()
 }
 
+/// Set flattened `tools`/`tool_choice` on a Responses body for client-side
+/// tool turns (server-side tools are configured on the server, not here).
 fn apply_response_tools(body: &mut Map<String, Value>, request: &GenerationRequest) {
     let Some(tools) = &request.tools else {
         return;
@@ -179,6 +191,8 @@ fn flatten_tool(tool: &Value) -> Value {
     Value::Object(converted)
 }
 
+/// Decode a non-streamed `/v1/responses` JSON response: concatenates all
+/// `output_text` parts across `message` items and collects `function_call` items.
 pub(crate) fn decode(data: &Value) -> Decoded {
     let mut texts = String::new();
     let mut calls = Vec::new();

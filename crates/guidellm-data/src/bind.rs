@@ -28,6 +28,9 @@ const OUTPUT_TOKEN_COLUMNS: &[&str] = &["output_tokens_count", "completion_token
 const TOOL_COLUMNS: &[&str] = &["tools", "functions", "tool_definitions"];
 
 impl FieldBinding {
+    /// Resolve which column fills each request role, preferring an explicit
+    /// mapping (`--data-column-mapper`) over the built-in default column names.
+    /// Fails if a required role (prompt or messages) can't be resolved.
     pub(crate) fn resolve(
         columns: &[String],
         mapper: Option<&DataColumnMapperArgs>,
@@ -64,6 +67,7 @@ struct ExplicitRoles {
     tools: Vec<String>,
 }
 
+/// Extract user-configured column names per role from a `generative_column_mapper`.
 fn explicit_roles(mapper: Option<&DataColumnMapperArgs>) -> ExplicitRoles {
     let Some(DataColumnMapperArgs::Generative {
         column_mappings: Some(mappings),
@@ -88,6 +92,7 @@ fn explicit_roles(mapper: Option<&DataColumnMapperArgs>) -> ExplicitRoles {
     }
 }
 
+/// Normalize a mapping value (single column name or list of names) to a list.
 fn mapping_names(mappings: &Map<String, Value>, role: &str) -> Vec<String> {
     let Some(value) = mappings.get(role) else {
         return Vec::new();
@@ -107,6 +112,8 @@ fn mapping_names(mappings: &Map<String, Value>, role: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Choose a column for one role: an explicit name must exist in `columns` (or
+/// error), otherwise fall back to the first matching default column name.
 fn pick(
     columns: &[String],
     explicit: &[String],
@@ -148,6 +155,10 @@ struct PartialRequest {
     tools: Option<Vec<Value>>,
 }
 
+/// Zip rows across one or more columnar tables (same index across tables
+/// merges into one request, letting role data span separate files) into
+/// single-turn conversation graphs. Rows that fail to parse are skipped
+/// with a warning rather than failing the whole load.
 pub(crate) fn graphs_from_tables(
     tables: Vec<(Vec<Map<String, Value>>, FieldBinding)>,
 ) -> Result<Vec<ConversationGraph>, DataError> {
@@ -194,6 +205,8 @@ pub(crate) fn graphs_from_tables(
     Ok(graphs)
 }
 
+/// Extract one table's contribution to a merged row (text/prefix/messages/
+/// tokens/tools), without yet knowing what the other tables provide.
 fn partial_from_row(
     row: &Map<String, Value>,
     binding: &FieldBinding,
@@ -233,6 +246,8 @@ fn partial_from_row(
     })
 }
 
+/// Combine per-table [`PartialRequest`]s into one request, first-table-wins
+/// per field. Returns `None` if no table supplied text or messages (an empty row).
 fn merge_partials(parts: Vec<PartialRequest>) -> Option<GenerationRequest> {
     let mut text = None;
     let mut prefix = None;
@@ -285,6 +300,8 @@ fn merge_partials(parts: Vec<PartialRequest>) -> Option<GenerationRequest> {
     Some(request)
 }
 
+/// Accumulate character/word counts for `text` onto `metrics` (used to combine
+/// a prefix and a prompt into one input-size estimate).
 fn add_text_metrics(metrics: &mut UsageMetrics, text: &str) {
     if text.is_empty() {
         return;
@@ -306,6 +323,8 @@ fn string_value(value: &Value) -> Result<String, DataError> {
     }
 }
 
+/// Read an optional non-negative integer column, tolerating numeric strings
+/// and whole-number floats (common when a dataset stores counts as JSON floats).
 fn optional_u64(row: &Map<String, Value>, column: Option<&str>) -> Result<Option<u64>, DataError> {
     let Some(name) = column else {
         return Ok(None);
@@ -345,6 +364,8 @@ fn optional_u64(row: &Map<String, Value>, column: Option<&str>) -> Result<Option
     )))
 }
 
+/// Read an optional tools column, which may be a JSON string, a single tool
+/// object, or an array of tool objects; normalized to a `Vec<Value>` of tools.
 fn optional_tools(
     row: &Map<String, Value>,
     column: Option<&str>,
@@ -376,6 +397,9 @@ fn optional_tools(
     }
 }
 
+/// Normalize a JSON array into chat messages: accepts both OpenAI
+/// `{role, content}` and ShareGPT-style `{from, value}` turn formats.
+/// Returns `None` if the value isn't a non-empty list of recognizable turns.
 fn message_list(value: &Value) -> Option<Vec<Value>> {
     let items = value.as_array()?;
     if items.is_empty() {
@@ -407,6 +431,8 @@ fn message_list(value: &Value) -> Option<Vec<Value>> {
     Some(messages)
 }
 
+/// Wrap one request as a one-node conversation graph (used by columnar/tar
+/// sources, which have no multi-turn structure).
 pub(crate) fn single_turn_graph(
     index: usize,
     request: GenerationRequest,
@@ -434,6 +460,7 @@ pub struct GraphSequence {
 }
 
 impl GraphSequence {
+    /// Yield each graph exactly once, then stop.
     pub fn once(graphs: Vec<ConversationGraph>) -> Self {
         Self {
             graphs,
@@ -442,6 +469,8 @@ impl GraphSequence {
         }
     }
 
+    /// Repeat `graphs` forever by wrapping the index (used when `--data-loader
+    /// samples` requests more iterations than the dataset has rows).
     pub fn cycling(graphs: Vec<ConversationGraph>) -> Self {
         Self {
             graphs,
@@ -475,6 +504,9 @@ impl GraphSequence {
     }
 }
 
+/// Build a [`GraphSequence`] from loaded graphs per `--data-loader samples`:
+/// a positive count truncates to that many rows and cycles them; `-1`/absent
+/// means one pass over everything.
 pub(crate) fn apply_samples(
     mut graphs: Vec<ConversationGraph>,
     samples: i64,

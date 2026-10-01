@@ -284,6 +284,7 @@ pub struct ScheduleDists {
     pub scheduling: StatusDistribution,
 }
 
+/// `tokens / latency`, or `None` if either is missing/non-positive.
 fn token_rate(tokens: Option<u64>, latency: Option<f64>) -> Option<f64> {
     match (tokens, latency) {
         (Some(n), Some(lat)) if lat > 0.0 => Some(n as f64 / lat),
@@ -342,6 +343,8 @@ fn point_status(value: f64) -> StatusDistribution {
     from_groups(&[value], &[], &[], None)
 }
 
+/// For each request starting inside the window, count how many requests
+/// (across all statuses) were in flight at that start time; distribute per status.
 fn concurrency_dist(
     successful: &[GenerativeRequestStats],
     incomplete: &[GenerativeRequestStats],

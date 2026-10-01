@@ -3,6 +3,7 @@
 use serde_json::{Map, Number, Value};
 use thiserror::Error;
 
+/// Errors raised while decoding `key=value` ArgString expressions.
 #[derive(Debug, Error)]
 pub enum ArgStringParseError {
     #[error("invalid key=value expression: {0}")]
@@ -15,12 +16,22 @@ pub enum ArgStringParseError {
     Path(String),
 }
 
+/// Configurable decoder for the upstream GuideLLM "ArgString" mini-DSL
+/// (comma-separated `key=value` pairs, with dotted/bracketed paths such as
+/// `items[0].weight=10`) used throughout the CLI for `--backend`, `--data`, etc.
 #[derive(Debug, Clone)]
 pub struct ArgStringParser {
+    /// If true, malformed pairs (missing `=`, empty key) are silently dropped
+    /// instead of returning an error.
     pub skip_invalid: bool,
+    /// If true, a later `key=value` pair may overwrite a value set by an earlier one.
     pub allow_overwrite: bool,
+    /// Placeholder used to pad array indices that are skipped (e.g. setting
+    /// `a[2]` without first setting `a[0]`/`a[1]`).
     pub fill_value: Value,
+    /// Delimiter between path segments in a key, e.g. `.` in `a.b.c`.
     pub key_delimiter: char,
+    /// Delimiter between separate `key=value` pairs, e.g. `,`.
     pub split_delimiter: char,
 }
 
@@ -37,6 +48,8 @@ impl Default for ArgStringParser {
 }
 
 impl ArgStringParser {
+    /// Decode a full ArgString, e.g. `"kind=openai_http,target=http://host"`,
+    /// into a nested JSON object. Scalars are type-coerced (see [`parse_scalar`]).
     pub fn decode(&self, s: &str) -> Result<Map<String, Value>, ArgStringParseError> {
         let mut result = Map::new();
         if s.trim().is_empty() {
@@ -73,6 +86,9 @@ impl ArgStringParser {
         Ok(result)
     }
 
+    /// Set a single dotted/bracketed `path` (e.g. `constraints[0].seconds`) on an
+    /// existing object, always allowing overwrite regardless of `self.allow_overwrite`.
+    /// Used by `--override` to patch a previously-parsed scenario.
     pub fn set(
         &self,
         obj: &mut Map<String, Value>,
@@ -84,6 +100,9 @@ impl ArgStringParser {
     }
 }
 
+/// Walk `segments` from `root`, creating intermediate objects/arrays as needed so
+/// that the final segment's parent container exists. Does not set the leaf value
+/// itself (except padding array slots with `fill`); that's left to the caller.
 fn ensure_container(
     root: &mut Map<String, Value>,
     segments: &[(String, Option<usize>)],
@@ -151,6 +170,9 @@ fn ensure_container(
     Ok(())
 }
 
+/// Set `value` at the leaf described by `segments`, creating containers along the
+/// way via [`ensure_container`]. Rejects overwriting an existing non-fill value
+/// unless `allow_overwrite` is set.
 fn set_path(
     root: &mut Map<String, Value>,
     segments: &[(String, Option<usize>)],
@@ -191,6 +213,9 @@ fn set_path(
     Ok(())
 }
 
+/// Follow existing (already-created) `segments` from `root` and return the
+/// object found at the end. Unlike [`ensure_container`], this does not create
+/// anything and errors if a segment is missing or not of the expected type.
 fn walk_to<'a>(
     root: &'a mut Map<String, Value>,
     segments: &[(String, Option<usize>)],
@@ -218,6 +243,8 @@ fn walk_to<'a>(
     Ok(current)
 }
 
+/// Split a key like `items[0].weight` on `delim` into path segments, extracting
+/// an optional array index (e.g. `("items", Some(0))`, `("weight", None)`).
 fn parse_key(key: &str, delim: char) -> Vec<(String, Option<usize>)> {
     key.split(delim)
         .map(|part| {
@@ -234,6 +261,9 @@ fn parse_key(key: &str, delim: char) -> Vec<(String, Option<usize>)> {
         .collect()
 }
 
+/// Coerce a raw ArgString value fragment into a typed JSON scalar: bool, null,
+/// int, float, quoted string, inline JSON object/array, or fallback plain string.
+/// Order matters (e.g. ints are tried before floats) to match Python's parsing.
 pub fn parse_scalar(raw: &str) -> Value {
     if raw.eq_ignore_ascii_case("true") {
         return Value::Bool(true);
@@ -274,6 +304,9 @@ fn decode_key_values_or_string(trimmed: &str) -> Value {
     }
 }
 
+/// Parse a CLI argument value using the same precedence as upstream Python
+/// `cli.parse_arguments`: try JSON first, then YAML, then fall back to the
+/// ArgString `key=value` decoder, and finally a plain string.
 pub fn parse_arguments(value: &str) -> Result<Value, ArgStringParseError> {
     let trimmed = value.trim();
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
@@ -302,10 +335,13 @@ pub fn parse_arguments(value: &str) -> Result<Value, ArgStringParseError> {
     Ok(Value::String(trimmed.to_string()))
 }
 
+/// Decode `s` using a default [`ArgStringParser`].
 pub fn loads(s: &str) -> Result<Map<String, Value>, ArgStringParseError> {
     ArgStringParser::default().decode(s)
 }
 
+/// Recursively rewrite all object keys from kebab-case to snake_case (e.g.
+/// `request-format` -> `request_format`) so CLI input accepts either style.
 pub fn normalize_keys(value: &mut Value) {
     match value {
         Value::Object(map) => {

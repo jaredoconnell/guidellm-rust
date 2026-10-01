@@ -12,6 +12,9 @@ use crate::scan::UsageStats;
 
 const DONE: &[u8] = b"data: [DONE]\n\n";
 
+/// Pre-rendered byte fragments shared by every response of a given model, so
+/// per-request bodies are assembled by copying/repeating these rather than
+/// re-serializing JSON each time.
 pub(crate) struct Templates {
     pub chat_chunk: Bytes,
     pub chat_finish: Bytes,
@@ -81,6 +84,8 @@ impl Templates {
     }
 }
 
+/// Write formatted bytes directly into a reused `Vec<u8>` buffer, avoiding an
+/// intermediate `String` allocation on the hot response-body path.
 fn put(buf: &mut Vec<u8>, args: std::fmt::Arguments<'_>) {
     buf.write_fmt(args).expect("format into vec");
 }
@@ -100,6 +105,9 @@ pub(crate) fn escape_json(value: &str) -> String {
     out
 }
 
+/// Buffer pool for building response bodies without allocating a fresh
+/// `Vec<u8>` per request; buffers are returned to the pool via [`Recycle`]'s
+/// `Drop` impl once the response is sent.
 #[derive(Clone)]
 pub(crate) struct Pool {
     inner: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -112,6 +120,7 @@ impl Pool {
         }
     }
 
+    /// Take a cleared buffer from the pool, or allocate a new one if empty.
     fn take(&self) -> Vec<u8> {
         self.inner.lock().pop().unwrap_or_default()
     }
@@ -121,6 +130,8 @@ impl Pool {
         self.inner.lock().push(buf);
     }
 
+    /// Freeze a built buffer into [`Bytes`] that recycles itself back to this
+    /// pool when dropped (see [`Recycle`]).
     pub(crate) fn freeze(&self, buf: Vec<u8>) -> Bytes {
         Bytes::from_owner(Recycle {
             buf,
@@ -129,6 +140,8 @@ impl Pool {
     }
 }
 
+/// [`Bytes`] backing storage that returns its buffer to the owning [`Pool`]
+/// on drop (via `Bytes::from_owner`), instead of deallocating it.
 struct Recycle {
     buf: Vec<u8>,
     pool: Pool,
@@ -147,6 +160,8 @@ impl Drop for Recycle {
     }
 }
 
+/// Which streaming endpoint shape to render (each uses a different SSE event
+/// schema), selecting the right template fragments from [`Templates`].
 pub(crate) enum FrameSet {
     Chat,
     Completions,
@@ -294,6 +309,8 @@ fn append_chat_usage(buf: &mut Vec<u8>, usage: &UsageStats, completion: u64) {
     buf.push(b'}');
 }
 
+/// Build a complete non-streaming JSON response body (chat/completions/responses,
+/// optionally a mocked tool call instead of text content).
 pub(crate) fn nonstream_body(
     pool: &Pool,
     templates: &Templates,
@@ -383,6 +400,8 @@ fn append_response_usage(buf: &mut Vec<u8>, usage: &UsageStats, completion: u64)
     );
 }
 
+/// `/tokenize` response: either echo real `ids` or fill with placeholder `1`s
+/// when the mock has no real tokenizer for the request.
 pub(crate) fn tokenize_body(pool: &Pool, count: u64, ids: Option<&[u32]>) -> Bytes {
     let mut buf = pool.take();
     put(&mut buf, format_args!("{{\"count\":{count},\"tokens\":["));

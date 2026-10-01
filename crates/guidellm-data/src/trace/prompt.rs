@@ -29,6 +29,8 @@ pub struct HashPromptBuilder {
 }
 
 impl HashPromptBuilder {
+    /// `salt` seeds generated filler text so different trace copies produce
+    /// distinct (but reproducible) token blocks for the same hash id.
     pub fn new(block_size: u64, tail: BlockTail, salt: u64) -> Self {
         Self {
             block_size: block_size.max(1),
@@ -40,6 +42,8 @@ impl HashPromptBuilder {
         }
     }
 
+    /// Clear per-copy block/sibling state and reseed, for a fresh trace copy
+    /// pass (hash-id block reuse must not leak across copies).
     pub fn reset(&mut self, salt: u64) {
         self.siblings.clear();
         self.blocks.clear();
@@ -91,6 +95,8 @@ impl HashPromptBuilder {
         tokenizer.decode(&ids).map_err(Into::into)
     }
 
+    /// Return the cached block for `hash_id`, or generate and cache a fresh
+    /// one (recording it among `prev`'s sibling blocks to avoid duplicates).
     fn block_for(
         &mut self,
         tokenizer: &dyn Tokenizer,
@@ -107,6 +113,9 @@ impl HashPromptBuilder {
         Ok(block)
     }
 
+    /// Generate a token block of exactly `size` tokens that doesn't duplicate
+    /// a sibling block already issued after the same `prev` hash id, retrying
+    /// with different filler text up to 20 times before giving up.
     fn fresh_block(
         &mut self,
         tokenizer: &dyn Tokenizer,

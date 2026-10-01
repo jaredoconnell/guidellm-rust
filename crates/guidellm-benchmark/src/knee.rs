@@ -19,6 +19,9 @@ pub struct KneeSample {
     pub saturation: Option<Value>,
 }
 
+/// Analyze a set of concurrency/throughput samples for a throughput "knee"
+/// (via piecewise-linear fit) and an independent over-saturation-detector
+/// boundary, then reconcile the two into one assessment.
 pub fn analyze_knee(samples: &[KneeSample]) -> Value {
     let (xs, ys) = prepare(samples);
     let throughput = find_knee(&xs, &ys);
@@ -31,6 +34,9 @@ pub fn analyze_knee(samples: &[KneeSample]) -> Value {
     })
 }
 
+/// Decide which additional concurrency points to probe for an adaptive knee
+/// search, centered on the knee analysis's refinement region and skipping
+/// values already measured.
 pub fn adaptive_plan(
     analysis: &Value,
     measured: &[u64],
@@ -89,6 +95,8 @@ pub fn adaptive_plan(
     })
 }
 
+/// Average duplicate-concurrency samples and sort by concurrency, discarding
+/// invalid (non-positive concurrency or non-finite/negative throughput) points.
 fn prepare(samples: &[KneeSample]) -> (Vec<f64>, Vec<f64>) {
     let mut by: std::collections::BTreeMap<i64, Vec<f64>> = std::collections::BTreeMap::new();
     for sample in samples {
@@ -112,6 +120,7 @@ fn prepare(samples: &[KneeSample]) -> (Vec<f64>, Vec<f64>) {
     (xs, ys)
 }
 
+/// Ordinary least-squares line fit; returns `(intercept, slope, sum_sq_error)`.
 fn line_fit(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     let n = xs.len() as f64;
     let x_mean = xs.iter().sum::<f64>() / n;
@@ -135,6 +144,11 @@ fn line_fit(xs: &[f64], ys: &[f64]) -> (f64, f64, f64) {
     (intercept, slope, error)
 }
 
+/// Fit a two-segment (rising then flat) piecewise-linear model to normalized
+/// throughput data by trying every valid breakpoint and keeping the one with
+/// lowest total fit error that also passes the saturation thresholds
+/// (tail/pre slope ratio, fit improvement over a single line, throughput
+/// fraction of the observed max). Returns a `no_knee` result if none qualify.
 fn find_knee(xs: &[f64], ys: &[f64]) -> Value {
     if xs.len() < MIN_POINTS {
         return json!({
@@ -229,6 +243,11 @@ fn find_knee(xs: &[f64], ys: &[f64]) -> Value {
     })
 }
 
+/// Summarize the over-saturation detector's verdicts across concurrencies:
+/// the first concurrency it flagged as over-saturated, the highest safe
+/// concurrency below it, and whether its verdicts were monotonic (safe below,
+/// over-saturated above — any safe verdict above the first flagged point is
+/// `inconsistent`).
 fn saturation_boundary(samples: &[KneeSample]) -> Value {
     let mut points = Vec::new();
     for sample in samples {
@@ -285,6 +304,10 @@ fn saturation_boundary(samples: &[KneeSample]) -> Value {
     })
 }
 
+/// Reconcile the throughput-knee fit and the saturation-detector boundary
+/// into one verdict: `corroborated`/`compatible` when they agree, `disagreement`
+/// when the detector contradicts the knee, or a fallback to whichever signal
+/// is available when the other found nothing.
 fn assess(throughput: &Value, saturation: &Value) -> Value {
     let sat = saturation
         .get("status")
@@ -355,6 +378,9 @@ fn assess(throughput: &Value, saturation: &Value) -> Value {
     })
 }
 
+/// Pick the concurrency to center the adaptive probe grid on, preferring the
+/// assessment's explicit `selection_center`, else the midpoint (or single
+/// bound) of its refinement range.
 fn adaptive_center(analysis: &Value) -> Option<f64> {
     if let Some(c) = analysis
         .pointer("/assessment/selection_center")
@@ -376,6 +402,10 @@ fn adaptive_center(analysis: &Value) -> Option<f64> {
     }
 }
 
+/// Build a symmetric integer concurrency grid around `center`: picks the
+/// largest step (up to `max_step`) that still leaves `points_each_side`
+/// points on the low side above zero, snaps `center` to the nearest multiple
+/// of that step, then lays out `points_each_side` points on each side.
 pub fn adaptive_grid(center: f64, points_each_side: u32, max_step: u32) -> (u64, u64, Vec<u64>) {
     let mut step = 1u64;
     let mut anchor = (center + 0.5).floor().max(1.0) as u64;

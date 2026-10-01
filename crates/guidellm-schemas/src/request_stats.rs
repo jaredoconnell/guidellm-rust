@@ -85,6 +85,8 @@ pub struct BenchmarkRequests {
 }
 
 impl GenerativeRequestStats {
+    /// Build report-ready stats from a terminal request result, computing
+    /// input/output usage metrics first (see [`GenerationResponse::compile_stats`]).
     pub fn from_result(result: &RequestResult, prefer_response_metrics: bool) -> Self {
         let completed = result.info.status == RequestStatus::Completed;
         let (input, output) = match &result.response {

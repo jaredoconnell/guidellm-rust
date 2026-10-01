@@ -75,6 +75,10 @@ pub struct BenchmarkDeps {
     pub console: ConsoleOptions,
 }
 
+/// Run a full benchmark scenario against a real HTTP backend: builds the
+/// `OpenaiHttpBackend` and tokenizer (resolving the model via `/v1/models` if
+/// not configured), then delegates to [`benchmark_with_deps`]. This is the
+/// entrypoint used by the `guidellm run` CLI command.
 pub async fn benchmark_generative_text(
     scenario: BenchmarkScenario,
     console: ConsoleOptions,
@@ -144,6 +148,11 @@ pub async fn benchmark_generative_text(
     .await
 }
 
+/// Core orchestration loop, parameterized over injected [`BenchmarkDeps`] so
+/// tests can substitute a mock backend/tokenizer. Loads the dataset once
+/// (shared across strategies when finite), then runs each strategy the
+/// profile driver produces in turn, accumulating metrics and appending a
+/// [`GenerativeBenchmark`] to the report per strategy.
 pub async fn benchmark_with_deps(
     scenario: BenchmarkScenario,
     deps: BenchmarkDeps,
@@ -483,6 +492,8 @@ pub async fn benchmark_with_deps(
     Ok(report)
 }
 
+/// Reload a saved report and re-run its configured output writers (used by
+/// `guidellm export`, e.g. to regenerate an HTML/CSV view from `benchmarks.json`).
 pub async fn export_report(
     path: &std::path::Path,
     outputs: &[guidellm_config::OutputArgs],
@@ -495,6 +506,8 @@ pub async fn export_report(
     Ok(())
 }
 
+/// Pre-run label for a strategy row's live-console placeholder, before its
+/// actual rate/concurrency is known (adaptive profiles fill that in later).
 fn strategy_label(profile: &guidellm_config::ProfileArgs, index: usize, _seed: u64) -> String {
     profile
         .strategy_types()

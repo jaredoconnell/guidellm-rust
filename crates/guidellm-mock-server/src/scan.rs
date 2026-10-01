@@ -61,6 +61,9 @@ impl Scan {
     }
 }
 
+/// JSON object key the one-pass parser cares about; everything else is `Other`.
+/// Matching by enum (set when a key string is read) avoids re-comparing the
+/// raw key bytes at every value site.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
     Other,
@@ -85,6 +88,8 @@ enum Key {
     InputAudio,
 }
 
+/// Character class used by [`Tok`] to collapse consecutive same-class
+/// characters into a single token (matching the Python mock tokenizer rule).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
     None,
@@ -92,12 +97,16 @@ enum Class {
     Space,
 }
 
+/// Streaming token counter: counts transitions between word/space/punctuation
+/// runs without buffering the text, so prompt text need not be allocated.
 struct Tok {
     prev: Class,
     count: u64,
 }
 
 impl Tok {
+    /// Feed one character, incrementing `count` only on a class change (a new
+    /// word/space/punctuation run starting).
     fn push(&mut self, c: char) {
         if c.is_whitespace() {
             if self.prev != Class::Space {
@@ -118,6 +127,10 @@ impl Tok {
     }
 }
 
+/// Hand-rolled single-pass JSON scanner (not a full parser): walks the byte
+/// stream tracking just enough nesting state (`audio_depth`, `tools_depth`)
+/// to pull out the fields [`Scan`] needs, without building a `serde_json::Value`
+/// tree for the whole (potentially large, base64-media-laden) request body.
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
@@ -130,6 +143,9 @@ struct Parser<'a> {
     tools_depth: u32,
 }
 
+/// Entry point: scan a raw JSON request body into a [`Scan`] in one pass.
+/// `capture_text` controls whether prompt text is retained (only needed when
+/// a real tokenizer/processor must be run on it instead of the fast word-count rule).
 pub(crate) fn scan(input: &[u8], capture_text: bool) -> Result<Scan, ScanError> {
     if input.iter().all(u8::is_ascii_whitespace) {
         return Ok(Scan::default());
@@ -502,6 +518,7 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Byte length of a UTF-8 codepoint given its leading byte.
 fn utf8_width(first: u8) -> Result<usize, ScanError> {
     if first & 0b1110_0000 == 0b1100_0000 {
         Ok(2)
@@ -514,6 +531,8 @@ fn utf8_width(first: u8) -> Result<usize, ScanError> {
     }
 }
 
+/// Decoded byte length of a base64 string of `chars` characters (used to size
+/// audio data embedded as a base64 string, without actually decoding it).
 fn decoded_b64_len(chars: u64) -> u64 {
     let mut out = (chars / 4) * 3;
     match chars % 4 {

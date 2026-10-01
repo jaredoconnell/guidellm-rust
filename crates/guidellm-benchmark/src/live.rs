@@ -10,10 +10,13 @@ use std::sync::Once;
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
+/// Wrap `text` in an ANSI color escape (`code`), reset afterward.
 pub(crate) fn ansi(code: u8, text: &str) -> String {
     format!("\x1b[{code}m{text}\x1b[0m")
 }
 
+/// Color-code a strategy status word (`running`, `complete`, `pending`, ...)
+/// to a fixed width so progress rows stay aligned.
 pub(crate) fn paint_status(status: &str) -> String {
     let padded = format!("{status:<8}");
     let code = match status {

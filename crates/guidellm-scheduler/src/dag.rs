@@ -21,6 +21,9 @@ pub struct CompletedNodeData {
     pub response: Option<GenerationResponse>,
 }
 
+/// Tracks which conversation-graph nodes are ready, in flight, or completed,
+/// so the scheduler can dispatch nodes as their parents finish and their
+/// `requeue_delay` (think time) elapses.
 pub struct DAGExecutionState {
     graph: ConversationGraph,
     incoming: HashMap<String, Vec<ConversationEdge>>,
@@ -93,6 +96,9 @@ impl DAGExecutionState {
         self.aborted = true;
     }
 
+    /// Find a node with no pending parents: an already-ready one if any, else
+    /// the one with the earliest future `available_after` (for callers that
+    /// want to wait rather than poll).
     pub fn next_node_ready_at(&self) -> Option<(String, f64)> {
         if self.aborted {
             return None;
@@ -121,6 +127,8 @@ impl DAGExecutionState {
         earliest_delayed
     }
 
+    /// Mark `node_id` as in-progress, failing if it's already claimed/done,
+    /// still has unmet parents, or its `requeue_delay` hasn't elapsed yet.
     pub fn claim_node(&mut self, node_id: &str) -> Result<(), String> {
         if !self.graph.nodes.contains_key(node_id) {
             return Err(format!("Node '{node_id}' not in graph"));
@@ -138,6 +146,9 @@ impl DAGExecutionState {
         Ok(())
     }
 
+    /// Record a node's result, decrement its children's pending-parent counts,
+    /// and return the children that just became fully unblocked (their
+    /// `available_after` is pushed out by this node's `requeue_delay`).
     pub fn mark_completed(
         &mut self,
         node_id: &str,
@@ -211,6 +222,9 @@ impl DAGExecutionState {
         depth(self, node_id, &mut memo)
     }
 
+    /// Build the chat history to send with `node_id`'s request, by walking
+    /// its incoming edges and replaying completed parent turns according to
+    /// each edge's [`HistoryContext`] (none/last-turn-only/full-ancestry).
     pub fn assemble_history(&self, node_id: &str) -> Vec<HistoryMessage> {
         let mut messages = Vec::new();
 
@@ -253,6 +267,8 @@ impl DAGExecutionState {
     }
 }
 
+/// Append one completed node's user turn, injected tool results, and
+/// assistant turn (in that order) onto a growing history list.
 fn append_pair(messages: &mut Vec<HistoryMessage>, data: &CompletedNodeData) {
     // Recorded transcripts already include the user side. `text` is the same
     // content in that case, so emitting both would duplicate the turn.
@@ -290,6 +306,8 @@ fn append_pair(messages: &mut Vec<HistoryMessage>, data: &CompletedNodeData) {
     }
 }
 
+/// Depth-first topological order of `start`'s ancestors reachable through
+/// `Full`-history edges only, ending with `start` itself.
 fn topological_ancestors(state: &DAGExecutionState, start: &str) -> Vec<String> {
     let mut order = Vec::new();
     let mut visited = HashSet::new();

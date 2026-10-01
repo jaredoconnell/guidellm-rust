@@ -54,6 +54,8 @@ impl SessionTiming {
         }
     }
 
+    /// Apply both intra-session (`max_wait`) and inter-session (`max_session_wait`)
+    /// gap compression to one graph's turn timestamps, if configured.
     pub fn apply_wait_caps(&mut self, graph: &mut ConversationGraphData) {
         if let Some(cap) = self.max_wait {
             compress_intra(graph, cap);
@@ -63,6 +65,9 @@ impl SessionTiming {
         }
     }
 
+    /// Shift this session earlier so at least `min_concurrent_sessions`
+    /// sessions overlap at any point, packing sessions tighter together
+    /// while preserving each session's internal relative timing.
     pub fn apply_pack(&mut self, graph: &mut ConversationGraphData) {
         let Some(target_count) = self.min_concurrent_sessions else {
             return;
@@ -92,6 +97,8 @@ impl SessionTiming {
             .push(new_start + (session_end - session_start));
     }
 
+    /// Scale all timestamps and recorded durations by `time_scale` (applied
+    /// last, after wait-cap compression and packing).
     pub fn apply_scale(&self, graph: &mut ConversationGraphData) {
         if self.time_scale == 1.0 {
             return;
@@ -108,6 +115,8 @@ impl SessionTiming {
         }
     }
 
+    /// Trim the idle gap between this session and the previous one down to
+    /// `cap`, shifting the whole session earlier if the gap is too large.
     fn compress_inter(&mut self, graph: &mut ConversationGraphData, cap: f64) {
         let Some((session_start, mut session_end)) = session_bounds(graph) else {
             return;
@@ -127,6 +136,8 @@ impl SessionTiming {
     }
 }
 
+/// Trim any gap between consecutive turns (sorted by timestamp) within one
+/// session down to `max_wait`, shifting later turns earlier cumulatively.
 fn compress_intra(graph: &mut ConversationGraphData, max_wait: f64) {
     let mut timed: Vec<(f64, usize)> = graph
         .turns

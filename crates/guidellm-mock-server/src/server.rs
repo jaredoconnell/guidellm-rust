@@ -30,6 +30,8 @@ use crate::MockError;
 
 type RespBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
+/// Shared, immutable-after-startup server state cloned (via `Arc`) into every
+/// connection task.
 struct State {
     config: MockServerConfig,
     templates: Templates,
@@ -40,6 +42,8 @@ struct State {
     processor: Option<Arc<guidellm_tokenizer::HfTokenizer>>,
 }
 
+/// Bind to `config.host:config.port` and run the accept loop until the
+/// process is terminated.
 pub async fn serve(config: MockServerConfig) -> Result<(), MockError> {
     config.validate()?;
     let addr = resolve(&config)?;
@@ -47,6 +51,8 @@ pub async fn serve(config: MockServerConfig) -> Result<(), MockError> {
     serve_listener(config, listener).await
 }
 
+/// Same as [`serve`] but takes an already-bound [`TcpListener`] (used by
+/// tests and by `--reuseport` worker processes that share a pre-bound socket).
 pub async fn serve_listener(
     config: MockServerConfig,
     listener: TcpListener,
@@ -169,6 +175,7 @@ fn raise_nofile_limit() {
     }
 }
 
+/// Resolve `host:port` from config into a concrete [`SocketAddr`].
 fn resolve(config: &MockServerConfig) -> Result<SocketAddr, MockError> {
     let raw = format!("{}:{}", config.host, config.port);
     raw.to_socket_addrs()
@@ -177,6 +184,8 @@ fn resolve(config: &MockServerConfig) -> Result<SocketAddr, MockError> {
         .ok_or_else(|| MockError::Bind(format!("could not resolve {raw}")))
 }
 
+/// Create, configure (`SO_REUSEADDR`/`SO_REUSEPORT`), bind, and listen on a
+/// socket for `addr`.
 fn bind(addr: SocketAddr, reuseport: bool) -> Result<TcpListener, MockError> {
     let socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
@@ -202,6 +211,8 @@ fn bind(addr: SocketAddr, reuseport: bool) -> Result<TcpListener, MockError> {
 }
 
 impl State {
+    /// Top-level request router: CORS preflight, fail-after/concurrency gates,
+    /// then dispatch by method+path to the matching endpoint handler.
     async fn handle(&self, request: Request<Incoming>) -> Response<RespBody> {
         if self.config.log_request_received {
             info!(method = %request.method(), path = %request.uri().path(), "request received");
@@ -255,6 +266,8 @@ impl State {
         with_permit(response, permit)
     }
 
+    /// `true` once this is the (limit+1)-th generation request or later, used
+    /// to simulate a server that starts failing after N requests.
     fn over_fail_limit(&self) -> bool {
         let Some(limit) = self.config.fail_after_requests else {
             return false;
@@ -286,6 +299,8 @@ impl State {
         }
     }
 
+    /// Read the request body and run the fast [`scan::scan`] over it,
+    /// capturing prompt text only when a real tokenizer needs it.
     async fn scanned(&self, request: Request<Incoming>) -> Result<Scan, Response<RespBody>> {
         let bytes = self.read_body(request).await?;
         let capture = self.processor.is_some();
@@ -298,6 +313,8 @@ impl State {
         }
     }
 
+    /// Prompt token count: the fast word-count scan result, or a real
+    /// tokenizer encode (run on a blocking thread) when `--processor` is set.
     async fn text_tokens(&self, scan: &Scan) -> Result<u64, Response<RespBody>> {
         let Some(tokenizer) = &self.processor else {
             return Ok(scan.text_tokens);
@@ -317,6 +334,10 @@ impl State {
         }
     }
 
+    /// Shared handler for `/v1/chat/completions`, `/v1/completions`, and
+    /// `/v1/responses`: scans the request to work out how many output tokens
+    /// to simulate and whether a tool call was requested, then builds the
+    /// response/stream.
     async fn generate(&self, request: Request<Incoming>, frames: FrameSet) -> Response<RespBody> {
         let scan = match self.scanned(request).await {
             Ok(scan) => scan,
@@ -539,12 +560,16 @@ impl State {
     }
 }
 
+/// State machine for [`State::paced_stream`]'s `stream::unfold`: TTFT sleep
+/// before the first token, then one ITL sleep per subsequent token.
 enum Paced {
     Start,
     Token { index: u64 },
     End,
 }
 
+/// Sleep duration before the next SSE frame: TTFT if `first`, else ITL,
+/// resolved per [`DelayMode`] (fixed vs. jittered).
 fn delay_for(
     mode: DelayMode,
     first: bool,
@@ -632,6 +657,9 @@ fn respond(status: StatusCode, content_type: &str, body: RespBody) -> Response<R
     })
 }
 
+/// Wraps a response body so a concurrency-limiting semaphore permit is held
+/// (and released) for the full lifetime of the response body, not just the
+/// handler call.
 struct Guarded {
     inner: RespBody,
     _permit: Option<OwnedSemaphorePermit>,
@@ -657,6 +685,8 @@ impl Body for Guarded {
     }
 }
 
+/// Attach `permit` to the response via [`Guarded`] if one was acquired, so it
+/// is released only once the body finishes streaming to the client.
 fn with_permit(
     response: Response<RespBody>,
     permit: Option<OwnedSemaphorePermit>,

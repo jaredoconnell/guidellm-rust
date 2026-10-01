@@ -60,6 +60,7 @@ impl TransientPhaseConfig {
         }
     }
 
+    /// Whether this phase actually trims anything (vs. the inactive default).
     pub fn is_active(&self) -> bool {
         self.percent.is_some() || self.value.is_some()
     }

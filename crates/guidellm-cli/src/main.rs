@@ -272,6 +272,8 @@ impl MockServerArgs {
     }
 }
 
+/// Spawn `args.workers` child processes (each re-running this binary as a
+/// single-worker `mock-server` with `--reuseport`), and block until all exit.
 fn supervise_workers(args: &MockServerArgs) -> Result<()> {
     let exe = std::env::current_exe().context("locate current executable")?;
     let mut children = Vec::with_capacity(usize::from(args.workers));
@@ -383,6 +385,8 @@ fn main() -> Result<()> {
         .block_on(dispatch(cli))
 }
 
+/// Set up the tracing subscriber for the chosen subcommand (routing logs
+/// above the progress bars for an interactive `run`) and dispatch to it.
 async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Run(args) => {
@@ -426,6 +430,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
+/// `guidellm run`: merge CLI args/overrides into a [`BenchmarkScenario`] and
+/// execute it, driving the optional live progress console.
 async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> {
     let base = if let Some(path) = &args.config {
         Some(BenchmarkScenario::load_file(path).context("load scenario")?)
@@ -483,6 +489,7 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
     Ok(())
 }
 
+/// `guidellm export`: reload a saved report and re-run its output writers.
 async fn export(args: ExportArgs) -> Result<()> {
     let outputs = if args.outputs.is_empty() {
         // Default export to console so Python/Rust reports can be compared visually.

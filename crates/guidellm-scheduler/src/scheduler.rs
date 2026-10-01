@@ -106,6 +106,8 @@ pub fn closed_loop_ramp(index: u64, permits: u64, rampup: f64) -> Option<f64> {
     }
 }
 
+/// Resolved per-strategy settings (one sweep/concurrent/etc. "row") derived
+/// from a [`ProfileArgs`] plus the index of this strategy within its profile.
 pub struct StrategyConfig {
     /// Python strategy type name (`synchronous`, `concurrent`, `constant`, ...).
     pub kind: String,
@@ -117,6 +119,8 @@ pub struct StrategyConfig {
 }
 
 impl StrategyConfig {
+    /// Resolve the `index`-th strategy out of `profile` into a concrete
+    /// arrival plan (closed-loop permits, open-loop rate, or trace replay).
     pub fn from_profile(profile: &ProfileArgs, index: usize, seed: u64) -> Self {
         let rampup = profile.rampup_duration();
         let (kind, streams, arrival) = match profile {
@@ -207,6 +211,7 @@ impl StrategyConfig {
         }
     }
 
+    /// Human-readable strategy label for console/live output, e.g. `constant@2.00`.
     pub fn label(&self) -> String {
         match &self.arrival {
             ArrivalPlan::OpenLoop {
@@ -235,6 +240,8 @@ impl StrategyConfig {
     }
 }
 
+/// Completion record for one trace node, used by `schedule_turn=idle_gap` to
+/// anchor a child's target start on when its parent actually finished.
 #[derive(Clone)]
 struct TraceCompletion {
     relative_timestamp: Option<f64>,
@@ -242,6 +249,9 @@ struct TraceCompletion {
     actual_end: f64,
 }
 
+/// Runs one strategy (one row of a profile) to completion: dequeues
+/// conversation graphs, paces their first request per the arrival plan, and
+/// drives each graph's DAG execution concurrently.
 pub struct Scheduler {
     backend: Arc<dyn Backend>,
     constraints: Arc<CompositeConstraint>,
@@ -439,6 +449,8 @@ impl Scheduler {
     }
 }
 
+/// Translate a constraint's requested [`SchedulerAction`] into the shared
+/// stop flags (and cancel the token for `StopAll`, which must halt in-flight work too).
 fn apply_update(
     update: ConstraintUpdate,
     stop_all: &AtomicBool,
@@ -458,6 +470,10 @@ fn apply_update(
     }
 }
 
+/// Drive one conversation graph to completion: repeatedly claim ready DAG
+/// nodes (respecting their time-gating and a local per-graph concurrency cap
+/// for independent branches), dispatch each to the backend, and feed results
+/// back into the DAG state so dependent nodes unblock.
 #[allow(clippy::too_many_arguments)]
 async fn execute_graph(
     backend: Arc<dyn Backend>,
@@ -719,6 +735,9 @@ impl PoissonClock {
     }
 }
 
+/// Target absolute start time for the `index`-th new conversation (per the
+/// strategy's arrival plan); scheduled-replay graphs resolve per-node instead
+/// (see [`scheduled_target`]), so this just returns `now()` for them.
 fn planned_start(
     arrival: ArrivalPlan,
     bench_start: f64,
@@ -752,6 +771,11 @@ fn planned_start(
     }
 }
 
+/// Target absolute start time for one node of a trace-replay graph. For
+/// `Timestamp` mode this is just `bench_start + time_scale * relative_timestamp`.
+/// For `IdleGap` mode, it's anchored on when each parent actually finished
+/// plus the recorded idle gap, so delays propagate down the conversation
+/// instead of replaying the original absolute schedule.
 fn scheduled_target(
     arrival: &ArrivalPlan,
     bench_start: f64,
@@ -794,6 +818,8 @@ fn scheduled_target(
     targets.into_iter().reduce(f64::max).unwrap_or(absolute)
 }
 
+/// Record a finished trace node's actual completion time (idle-gap mode only)
+/// so its children's [`scheduled_target`] can anchor on it.
 fn record_trace_completion(
     arrival: &ArrivalPlan,
     completions: &Mutex<HashMap<(String, String), TraceCompletion>>,

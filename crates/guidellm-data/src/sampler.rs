@@ -12,6 +12,9 @@ pub struct IntegerRangeSampler {
 }
 
 impl IntegerRangeSampler {
+    /// `average` is used directly when `stdev` is `None` or zero; otherwise
+    /// values are drawn from `Normal(average, stdev)`, rounded, and clamped
+    /// to `[min, max]` (and always `>= 1`).
     pub fn new(
         average: u64,
         stdev: Option<u64>,
@@ -28,6 +31,7 @@ impl IntegerRangeSampler {
         }
     }
 
+    /// Draw the next sample (see constructor docs for distribution/clamping).
     pub fn sample(&mut self) -> u64 {
         let mut value = if let Some(stdev) = self.stdev {
             if stdev > 0.0 {
@@ -80,6 +84,7 @@ impl FloatRangeSampler {
         }
     }
 
+    /// Draw the next sample, same distribution/clamp rules as [`IntegerRangeSampler::sample`].
     pub fn sample(&mut self) -> f64 {
         let mut value = if let Some(stdev) = self.stdev {
             if stdev > 0.0 {
@@ -116,6 +121,8 @@ impl FloatRangeSampler {
     }
 }
 
+/// Sample an inter-request delay, or `None` if `delay` itself is `None`
+/// (delay is an opt-in synthetic-data feature).
 pub fn sample_optional_delay(
     delay: Option<f64>,
     stdev: Option<f64>,

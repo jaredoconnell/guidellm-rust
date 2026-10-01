@@ -11,6 +11,9 @@ use crate::tar_samples::read_tar_prompts;
 use crate::DataError;
 use guidellm_schemas::GenerationRequest;
 
+/// Load a finite (non-synthetic, non-trace) dataset into a [`GraphSequence`]:
+/// either a tar of plain-text prompts, or one or more columnar tables merged
+/// via [`FieldBinding`]. `samples` from `loader` controls truncation/cycling.
 pub async fn load_finite_dataset(
     data: &[DataArgs],
     mapper: Option<&DataColumnMapperArgs>,
@@ -73,6 +76,8 @@ pub async fn load_finite_dataset(
     apply_samples(graphs, samples)
 }
 
+/// Build a single-turn request from a plain-text tar sample, with input
+/// metrics derived from the text itself (no token count is known).
 fn text_request(prompt: String) -> GenerationRequest {
     // Compute metrics from `prompt` before moving it into the request, instead
     // of cloning it back out of `request.text` afterward.

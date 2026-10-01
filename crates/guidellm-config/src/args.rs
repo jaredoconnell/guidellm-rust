@@ -10,11 +10,14 @@ use guidellm_schemas::{GoodputSlo, TransientPhaseConfig};
 /// the original JSON when it does not, so a Python report can still be re-exported.
 #[derive(Debug, Clone)]
 pub struct Lenient<T> {
+    /// Typed value. Default when `raw` is `Some` (deserialization fell back).
     pub known: T,
+    /// Original JSON when `T` could not deserialize it (unknown `kind`, etc.).
     pub raw: Option<Value>,
 }
 
 impl<T> Lenient<T> {
+    /// Wrap an already-typed value with no raw fallback.
     pub fn known(value: T) -> Self {
         Self {
             known: value,
@@ -74,7 +77,9 @@ impl<T: Default> Default for Lenient<T> {
 /// unknown kind, so export writes the Python document back unchanged.
 #[derive(Debug, Clone)]
 pub struct LenientList<T> {
+    /// Successfully-typed items (unknown-kind entries are simply omitted here).
     pub items: Vec<T>,
+    /// Original array when any element failed to deserialize as `T`.
     pub raw: Option<Vec<Value>>,
 }
 
@@ -209,6 +214,7 @@ pub enum RequestFormat {
 }
 
 impl RequestFormat {
+    /// The wire path this format sends requests to, e.g. `/v1/chat/completions`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ChatCompletions => "/v1/chat/completions",
@@ -1728,6 +1734,10 @@ impl BenchmarkArgs {
         }
     }
 
+    /// Cross-field validation that can't be expressed via serde alone: unknown
+    /// `kind`s, mismatched dataset shapes, required-but-absent constraint
+    /// values, and profile/constraint range checks. Called once a scenario is
+    /// fully merged (CLI + config file + overrides), before a run starts.
     pub fn validate(&self) -> Result<(), String> {
         if self.backend.is_raw()
             || self.profile.is_raw()

@@ -27,10 +27,16 @@ pub enum DataError {
     Graph(#[from] guidellm_schemas::GraphError),
 }
 
+/// Produces one deterministic [`ConversationGraph`] per call to [`Self::next_graph`],
+/// built entirely from token-count distributions (no backing dataset). Each
+/// graph may contain a linear "main" chain plus branch sub-chains and
+/// tool-call/injection turns, depending on `config`.
 pub struct SyntheticTextGenerator {
     config: SyntheticTextDataArgs,
     tokenizer: Arc<dyn Tokenizer>,
     seed: u64,
+    /// Incremented per graph; mixed into per-field RNG seeds so each generated
+    /// conversation is distinct but reproducible for a given `seed`.
     iteration: u64,
 }
 
@@ -70,6 +76,10 @@ impl SyntheticTextGenerator {
         ConversationGraph::from_turns(graph_data.graph_id.clone(), turns).map_err(Into::into)
     }
 
+    /// Build one conversation's interchange-level turn data (not yet a
+    /// finalized [`GenerationRequest`] graph): samples token counts for the
+    /// main chain and each branch, inserts tool-call/injection turns where
+    /// configured, and wires up parent references.
     fn create_conversation_graph_data(
         &self,
         samples_count: u64,
@@ -263,6 +273,9 @@ impl SyntheticTextGenerator {
         })
     }
 
+    /// Append one branch's turns onto `turns`. The branch's first turn parents
+    /// off the main chain at `branch.at_turn` with `HistoryContext::New` (fresh
+    /// sub-conversation); later branch turns chain to each other with `Full`.
     #[allow(clippy::too_many_arguments)]
     fn append_branch_turns(
         &self,
@@ -360,6 +373,8 @@ impl SyntheticTextGenerator {
     }
 }
 
+/// Parse `tools` (a JSON string or already-parsed value) into a tool
+/// definition array, falling back to a placeholder schema when absent or empty.
 pub(crate) fn resolve_tool_defs(tools: Option<&Value>) -> Vec<Value> {
     let Some(tools) = tools else {
         return guidellm_schemas::default_synthetic_tools();
@@ -376,6 +391,8 @@ pub(crate) fn resolve_tool_defs(tools: Option<&Value>) -> Vec<Value> {
         .unwrap_or_else(guidellm_schemas::default_synthetic_tools)
 }
 
+/// Build a mock tool-result JSON string for a synthetic tool-response
+/// injection turn, with filler text sized by `sampler` (or a tiny default).
 pub(crate) fn tool_response_text(
     tokenizer: &dyn Tokenizer,
     sampler: Option<&mut IntegerRangeSampler>,
@@ -424,6 +441,8 @@ pub(crate) fn create_prompt(
     }
 }
 
+/// Sample a required token count for `turn_index`: `first` (if present)
+/// overrides `main` only for the very first turn (index 0).
 fn sample_turn_tokens(
     turn_index: usize,
     main: &mut IntegerRangeSampler,
@@ -437,6 +456,8 @@ fn sample_turn_tokens(
     Some(main.sample())
 }
 
+/// Same first-turn-override rule as [`sample_turn_tokens`], but for an
+/// optional (output-token) sampler that may be entirely absent.
 fn sample_turn_tokens_opt(
     turn_index: usize,
     main: Option<&mut IntegerRangeSampler>,
@@ -450,6 +471,8 @@ fn sample_turn_tokens_opt(
     main.map(|s| s.sample())
 }
 
+/// Columns are stored as single-element arrays (interchange format); read the
+/// first element as a string, or fall back to a bare string value.
 fn first_column_str(columns: &Map<String, Value>, key: &str) -> Option<String> {
     columns.get(key).and_then(|v| {
         v.as_array()
@@ -474,6 +497,7 @@ fn string_list(value: &Value) -> Vec<String> {
     }
 }
 
+/// Same single-element-array convention as [`first_column_str`], for integers.
 fn first_column_u64(columns: &Map<String, Value>, key: &str) -> Option<u64> {
     columns.get(key).and_then(|v| {
         v.as_array()
@@ -483,6 +507,8 @@ fn first_column_u64(columns: &Map<String, Value>, key: &str) -> Option<u64> {
     })
 }
 
+/// Convert interchange-level turn data (columns) into finalized
+/// `(ConversationTurnData, GenerationRequest)` pairs ready for graph construction.
 fn finalize_turns(
     graph_data: &ConversationGraphData,
 ) -> Result<Vec<(ConversationTurnData, GenerationRequest)>, DataError> {

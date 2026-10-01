@@ -46,6 +46,8 @@ pub struct HfTokenizer {
 }
 
 impl HfTokenizer {
+    /// Download `tokenizer.json` for `model` from the Hugging Face Hub (via
+    /// `hf-hub`) and load it.
     pub async fn from_pretrained(model: &str) -> Result<Self, TokenizerError> {
         if model.is_empty() {
             return Err(TokenizerError::MissingModel);

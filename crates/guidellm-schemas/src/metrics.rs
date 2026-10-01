@@ -26,6 +26,7 @@ pub struct DistributionStats {
 }
 
 impl DistributionStats {
+    /// Build stats from samples with no confidence interval.
     pub fn from_samples(samples: Vec<f64>) -> Self {
         Self::from_samples_ci(samples, None)
     }
@@ -68,6 +69,8 @@ impl DistributionStats {
         }
     }
 
+    /// Lookup the p95 value; key format varies ("p95" vs "p95.0") between
+    /// percentiles computed here and ones round-tripped from Python reports.
     pub fn p95(&self) -> Option<f64> {
         self.percentiles
             .get("p95")
@@ -76,6 +79,7 @@ impl DistributionStats {
     }
 }
 
+/// `sum / n`, or `None` if there were no samples (avoids div-by-zero / NaN).
 fn mean_of(sum: f64, n: u64) -> Option<f64> {
     if n == 0 {
         None
@@ -84,6 +88,7 @@ fn mean_of(sum: f64, n: u64) -> Option<f64> {
     }
 }
 
+/// Linear-interpolated percentile `p` (0-100) of an already-sorted slice.
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -201,6 +206,7 @@ impl ToolCallMetrics {
         self.tokens.count == 0 && self.mixed_tokens.count == 0 && self.count.count == 0
     }
 
+    /// Build distributions of tool-call token/count usage across completed requests.
     fn from_successful(stats: &[GenerativeRequestStats]) -> Self {
         let tokens = stats
             .iter()
@@ -242,6 +248,7 @@ pub struct GoodputSlo {
 }
 
 impl GoodputSlo {
+    /// Whether at least one objective is configured.
     pub fn is_active(&self) -> bool {
         self.ttft_ms.is_some() || self.tpot_ms.is_some() || self.e2el_ms.is_some()
     }
@@ -299,6 +306,8 @@ struct BucketAcc {
 }
 
 impl BucketAcc {
+    /// Fold one request's usage/timings into the running token, latency, and
+    /// text-size samples for this status bucket (successful/incomplete/errored).
     fn update(&mut self, input: &UsageMetrics, output: &UsageMetrics, info: &crate::RequestInfo) {
         self.request_count += 1;
         let in_tokens = input.total_tokens.or(input.text_tokens).unwrap_or(0);
@@ -360,6 +369,7 @@ impl BucketAcc {
         }
     }
 
+    /// Finalize accumulated samples into the reportable [`StatusMetrics`] shape.
     fn into_metrics(self, confidence: Option<f64>) -> StatusMetrics {
         StatusMetrics {
             request_count: self.request_count,
@@ -431,6 +441,7 @@ pub struct MetricsAccumulator {
 }
 
 impl MetricsAccumulator {
+    /// Create an accumulator that ingests [`RequestResult`]s as a benchmark runs.
     pub fn new(prefer_response_metrics: bool) -> Self {
         Self {
             prefer_response_metrics,
@@ -438,11 +449,15 @@ impl MetricsAccumulator {
         }
     }
 
+    /// Cap how many per-request stats are retained per status bucket for the
+    /// final report (`None` = unlimited, `Some(0)` = aggregates only).
     pub fn with_sample_size(mut self, sample_size: Option<usize>) -> Self {
         self.sample_size = sample_size;
         self
     }
 
+    /// Enable schedule-relative metrics (dispatch/scheduled/predecessor delay)
+    /// which only make sense for profiles that define an arrival schedule.
     pub fn with_schedule(
         mut self,
         defines_arrival_schedule: bool,
@@ -453,6 +468,7 @@ impl MetricsAccumulator {
         self
     }
 
+    /// Push `stats` onto `bucket` while respecting the configured `sample_size` cap.
     fn maybe_keep(
         sample_size: Option<usize>,
         bucket: &mut Vec<GenerativeRequestStats>,
@@ -473,6 +489,8 @@ impl MetricsAccumulator {
         (self.start, self.end)
     }
 
+    /// Cheap, approximate progress view for live/periodic status output; does
+    /// not sort samples (unlike [`Self::compile_window`]) so it stays O(1) per call.
     pub fn snapshot(&self, now: f64) -> ProgressSnapshot {
         let start = self.start.unwrap_or(now);
         let end = self.end.unwrap_or(now).max(start);
@@ -512,6 +530,8 @@ impl MetricsAccumulator {
         }
     }
 
+    /// Ingest a terminal (completed/cancelled/errored) request result, updating
+    /// the window bounds and the appropriate status bucket.
     pub fn update(&mut self, result: &RequestResult) {
         let completed = result.info.status == RequestStatus::Completed;
         let (input, output) = match &result.response {
@@ -585,6 +605,7 @@ impl MetricsAccumulator {
             .collect()
     }
 
+    /// Compile metrics over the request lifetime (no warmup/cooldown trimming).
     pub fn compile(self) -> (GenerativeMetrics, BenchmarkRequests) {
         let spans = self.spans();
         let window = MeasurementWindow::enclosing(self.start.unwrap_or(0.0), &spans);
@@ -816,6 +837,9 @@ impl MetricsAccumulator {
     }
 }
 
+/// Build a [`StatusMetrics`] for one status, but with ttft/ttfot/itl samples
+/// restricted to requests whose *event* (not whole lifetime) overlaps the
+/// measurement window, since those events can fall outside the request span.
 fn bucket_from(
     requests: &[GenerativeRequestStats],
     ttft: &[GenerativeRequestStats],
@@ -859,6 +883,10 @@ fn bucket_from(
     bucket.into_metrics(confidence)
 }
 
+/// Sum prompt or output tokens attributable to the portion of each request
+/// that falls inside `window`. Prompt tokens count fully if their defining
+/// event is in-window; output tokens are apportioned per-iteration (see
+/// [`output_tokens_inside`]).
 fn token_weight_in_window<'a>(
     stats: impl Iterator<Item = &'a GenerativeRequestStats>,
     window: &MeasurementWindow,
@@ -882,6 +910,9 @@ fn token_weight_in_window<'a>(
     total
 }
 
+/// Estimate how many of a request's output tokens were generated inside
+/// `window`, by assuming tokens are evenly spaced between the first and last
+/// token iteration timestamps (matching Python's linspace-based estimate).
 fn output_tokens_inside(stats: &GenerativeRequestStats, window: &MeasurementWindow) -> f64 {
     let tokens = stats.output_tokens.unwrap_or(0) as f64;
     let first = stats.info.timings.first_token_iteration;
@@ -920,6 +951,10 @@ fn output_tokens_inside(stats: &GenerativeRequestStats, window: &MeasurementWind
     sum
 }
 
+/// Compute SLO attainment fraction, the number of determined requests, and
+/// goodput (conforming requests/sec) for an active [`GoodputSlo`]. Errored
+/// requests count as determined-but-non-conforming; `None` objectives for a
+/// given metric don't affect conformance.
 fn compile_goodput(
     slo: Option<&GoodputSlo>,
     successful: &[GenerativeRequestStats],
@@ -958,6 +993,8 @@ fn compile_goodput(
     (Some(attainment), determined, goodput)
 }
 
+/// Flatten per-request stats into the lightweight [`ScheduleSample`] rows used
+/// by [`status_dist`] and [`compile_turns`] for status/turn-bucketed distributions.
 fn schedule_samples(stats: &[GenerativeRequestStats]) -> Vec<ScheduleSample> {
     stats
         .iter()
@@ -1074,6 +1111,8 @@ pub struct TurnTotals {
     pub total: u64,
 }
 
+/// Build a [`StatusDistribution`] (per status + total) by extracting one field
+/// from each sample via `pick` and computing a Python-shaped [`PyDistribution`].
 fn status_dist(
     samples: &[ScheduleSample],
     confidence: Option<f64>,
@@ -1108,6 +1147,8 @@ fn status_dist(
     }
 }
 
+/// Compute the full Python `DistributionSummary` shape (mean/median/mode/
+/// variance/percentiles, plus optional confidence intervals) from raw samples.
 fn py_distribution(values: &[f64], confidence: Option<f64>) -> PyDistribution {
     if values.is_empty() {
         return PyDistribution {
@@ -1182,6 +1223,7 @@ impl PyDistribution {
     }
 }
 
+/// Most frequent value in a sorted slice (ties broken by first occurrence).
 fn mode_of(sorted: &[f64]) -> f64 {
     let mut best = sorted[0];
     let mut best_n = 0usize;
@@ -1202,6 +1244,8 @@ fn mode_of(sorted: &[f64]) -> f64 {
     best
 }
 
+/// Two-sided t-distribution confidence interval for the sample mean, matching
+/// Python's `scipy.stats.t.interval` with a Bessel-corrected (unbiased) std dev.
 fn mean_confidence_interval(
     count: u64,
     mean: f64,
@@ -1232,6 +1276,7 @@ fn t_ppf(probability: f64, df: f64) -> f64 {
     z + g1 + g2
 }
 
+/// Inverse CDF (quantile function) of the standard normal distribution.
 #[allow(clippy::excessive_precision)]
 fn normal_ppf(p: f64) -> f64 {
     // Acklam approximation.
@@ -1282,6 +1327,7 @@ fn normal_ppf(p: f64) -> f64 {
         / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
 }
 
+/// Confidence intervals for each standard percentile, via [`quantile_ci`].
 fn percentile_intervals(sorted: &[f64], confidence: f64) -> PyPercentileIntervals {
     PyPercentileIntervals {
         p001: quantile_ci(sorted, 0.001, confidence),
@@ -1298,6 +1344,10 @@ fn percentile_intervals(sorted: &[f64], confidence: f64) -> PyPercentileInterval
     }
 }
 
+/// Order-statistic based confidence interval for a given `quantile`: uses a
+/// normal approximation to the binomial rank distribution to pick a lower/
+/// upper index into `sorted`. Returns `None` if that index would fall outside
+/// the sample range (too few samples for the requested confidence).
 fn quantile_ci(sorted: &[f64], quantile: f64, confidence: f64) -> Option<ConfidenceInterval> {
     let n = sorted.len();
     if n < 2 {
@@ -1317,6 +1367,8 @@ fn quantile_ci(sorted: &[f64], quantile: f64, confidence: f64) -> Option<Confide
     })
 }
 
+/// Per-turn-index breakdown of request metrics, or `None` if every request
+/// was turn 0 (single-turn benchmark; the field is omitted from the report).
 fn compile_turns(samples: &[ScheduleSample]) -> Option<Vec<TurnMetrics>> {
     let mut indexes: Vec<u64> = samples.iter().map(|s| s.turn_index).collect();
     indexes.sort_unstable();

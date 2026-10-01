@@ -220,14 +220,18 @@ pub fn coerce_streams(value: &Value) -> Result<Vec<u64>, OverrideError> {
     }
 }
 
+/// Resolve the `index`-th value of a `u64` constraint (scalar or per-strategy list).
 pub fn constraint_value_u64(v: &ConstraintValue<u64>, index: usize) -> u64 {
     v.at(index)
 }
 
+/// Resolve the `index`-th value of an `f64` constraint (scalar or per-strategy list).
 pub fn constraint_value_f64(v: &ConstraintValue<f64>, index: usize) -> f64 {
     v.at(index)
 }
 
+/// Merge `src` into `dst` for [`resolve_to_single_benchmark`]: fills `dst` from
+/// `src` if `dst` is unset, otherwise appends `src`'s values onto `dst`'s list.
 fn extend_optional_constraint_value<T: Clone>(
     dst: &mut Option<ConstraintValue<T>>,
     src: &Option<ConstraintValue<T>>,

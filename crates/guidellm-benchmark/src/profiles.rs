@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 
 use crate::knee::{self, KneeSample};
 
+/// Drives the sequence of strategies a profile runs, including adaptive
+/// profiles (sweep/goodput/knee) that choose their next strategy based on
+/// the previous one's measured metrics rather than a fixed list up front.
 pub struct ProfileDriver {
     profile: ProfileArgs,
     seed: u64,
@@ -14,12 +17,19 @@ pub struct ProfileDriver {
 }
 
 enum State {
-    Static { next: usize, stopped: bool },
+    /// Fixed strategy lists (synchronous/concurrent/constant/poisson/throughput):
+    /// `next` just advances through `profile.planned_strategy_count()`.
+    Static {
+        next: usize,
+        stopped: bool,
+    },
     Sweep(SweepState),
     Goodput(GoodputState),
     Knee(KneeState),
 }
 
+/// Sweep progresses sync -> throughput -> a series of async (constant/poisson)
+/// rates interpolated between the sync and throughput-measured rates.
 struct SweepState {
     stage: SweepStage,
     sync_rate: f64,
@@ -34,6 +44,8 @@ enum SweepStage {
     Done,
 }
 
+/// Binary-search-like escalation over concurrency to find the highest stream
+/// count still meeting the goodput SLO (`best`) and lowest known failing one (`worst`).
 struct GoodputState {
     next: Option<u64>,
     probes: Vec<Value>,
@@ -43,6 +55,9 @@ struct GoodputState {
     done: u32,
 }
 
+/// Runs the configured `streams` list first, analyzes for a throughput knee,
+/// then (if adaptive) appends extra probe points from [`knee::adaptive_plan`]
+/// onto `queue` before continuing.
 struct KneeState {
     queue: Vec<u64>,
     initial_len: usize,
@@ -93,6 +108,7 @@ impl ProfileDriver {
         }
     }
 
+    /// Produce the next strategy to run, or `None` if the profile is done.
     pub fn next_strategy(&mut self, index: usize) -> Option<StrategyConfig> {
         match &mut self.state {
             State::Static { next, stopped } => {
@@ -135,6 +151,8 @@ impl ProfileDriver {
         }
     }
 
+    /// Feed back the result of the just-run strategy so adaptive profiles can
+    /// decide what to run next (or that they're done).
     pub fn observe(
         &mut self,
         stop: StrategyStopReason,
@@ -160,6 +178,8 @@ impl ProfileDriver {
         Ok(())
     }
 
+    /// Extra per-profile summary attached to the report (goodput search
+    /// trace, or knee detection analysis). `None` for non-adaptive profiles.
     pub fn conclusion(&self) -> Option<Value> {
         match &self.state {
             State::Goodput(search) => Some(json!({
@@ -184,11 +204,16 @@ impl ProfileDriver {
     }
 }
 
+/// Fix up a strategy's reported index after it's been built independent of
+/// the driver's running strategy count (adaptive profiles build strategies
+/// without knowing their position up front).
 fn retarget(mut strategy: StrategyConfig, index: usize) -> StrategyConfig {
     strategy.strategy_index = index;
     strategy
 }
 
+/// Build a closed-loop concurrent strategy at a specific `streams` count,
+/// shared by the goodput search and knee detection drivers.
 fn concurrent_strategy(
     profile: &ProfileArgs,
     streams: u64,
@@ -209,6 +234,8 @@ fn concurrent_strategy(
     }
 }
 
+/// Build the strategy for a sweep's current stage: synchronous, then
+/// throughput, then one of the interpolated async rates.
 fn sweep_next(
     profile: &ProfileArgs,
     sweep: &mut SweepState,
@@ -269,6 +296,9 @@ fn sweep_next(
     }
 }
 
+/// Advance sweep state after one strategy finishes: record the sync rate,
+/// then the throughput rate (used to build the interpolated async rate
+/// list), then step through async rates until the list or the run is exhausted.
 fn sweep_observe(
     profile: &ProfileArgs,
     sweep: &mut SweepState,
@@ -317,6 +347,9 @@ fn sweep_observe(
     Ok(())
 }
 
+/// Record one goodput probe (with a Wilson confidence interval on attainment)
+/// and decide the next concurrency to try via [`advance_goodput`], or set a
+/// stop reason once the search has converged or exhausted its budget.
 fn goodput_observe(
     profile: &ProfileArgs,
     search: &mut GoodputState,
@@ -370,6 +403,10 @@ fn goodput_observe(
     }
 }
 
+/// Pick the next concurrency to probe: double from the last passing point
+/// until a failure is found (or `max_streams` is hit), halve from the first
+/// failure until a pass is found, then bisect between known best/worst until
+/// their gap is within `tolerance` of `best`.
 fn advance_goodput(
     best: Option<u64>,
     worst: Option<u64>,
@@ -404,6 +441,8 @@ fn advance_goodput(
     }
 }
 
+/// Explain why the goodput search converged (or gave up): hit `max_streams`
+/// with no failure, or stuck at the minimum with indeterminate/failing results.
 fn stop_reason_for(best: Option<u64>, worst: Option<u64>, probes: &[Value]) -> String {
     let unresolved = probes
         .iter()
@@ -416,6 +455,10 @@ fn stop_reason_for(best: Option<u64>, worst: Option<u64>, probes: &[Value]) -> S
     }
 }
 
+/// Record one knee-detection probe. Once the initial configured `streams`
+/// have all run (or the strategy aborted), run [`knee::analyze_knee`] and,
+/// if adaptive refinement is enabled, enqueue [`knee::adaptive_plan`]'s extra
+/// probe points onto the queue.
 fn knee_observe(
     profile: &ProfileArgs,
     knee: &mut KneeState,
@@ -492,6 +535,9 @@ pub fn linspace(start: f64, end: f64, n: usize) -> Vec<f64> {
         .collect()
 }
 
+/// Wilson score confidence interval for a binomial proportion
+/// (`successes`/`trials`), used to decide whether a goodput probe's
+/// attainment is statistically resolved against the target.
 pub fn wilson_interval(successes: u64, trials: u64, confidence: f64) -> (f64, f64) {
     if trials == 0 {
         return (0.0, 1.0);

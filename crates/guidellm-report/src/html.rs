@@ -188,6 +188,9 @@ pub fn build_report_view(report: &Value) -> Value {
     })
 }
 
+/// Top-of-report summary block: model/backend info plus headline numbers
+/// (sourced from the peak-throughput run, since a sweep has no single "the"
+/// run to summarize).
 fn build_header(report: &Value, runs: &[Value], peak_index: usize, has_multi_turn: bool) -> Value {
     let backend = report
         .pointer("/config/spec/backend")
@@ -256,6 +259,8 @@ fn iso_utc(seconds: f64) -> Option<String> {
     Some(formatted)
 }
 
+/// One row of the per-strategy summary table/chart data (requests/sec,
+/// latency, token throughput, etc.), handling both Rust and Python metric shapes.
 fn build_run_row(benchmark: &Value, index: usize) -> Value {
     let metrics = benchmark.get("metrics").unwrap_or(&Value::Null);
     let strategy = benchmark.get("strategy").unwrap_or(&Value::Null);
@@ -331,6 +336,8 @@ fn build_run_row(benchmark: &Value, index: usize) -> Value {
     })
 }
 
+/// Detect whether `metrics` uses the Python schema's nested dist shape vs the
+/// Rust schema's flatter shape, so downstream helpers pick the right paths.
 fn is_python_metrics(metrics: &Value) -> bool {
     metrics
         .get("requests_per_second")
@@ -418,6 +425,8 @@ fn request_counts(metrics: &Value) -> (f64, f64, f64, f64) {
     )
 }
 
+/// Human-readable `(label, kind, rate_value, concurrency_value)` for a
+/// strategy JSON value, used in both the chart axis labels and detail panels.
 fn strategy_display(strategy: &Value) -> (String, String, Value, Value) {
     let name = strategy
         .get("type_")
@@ -459,6 +468,8 @@ fn strategy_display(strategy: &Value) -> (String, String, Value, Value) {
     (name, label, configured_concurrency, configured_rate)
 }
 
+/// Expanded per-run detail panels (distributions, modality breakdowns,
+/// per-turn stats) shown when a user drills into a specific run in the report.
 fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
     let show_ttfot = runs.iter().any(|run| {
         ttfot_differs(
@@ -587,6 +598,8 @@ fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
     })
 }
 
+/// Dispatch to the Python- or Rust-shaped modality (text/image/audio/video)
+/// attribute extractor depending on which metrics schema `metrics` is in.
 fn modality_attr(metrics: &Value, modality: &str, attr: &str) -> Map<String, Value> {
     if is_python_metrics(metrics) {
         return python_modality_attr(metrics, modality, attr);
@@ -669,6 +682,9 @@ fn distribution_side(dist: Option<&Value>) -> Option<Value> {
     Some(json!({"mean": mean_val, "p95": p95_val, "count": count}))
 }
 
+/// Aggregate request stats by conversation turn number (for multi-turn DAG
+/// benchmarks), so the report can chart how latency/tokens evolve over a
+/// conversation. Returns `None` for single-turn benchmarks.
 fn build_metrics_by_turn(benchmark: &Value) -> Option<Value> {
     let successful = benchmark
         .pointer("/requests/successful")
@@ -758,6 +774,8 @@ fn turn_sample_from_request(req: &Value) -> Value {
     })
 }
 
+/// Group per-request turn samples by turn index and compute median/percentile
+/// stats within each group for [`build_metrics_by_turn`].
 fn aggregate_turn_rows(samples: &[Value]) -> Vec<Value> {
     let mut buckets: BTreeMap<i64, Vec<&Value>> = BTreeMap::new();
     for sample in samples {
@@ -862,6 +880,8 @@ fn is_subagent(id: &Value) -> bool {
     !matches!(id.as_str(), None | Some("default")) && !id.is_null()
 }
 
+/// Index of the run with the highest requests/sec, used to pick the "headline"
+/// run for the report's summary header.
 fn peak_throughput_index(runs: &[Value]) -> usize {
     let mut best_index = 0;
     let mut best_tps = f64::NEG_INFINITY;
@@ -976,6 +996,8 @@ fn title_modality(name: &str) -> String {
         .join(" ")
 }
 
+/// Fallback plain-text/HTML content for the `<noscript>` fallback view, so the
+/// report is still somewhat readable with JavaScript disabled.
 fn static_text_defaults(view: &Value) -> Vec<(&'static str, String)> {
     let header = view.get("header").unwrap_or(&Value::Null);
     let runs = view

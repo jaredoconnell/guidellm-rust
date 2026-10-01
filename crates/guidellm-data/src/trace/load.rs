@@ -14,6 +14,8 @@ use crate::trace::session::{
 };
 use crate::DataError;
 
+/// Load trace rows, build per-format graphs, then run them through [`replay`]
+/// to apply wait caps, session packing, copy placement, and time scaling.
 pub async fn load_trace_graphs(
     data: &DataArgs,
     tokenizer: &dyn Tokenizer,
@@ -59,6 +61,9 @@ pub async fn load_trace_graphs(
     Ok(rows_and)
 }
 
+/// Emit a warning once per trace load if the configured duration column is
+/// absent, since `schedule_turn=idle_gap` would then treat every request as
+/// instantaneous rather than erroring (duration is optional, not required).
 fn warn_missing_duration(rows: &[Map<String, Value>], column: &str) {
     let present = rows.iter().any(|row| {
         row.contains_key(column)
@@ -78,6 +83,9 @@ fn warn_missing_duration(rows: &[Map<String, Value>], column: &str) {
     }
 }
 
+/// Run `build` once per configured copy, applying per-copy wait caps and
+/// session packing, then placing each copy's timestamps after the previous
+/// one (offset by `copy_offset` of its span) before finalizing into graphs.
 fn replay<F>(
     cfg: &TraceDataArgs,
     seed: u64,
@@ -119,6 +127,7 @@ where
     Ok(graphs)
 }
 
+/// Pair interchange turn data with finalized requests and build the runtime graph.
 fn finalize(built: BuiltGraph) -> Result<ConversationGraph, DataError> {
     let BuiltGraph { data, requests } = built;
     if data.turns.len() != requests.len() {
@@ -162,6 +171,8 @@ pub async fn load_pooling_graphs(data: &DataArgs) -> Result<Vec<ConversationGrap
     Ok(graphs)
 }
 
+/// Read the raw rows backing a trace (JSON/JSONL file, Parquet file, or a
+/// Hugging Face dataset snapshot).
 async fn load_source(source: &DataArgs) -> Result<Vec<Map<String, Value>>, DataError> {
     match source {
         DataArgs::JsonFile(file) => read_json_rows(Path::new(&file.path)),
@@ -176,6 +187,8 @@ async fn load_source(source: &DataArgs) -> Result<Vec<Map<String, Value>>, DataE
     }
 }
 
+/// Read either a top-level JSON array of objects or newline-delimited JSON
+/// (one object per line), auto-detected from the first non-whitespace char.
 pub(crate) fn read_json_rows(path: &Path) -> Result<Vec<Map<String, Value>>, DataError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| DataError::Message(format!("read {}: {e}", path.display())))?;
@@ -218,6 +231,8 @@ pub(crate) fn read_json_rows(path: &Path) -> Result<Vec<Map<String, Value>>, Dat
     Ok(rows)
 }
 
+/// Download a Hugging Face dataset repo's selected snapshot files (via
+/// [`select_snapshot_files`]) and parse them into rows.
 pub(crate) async fn load_hf_rows(
     repo: &str,
     load_kwargs: &Map<String, Value>,

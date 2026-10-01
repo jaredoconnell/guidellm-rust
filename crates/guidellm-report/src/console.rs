@@ -198,6 +198,8 @@ fn wants_color(no_color: bool, force_color: Option<&str>, term_dumb: bool, is_tt
     is_tty
 }
 
+/// Detect the legacy flat `StatusMetrics` report shape (vs. the current
+/// metric-first tree shared with Python), so old saved reports still render.
 fn is_rust_shaped_benchmark(b: &Value) -> bool {
     b.get("metrics")
         .and_then(|m| m.get("successful"))
@@ -205,6 +207,7 @@ fn is_rust_shaped_benchmark(b: &Value) -> bool {
         .is_some()
 }
 
+/// One benchmark flattened out of the legacy flat-report JSON shape.
 struct FlatBench {
     strategy: Value,
     start_time: Option<f64>,
@@ -215,6 +218,7 @@ struct FlatBench {
     metrics: GenerativeMetrics,
 }
 
+/// Extract [`FlatBench`] rows from legacy-shaped benchmark JSON values.
 fn flat_benches(benches: &[Value]) -> Vec<FlatBench> {
     benches
         .iter()
@@ -257,6 +261,7 @@ fn render_flat_console(out: &mut impl Write, benches: &[FlatBench], color: bool)
     Ok(())
 }
 
+/// Format a strategy label like `concurrent@8` from a legacy-shaped bench.
 fn strategy_label(bench: &FlatBench) -> String {
     let kind = bench
         .strategy
@@ -271,6 +276,8 @@ fn strategy_label(bench: &FlatBench) -> String {
     }
 }
 
+/// Same label format as [`strategy_label`], but reading from either the
+/// current (`/strategy`) or legacy (`/config/strategy`, `type_`) JSON shape.
 fn strategy_from_value(b: &Value) -> String {
     if let Some(kind) = b
         .pointer("/strategy/kind")
@@ -322,6 +329,9 @@ fn p95(stats: &DistributionStats) -> Option<f64> {
     stats.p95()
 }
 
+/// Render a boxed ASCII table with up to 3 header rows (allowing merged
+/// multi-column group labels, like `Timings | Start | End | Dur`) and
+/// right-aligned data rows, matching Python's Rich table layout.
 fn print_table(
     out: &mut impl Write,
     title: &str,
@@ -450,6 +460,7 @@ fn style_value_row(line: &str) -> String {
     styled
 }
 
+/// Wrap each number-like substring of `text` in the `repr.number` color code.
 fn highlight_numbers(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -470,6 +481,9 @@ fn highlight_numbers(text: &str) -> String {
     out
 }
 
+/// If a number (matching Rich's `repr.number` regex: optional sign, digits,
+/// optional fraction, optional exponent, word-boundary delimited) starts at
+/// `start`, return the index just past it; otherwise `None`.
 fn number_end(chars: &[char], start: usize) -> Option<usize> {
     if start > 0 && is_word(chars[start - 1]) {
         return None;
@@ -517,6 +531,7 @@ fn is_word(ch: char) -> bool {
 
 // --- Rust typed tables -------------------------------------------------------
 
+/// `Run Summary Info` table (timings + per-status request/token totals).
 fn print_run_summary(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -563,6 +578,9 @@ fn dist_mdn_p95(d: &DistributionStats) -> (Option<f64>, Option<f64>) {
     (d.median, p95(d))
 }
 
+/// Approximate a per-second rate from a per-request median: `median * count /
+/// duration`. This is a proxy (medians don't sum like means do), used only
+/// when no direct per-second metric is available.
 fn rate_from_mdn(mdn: Option<f64>, duration: f64, count: u64) -> Option<f64> {
     if duration <= 0.0 || count == 0 {
         return None;
@@ -571,6 +589,7 @@ fn rate_from_mdn(mdn: Option<f64>, duration: f64, count: u64) -> Option<f64> {
     mdn.map(|m| (m * count as f64) / duration)
 }
 
+/// `Text Metrics Statistics` table (tokens/words/characters per request & sec).
 fn print_text_metrics(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
     // Subset of Python's Text Metrics table (tokens / words / characters).
     let headers = vec![
@@ -632,6 +651,7 @@ fn print_text_metrics(out: &mut impl Write, benches: &[FlatBench], color: bool) 
     )
 }
 
+/// `Tool Call Metrics Statistics` table (tool-call token/count distributions).
 fn print_tool_call_metrics(
     out: &mut impl Write,
     benches: &[FlatBench],
@@ -671,6 +691,8 @@ fn print_tool_call_metrics(
     )
 }
 
+/// `Request Token Statistics` table; falls back to a mean (`tokens/requests`)
+/// when the distribution has no median, e.g. older saved reports.
 fn print_request_counts(
     out: &mut impl Write,
     benches: &[FlatBench],
@@ -730,6 +752,7 @@ fn avg_tokens(tokens: u64, requests: u64) -> Option<f64> {
     }
 }
 
+/// `Request Latency Statistics` table (end-to-end latency, TTFT/TTFOT/ITL/TPOT).
 fn print_latency(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -770,6 +793,7 @@ fn print_latency(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io
     )
 }
 
+/// `Server Throughput Statistics` table (all requests, not just completed).
 fn print_throughput(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -805,10 +829,13 @@ fn print_throughput(out: &mut impl Write, benches: &[FlatBench], color: bool) ->
 
 // --- Python JSON tables ------------------------------------------------------
 
+/// JSON number coercion that accepts either a float or integer encoding.
 fn py_f64(v: Option<&Value>) -> Option<f64> {
     v.and_then(|x| x.as_f64().or_else(|| x.as_u64().map(|u| u as f64)))
 }
 
+/// Look up `metrics.{name}.{status}` (e.g. `"input_tokens"."successful"`) in
+/// a raw Python-shaped metrics JSON tree.
 fn py_status_dist<'a>(metrics: &'a Value, name: &str, status: &str) -> Option<&'a Value> {
     metrics.pointer(&format!("/{name}/{status}"))
 }
@@ -817,6 +844,8 @@ fn py_median(dist: Option<&Value>) -> Option<f64> {
     dist.and_then(|d| py_f64(d.get("median")))
 }
 
+/// Python's distribution JSON encodes percentile keys inconsistently across
+/// versions (`p95` vs `p95.0`); try both.
 fn py_p95(dist: Option<&Value>) -> Option<f64> {
     dist.and_then(|d| {
         d.pointer("/percentiles/p95")
@@ -836,6 +865,8 @@ fn py_mean(dist: Option<&Value>) -> Option<f64> {
     dist.and_then(|d| py_f64(d.get("mean")))
 }
 
+/// `Run Summary Info` table, reading directly from raw Python-shaped JSON
+/// (used when rendering a `benchmarks.json` without the typed Rust schema).
 fn print_python_run_summary(
     out: &mut impl Write,
     benches: &[Value],
@@ -900,6 +931,7 @@ fn print_python_run_summary(
     print_table(out, "Run Summary Info", &headers, &rows, color)
 }
 
+/// `Text Metrics Statistics` table from raw Python-shaped JSON.
 fn print_python_text_metrics(
     out: &mut impl Write,
     benches: &[Value],
@@ -969,6 +1001,7 @@ fn print_python_text_metrics(
     )
 }
 
+/// `Request Token Statistics` table from raw Python-shaped JSON.
 fn print_python_request_counts(
     out: &mut impl Write,
     benches: &[Value],
@@ -1008,6 +1041,7 @@ fn print_python_request_counts(
     )
 }
 
+/// `Request Latency Statistics` table from raw Python-shaped JSON.
 fn print_python_latency(out: &mut impl Write, benches: &[Value], color: bool) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -1053,6 +1087,7 @@ fn print_python_latency(out: &mut impl Write, benches: &[Value], color: bool) ->
     )
 }
 
+/// `Server Throughput Statistics` table from raw Python-shaped JSON.
 fn print_python_throughput(out: &mut impl Write, benches: &[Value], color: bool) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],

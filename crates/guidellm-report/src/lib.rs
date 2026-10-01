@@ -309,6 +309,8 @@ impl GenerativeBenchmarksReport {
     }
 }
 
+/// Resolve a user-provided output path to a concrete file path: a directory
+/// gets the default filename appended, and an empty path falls back to it too.
 fn resolve_path(path: &Path) -> PathBuf {
     if path.is_dir() {
         path.join(GenerativeBenchmarksReport::DEFAULT_FILE)
@@ -348,6 +350,9 @@ pub fn write_outputs_for_export(
     write_outputs_inner(report, outputs, true, false)
 }
 
+/// Shared implementation behind [`write_outputs`], [`write_outputs_files_only`],
+/// and [`write_outputs_for_export`], which only differ in whether console
+/// tables print and whether the "run complete" banner line is shown.
 fn write_outputs_inner(
     report: &GenerativeBenchmarksReport,
     outputs: &[guidellm_config::OutputArgs],

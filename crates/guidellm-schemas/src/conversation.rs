@@ -76,6 +76,7 @@ pub enum GraphError {
 }
 
 impl ConversationGraph {
+    /// Nodes with no incoming edge — entry points for scheduling a conversation.
     pub fn root_node_ids(&self) -> Vec<String> {
         let incoming: std::collections::HashSet<&str> = self
             .edges
@@ -89,6 +90,9 @@ impl ConversationGraph {
             .collect()
     }
 
+    /// Check edge endpoints exist, each node has at most one `Full`-history
+    /// parent (a branch/merge invariant), and the graph is acyclic (via Kahn's
+    /// algorithm) so turns can be scheduled in dependency order.
     pub fn validate(&self) -> Result<(), GraphError> {
         let node_ids: std::collections::HashSet<&str> =
             self.nodes.keys().map(|s| s.as_str()).collect();
