@@ -120,19 +120,25 @@ impl LiveConsole {
     }
 
     /// Insert a strategy row above the overall bar.
+    ///
+    /// Bars are hidden until they belong to this multi-progress. Configuring a
+    /// `ProgressBar::new` first draws it straight to stderr, which scrolls a
+    /// copy of every row instead of keeping one live block.
     pub fn add_strategy(&mut self, label: &str) -> ProgressBar {
-        let req = ProgressBar::new(1000);
+        let req = ProgressBar::hidden();
+        let tok = ProgressBar::hidden();
+        let index = self.bars.len() * 2;
+        self.multi.insert(index, req.clone());
+        self.multi.insert(index + 1, tok.clone());
+        req.set_length(1000);
         req.set_style(self.style.clone());
         req.set_prefix("[--:--:--]");
         req.set_message(format!("{label} ({})", paint_status("pending")));
         let tok_style =
             ProgressStyle::with_template("{msg}").unwrap_or_else(|_| ProgressStyle::default_bar());
-        let tok = ProgressBar::new(1);
         tok.set_style(tok_style);
+        tok.set_length(1);
         tok.set_message(" ");
-        let index = self.bars.len() * 2;
-        self.multi.insert(index, req.clone());
-        self.multi.insert(index + 1, tok.clone());
         self.bars.push((req.clone(), tok));
         self.overall
             .set_length((self.bars.len() as u64).max(1) * 1000);

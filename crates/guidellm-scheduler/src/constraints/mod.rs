@@ -13,7 +13,7 @@ use guidellm_config::{
 use guidellm_schemas::RequestInfo;
 
 pub use error::{MaxErrorRateConstraint, MaxErrorsConstraint, MaxGlobalErrorRateConstraint};
-pub use saturation::OverSaturationConstraint;
+pub use saturation::{approx_t_ppf, OverSaturationConstraint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulerAction {
@@ -58,6 +58,23 @@ pub trait Constraint: Send + Sync {
     fn on_created(&self, ctx: &ConstraintStartCtx) -> ConstraintUpdate;
     fn on_processed(&self, info: &RequestInfo) -> ConstraintUpdate;
     fn evaluate_time(&self) -> ConstraintUpdate;
+    /// Final over-saturation detector snapshot, when this constraint is one.
+    fn saturation_metadata(&self) -> Option<SaturationSnapshot> {
+        None
+    }
+}
+
+/// Last over-saturation detector reading for a finished strategy.
+#[derive(Debug, Clone)]
+pub struct SaturationSnapshot {
+    pub is_over_saturated: bool,
+    pub concurrent_slope: Option<f64>,
+    pub concurrent_slope_moe: Option<f64>,
+    pub concurrent_n: f64,
+    pub ttft_slope: Option<f64>,
+    pub ttft_slope_moe: Option<f64>,
+    pub ttft_n: f64,
+    pub ttft_violations: u64,
 }
 
 pub struct MaxRequestsConstraint {
@@ -339,6 +356,10 @@ impl CompositeConstraint {
     /// True if any stop with `stopping_scope=all` has fired this strategy.
     pub fn triggered_stop_all_scope(&self) -> bool {
         self.stop_scope_all.load(Ordering::SeqCst)
+    }
+
+    pub fn saturation_metadata(&self) -> Option<SaturationSnapshot> {
+        self.inner.iter().find_map(|c| c.saturation_metadata())
     }
 
     pub fn on_created(&self, ctx: &ConstraintStartCtx) -> ConstraintUpdate {

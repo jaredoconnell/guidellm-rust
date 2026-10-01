@@ -102,6 +102,9 @@ pub struct GenerativeBenchmarksReport {
     pub config: BenchmarkScenario,
     #[serde(default)]
     pub benchmarks: Vec<GenerativeBenchmark>,
+    /// Profile conclusions (goodput search, knee detection).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conclusions: Vec<serde_json::Value>,
 }
 
 impl GenerativeBenchmarksReport {
@@ -112,6 +115,7 @@ impl GenerativeBenchmarksReport {
             metadata: GenerativeBenchmarkMetadata::default(),
             config,
             benchmarks: Vec::new(),
+            conclusions: Vec::new(),
         }
     }
 

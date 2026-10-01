@@ -126,6 +126,25 @@ pub fn resolve_to_single_benchmark(
             }
             (ProfileArgs::Synchronous { .. }, ProfileArgs::Synchronous { .. }) => {}
             (ProfileArgs::Replay { .. }, ProfileArgs::Replay { .. }) => {}
+            (ProfileArgs::Throughput { .. }, ProfileArgs::Throughput { .. }) => {}
+            (ProfileArgs::Sweep { .. }, ProfileArgs::Sweep { .. }) => {}
+            (ProfileArgs::Goodput { .. }, ProfileArgs::Goodput { .. }) => {}
+            (ProfileArgs::Knee { .. }, ProfileArgs::Knee { .. }) => {}
+            (ProfileArgs::Constant(a), ProfileArgs::Constant(b))
+            | (ProfileArgs::Poisson(a), ProfileArgs::Poisson(b)) => {
+                if a.warmup != b.warmup
+                    || a.cooldown != b.cooldown
+                    || a.rampup_duration != b.rampup_duration
+                {
+                    return Err(OverrideError::Message(
+                        "profile warmup/cooldown/rampup must match across overrides".into(),
+                    ));
+                }
+                // rate lists extend like concurrent streams
+                let mut rates = a.rate.clone();
+                rates.extend(b.rate.iter().copied());
+                a.rate = rates;
+            }
             _ => {
                 return Err(OverrideError::Message(
                     "profile kind must match across overrides".into(),

@@ -39,8 +39,19 @@ pub enum StrategyStopReason {
 /// How request start targets are chosen.
 #[derive(Debug, Clone, Copy)]
 pub enum ArrivalPlan {
-    /// Sync/concurrent: the target is the dequeue time. Delay metrics stay null.
-    ClosedLoop,
+    /// Closed loop. `permits` none means no concurrency cap (throughput).
+    ClosedLoop {
+        permits: Option<u64>,
+        rampup_duration: f64,
+    },
+    /// Open loop. Poisson ignores `rampup_duration`.
+    OpenLoop {
+        rate: f64,
+        poisson: bool,
+        max_concurrency: Option<u64>,
+        rampup_duration: f64,
+        seed: u64,
+    },
     /// Trace replay: targets come from relative timestamps.
     Scheduled {
         time_scale: f64,
@@ -50,11 +61,54 @@ pub enum ArrivalPlan {
 
 impl ArrivalPlan {
     pub fn defines_arrival_schedule(self) -> bool {
-        matches!(self, Self::Scheduled { .. })
+        matches!(self, Self::Scheduled { .. } | Self::OpenLoop { .. })
+    }
+
+    pub fn permits(self) -> usize {
+        match self {
+            Self::ClosedLoop { permits, .. } => permits.unwrap_or(1_000_000).max(1) as usize,
+            Self::OpenLoop {
+                max_concurrency, ..
+            } => max_concurrency.unwrap_or(1_000_000).max(1) as usize,
+            Self::Scheduled { .. } => 1_000_000,
+        }
+    }
+}
+
+/// Offset from the strategy start for a 1-based constant-rate request index.
+///
+/// Matches Python `AsyncConstantStrategy.next_request_time`: the counter starts
+/// at 1, so with no rampup the first request is `1/rate` after start. With
+/// rampup the first request is at start.
+pub fn constant_offset(index: u64, rate: f64, rampup: f64) -> f64 {
+    if rate <= 0.0 {
+        return 0.0;
+    }
+    if rampup > 0.0 {
+        let n_rampup = rate * rampup / 2.0;
+        if index <= 1 {
+            return 0.0;
+        }
+        if (index as f64) <= n_rampup {
+            return (2.0 * index as f64 * rampup / rate).sqrt();
+        }
+        return rampup + (index as f64 - n_rampup) / rate;
+    }
+    index as f64 / rate
+}
+
+/// Stagger for the first wave of a closed-loop strategy. Later indexes return None.
+pub fn closed_loop_ramp(index: u64, permits: u64, rampup: f64) -> Option<f64> {
+    if rampup > 0.0 && permits > 0 && index < permits {
+        Some(rampup * (index as f64 / permits as f64))
+    } else {
+        None
     }
 }
 
 pub struct StrategyConfig {
+    /// Python strategy type name (`synchronous`, `concurrent`, `constant`, ...).
+    pub kind: String,
     pub streams: u64,
     pub strategy_index: usize,
     pub warmup: guidellm_config::TransientPhaseConfig,
@@ -63,17 +117,79 @@ pub struct StrategyConfig {
 }
 
 impl StrategyConfig {
-    pub fn from_profile(profile: &ProfileArgs, index: usize) -> Self {
-        let (streams, arrival) = match profile {
-            ProfileArgs::Synchronous { .. } => (1, ArrivalPlan::ClosedLoop),
-            ProfileArgs::Concurrent { streams, .. } => (
-                streams[index.min(streams.len() - 1)],
-                ArrivalPlan::ClosedLoop,
+    pub fn from_profile(profile: &ProfileArgs, index: usize, seed: u64) -> Self {
+        let rampup = profile.rampup_duration();
+        let (kind, streams, arrival) = match profile {
+            ProfileArgs::Synchronous { .. } => (
+                "synchronous".to_string(),
+                1,
+                ArrivalPlan::ClosedLoop {
+                    permits: Some(1),
+                    rampup_duration: rampup,
+                },
+            ),
+            ProfileArgs::Concurrent { streams, .. } | ProfileArgs::Knee { streams, .. } => {
+                let n = streams[index.min(streams.len() - 1)];
+                (
+                    "concurrent".to_string(),
+                    n,
+                    ArrivalPlan::ClosedLoop {
+                        permits: Some(n),
+                        rampup_duration: rampup,
+                    },
+                )
+            }
+            ProfileArgs::Throughput {
+                max_concurrency, ..
+            } => (
+                "throughput".to_string(),
+                max_concurrency.unwrap_or(0),
+                ArrivalPlan::ClosedLoop {
+                    permits: *max_concurrency,
+                    rampup_duration: rampup,
+                },
+            ),
+            ProfileArgs::Constant(args) => {
+                let rate = args.rate[index.min(args.rate.len() - 1)];
+                (
+                    "constant".to_string(),
+                    args.max_concurrency.unwrap_or(0),
+                    ArrivalPlan::OpenLoop {
+                        rate,
+                        poisson: false,
+                        max_concurrency: args.max_concurrency,
+                        rampup_duration: rampup,
+                        seed,
+                    },
+                )
+            }
+            ProfileArgs::Poisson(args) => {
+                let rate = args.rate[index.min(args.rate.len() - 1)];
+                (
+                    "poisson".to_string(),
+                    args.max_concurrency.unwrap_or(0),
+                    ArrivalPlan::OpenLoop {
+                        rate,
+                        poisson: true,
+                        max_concurrency: args.max_concurrency,
+                        rampup_duration: 0.0,
+                        seed,
+                    },
+                )
+            }
+            ProfileArgs::Sweep { .. } | ProfileArgs::Goodput { .. } => (
+                "synchronous".to_string(),
+                1,
+                ArrivalPlan::ClosedLoop {
+                    permits: Some(1),
+                    rampup_duration: rampup,
+                },
             ),
             ProfileArgs::Replay {
                 time_scale,
                 schedule_turn,
             } => (
+                "replay".to_string(),
                 1,
                 ArrivalPlan::Scheduled {
                     time_scale: *time_scale,
@@ -82,11 +198,39 @@ impl StrategyConfig {
             ),
         };
         Self {
+            kind,
             streams,
             strategy_index: index,
             warmup: profile.warmup(),
             cooldown: profile.cooldown(),
             arrival,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match &self.arrival {
+            ArrivalPlan::OpenLoop {
+                rate,
+                poisson: false,
+                ..
+            } => format!("constant@{rate:.2}"),
+            ArrivalPlan::OpenLoop {
+                rate,
+                poisson: true,
+                ..
+            } => format!("poisson@{rate:.2}"),
+            ArrivalPlan::ClosedLoop { permits: None, .. } => "throughput@unlimited".into(),
+            ArrivalPlan::ClosedLoop {
+                permits: Some(n), ..
+            } if self.kind == "throughput" => format!("throughput@{n}"),
+            ArrivalPlan::ClosedLoop {
+                permits: Some(n), ..
+            } if self.kind == "concurrent" => format!("concurrent@{n}"),
+            ArrivalPlan::Scheduled {
+                time_scale,
+                schedule_turn,
+            } => format!("replay@{time_scale:.2}/{schedule_turn:?}"),
+            _ => self.kind.clone(),
         }
     }
 }
@@ -101,7 +245,6 @@ struct TraceCompletion {
 pub struct Scheduler {
     backend: Arc<dyn Backend>,
     constraints: Arc<CompositeConstraint>,
-    streams: u64,
     arrival: ArrivalPlan,
     cancel: CancellationToken,
     generation_delays: Arc<Mutex<Vec<f64>>>,
@@ -121,7 +264,6 @@ impl Scheduler {
         Self {
             backend,
             constraints,
-            streams: strategy.streams,
             arrival: strategy.arrival,
             cancel: parent_cancel,
             generation_delays: Arc::new(Mutex::new(Vec::new())),
@@ -131,6 +273,10 @@ impl Scheduler {
     /// One sample per conversation: time to materialize the next graph.
     pub fn generation_delays(&self) -> Vec<f64> {
         self.generation_delays.lock().clone()
+    }
+
+    pub fn constraints_saturation(&self) -> Option<crate::SaturationSnapshot> {
+        self.constraints.saturation_metadata()
     }
 
     /// Run until constraints stop; `next_graph` supplies conversation graphs.
@@ -146,12 +292,17 @@ impl Scheduler {
         let stop_all = Arc::new(AtomicBool::new(false));
         let processing_requests = Arc::new(AtomicU64::new(0));
         let strategy_start = Instant::now();
-        let permits = match self.arrival {
-            ArrivalPlan::ClosedLoop => self.streams.max(1) as usize,
-            // Replay sessions overlap. The stream count is not a concurrency cap.
-            ArrivalPlan::Scheduled { .. } => 1_000_000,
-        };
+        let permits = self.arrival.permits();
         let semaphore = Arc::new(Semaphore::new(permits));
+        let request_index = Arc::new(AtomicU64::new(0));
+        let poisson = Arc::new(Mutex::new(PoissonClock::new(match self.arrival {
+            ArrivalPlan::OpenLoop {
+                poisson: true,
+                seed,
+                ..
+            } => seed,
+            _ => 0,
+        })));
         let completions: Arc<Mutex<HashMap<(String, String), TraceCompletion>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let bench_start = now();
@@ -213,6 +364,19 @@ impl Scheduler {
                 .lock()
                 .push(gen_started.elapsed().as_secs_f64());
 
+            let index = request_index.fetch_add(1, Ordering::SeqCst) + 1;
+            let planned = planned_start(self.arrival, bench_start, index, &poisson);
+            let wait = planned - now();
+            if wait > 0.0 {
+                tokio::select! {
+                    _ = self.cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                }
+            }
+            if stop_queuing.load(Ordering::SeqCst) || stop_all.load(Ordering::SeqCst) {
+                break;
+            }
+
             let permit = tokio::select! {
                 p = semaphore.clone().acquire_owned() => {
                     match p {
@@ -247,6 +411,7 @@ impl Scheduler {
                     strategy_start,
                     arrival,
                     bench_start,
+                    planned,
                     completions,
                 )
                 .await;
@@ -306,6 +471,7 @@ async fn execute_graph(
     strategy_start: Instant,
     arrival: ArrivalPlan,
     bench_start: f64,
+    planned_start: f64,
     completions: Arc<Mutex<HashMap<(String, String), TraceCompletion>>>,
 ) {
     let state = Arc::new(Mutex::new(DAGExecutionState::new(graph)));
@@ -411,7 +577,11 @@ async fn execute_graph(
             info.timings.queued = Some(now());
             info.timings.dequeued = Some(now());
             info.timings.scheduled_at = Some(now());
-            let target = scheduled_target(&arrival, bench_start, &info, &completions_c);
+            let target = if matches!(arrival, ArrivalPlan::Scheduled { .. }) {
+                scheduled_target(&arrival, bench_start, &info, &completions_c)
+            } else {
+                planned_start
+            };
             info.timings.targeted_start = Some(target);
             let wait = target - now();
             if wait > 0.0 {
@@ -492,6 +662,79 @@ async fn execute_graph(
     }
 
     while tasks.join_next().await.is_some() {}
+}
+
+/// Tiny deterministic RNG so Poisson arrivals are reproducible without a new crate.
+struct PoissonClock {
+    state: u64,
+    offset: Option<f64>,
+}
+
+impl PoissonClock {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed | 1,
+            offset: None,
+        }
+    }
+
+    /// Next absolute arrival. `rate` is events per second.
+    fn next_arrival(&mut self, start: f64, rate: f64) -> f64 {
+        let base = self.offset.unwrap_or(start);
+        let u = self.next_unit();
+        let delay = if rate > 0.0 {
+            -(1.0 - u).ln() / rate
+        } else {
+            0.0
+        };
+        let at = base + delay;
+        self.offset = Some(at);
+        at
+    }
+
+    fn next_unit(&mut self) -> f64 {
+        // xorshift64* mapped into (0, 1).
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        let unit = (x >> 11) as f64 / ((1u64 << 53) as f64);
+        unit.clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON)
+    }
+}
+
+fn planned_start(
+    arrival: ArrivalPlan,
+    bench_start: f64,
+    index: u64,
+    poisson: &Mutex<PoissonClock>,
+) -> f64 {
+    match arrival {
+        ArrivalPlan::ClosedLoop {
+            permits,
+            rampup_duration,
+        } => {
+            if let Some(n) = permits {
+                if let Some(offset) = closed_loop_ramp(index, n, rampup_duration) {
+                    return bench_start + offset;
+                }
+            }
+            now()
+        }
+        ArrivalPlan::OpenLoop {
+            rate,
+            poisson: false,
+            rampup_duration,
+            ..
+        } => bench_start + constant_offset(index, rate, rampup_duration),
+        ArrivalPlan::OpenLoop {
+            rate,
+            poisson: true,
+            ..
+        } => poisson.lock().next_arrival(bench_start, rate),
+        ArrivalPlan::Scheduled { .. } => now(),
+    }
 }
 
 fn scheduled_target(
@@ -594,6 +837,18 @@ mod arrival_tests {
         let target = scheduled_target(&plan, 50.0, &info, &completions);
         // gap = 10 - 4 - 1 = 5; target = 100 + 2 * 5
         assert!((target - 110.0).abs() < 1e-9);
+    }
+
+    /// Constant rate uses a 1-based index; rampup puts the first request at t=0.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn constant_offset_matches_python_index() {
+        assert!((constant_offset(1, 2.0, 0.0) - 0.5).abs() < 1e-9);
+        assert!((constant_offset(2, 2.0, 0.0) - 1.0).abs() < 1e-9);
+        assert!((constant_offset(1, 4.0, 2.0)).abs() < 1e-9);
+        let mid = constant_offset(2, 4.0, 2.0);
+        assert!(mid > 0.0 && mid < 2.0, "mid={mid}");
     }
 
     /// timestamp mode ignores predecessor completion and uses the trace clock.

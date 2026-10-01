@@ -86,7 +86,7 @@ fn supported_docs_examples_match_golden() {
             .unwrap_or_else(|e| panic!("{}: {e}", expected_path.display()));
         assert_eq!(actual, expected, "{}", dir.display());
     }
-    assert!(saw >= 8, "expected the docs golden corpus");
+    assert!(saw >= 9, "expected the docs golden corpus");
 }
 
 /// Unsupported docs feature classes fail parse or validation.
@@ -113,7 +113,7 @@ fn unsupported_docs_examples_error() {
             dir.display()
         );
     }
-    assert!(saw >= 6, "expected unsupported feature exemplars");
+    assert!(saw >= 5, "expected unsupported feature exemplars");
 }
 
 /// Scenario files accept kebab-case keys.

@@ -45,11 +45,15 @@ async fn max_requests_exact_count() {
         stopping_scope: StoppingScope::Current,
     }];
     let strategy = StrategyConfig {
+        kind: "synchronous".into(),
         streams: 1,
         strategy_index: 0,
         warmup: Default::default(),
         cooldown: Default::default(),
-        arrival: ArrivalPlan::ClosedLoop,
+        arrival: ArrivalPlan::ClosedLoop {
+            permits: Some(1),
+            rampup_duration: 0.0,
+        },
     };
     let scheduler = Scheduler::new(backend, &constraints, &strategy, CancellationToken::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -86,11 +90,15 @@ async fn scope_all_stop_reason() {
         stopping_scope: StoppingScope::All,
     }];
     let strategy = StrategyConfig {
+        kind: "synchronous".into(),
         streams: 1,
         strategy_index: 0,
         warmup: Default::default(),
         cooldown: Default::default(),
-        arrival: ArrivalPlan::ClosedLoop,
+        arrival: ArrivalPlan::ClosedLoop {
+            permits: Some(1),
+            rampup_duration: 0.0,
+        },
     };
     let scheduler = Scheduler::new(backend, &constraints, &strategy, CancellationToken::new());
     let (tx, mut rx) = mpsc::unbounded_channel();

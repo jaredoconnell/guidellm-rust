@@ -168,6 +168,201 @@ pub enum ProfileArgs {
         #[serde(default)]
         schedule_turn: ScheduleTurn,
     },
+    /// Send as fast as permits allow. `max_concurrency` null means uncapped.
+    Throughput {
+        #[serde(default)]
+        max_concurrency: Option<u64>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        warmup: TransientPhaseConfig,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        cooldown: TransientPhaseConfig,
+        #[serde(default)]
+        rampup_duration: Option<f64>,
+    },
+    /// Constant inter-arrival. `kind=async` is the same profile.
+    #[serde(rename = "constant", alias = "async")]
+    Constant(RateProfileArgs),
+    Poisson(RateProfileArgs),
+    Sweep {
+        #[serde(default = "default_sweep_size")]
+        sweep_size: u32,
+        #[serde(default)]
+        strategy_type: SweepStrategyType,
+        #[serde(default = "default_sweep_concurrency")]
+        max_concurrency: Option<u64>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        warmup: TransientPhaseConfig,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        cooldown: TransientPhaseConfig,
+        #[serde(default)]
+        rampup_duration: Option<f64>,
+    },
+    Goodput {
+        #[serde(default = "default_target_attainment")]
+        target_attainment: f64,
+        #[serde(default = "default_initial_streams")]
+        initial_streams: u64,
+        #[serde(default = "default_max_streams")]
+        max_streams: u64,
+        #[serde(default = "default_tolerance")]
+        tolerance: f64,
+        #[serde(default = "default_max_probes")]
+        max_probes: u32,
+        #[serde(default = "default_goodput_confidence")]
+        confidence: f64,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        warmup: TransientPhaseConfig,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        cooldown: TransientPhaseConfig,
+        #[serde(default)]
+        rampup_duration: Option<f64>,
+    },
+    /// Throughput-knee search. Not yet on Python main; matches PR 1199.
+    Knee {
+        #[serde(deserialize_with = "deserialize_streams")]
+        streams: Vec<u64>,
+        #[serde(default)]
+        adaptive: bool,
+        #[serde(default = "default_points_each_side")]
+        points_each_side: u32,
+        #[serde(default = "default_max_step")]
+        max_step: u32,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        warmup: TransientPhaseConfig,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        cooldown: TransientPhaseConfig,
+        #[serde(default)]
+        rampup_duration: Option<f64>,
+    },
+}
+
+/// Shared fields for constant and Poisson rate profiles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RateProfileArgs {
+    #[serde(deserialize_with = "deserialize_rates")]
+    pub rate: Vec<f64>,
+    #[serde(default)]
+    pub max_concurrency: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_phase",
+        serialize_with = "serialize_phase"
+    )]
+    pub warmup: TransientPhaseConfig,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_phase",
+        serialize_with = "serialize_phase"
+    )]
+    pub cooldown: TransientPhaseConfig,
+    #[serde(default)]
+    pub rampup_duration: Option<f64>,
+}
+
+/// Async leg of a sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepStrategyType {
+    #[default]
+    Constant,
+    Poisson,
+}
+
+fn default_sweep_size() -> u32 {
+    10
+}
+fn default_sweep_concurrency() -> Option<u64> {
+    Some(512)
+}
+fn default_target_attainment() -> f64 {
+    0.95
+}
+fn default_initial_streams() -> u64 {
+    4
+}
+fn default_max_streams() -> u64 {
+    1024
+}
+fn default_tolerance() -> f64 {
+    0.1
+}
+fn default_max_probes() -> u32 {
+    15
+}
+fn default_goodput_confidence() -> f64 {
+    0.95
+}
+fn default_points_each_side() -> u32 {
+    5
+}
+fn default_max_step() -> u32 {
+    5
+}
+
+fn deserialize_rates<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    coerce_rates(value).map_err(serde::de::Error::custom)
+}
+
+fn coerce_rates(value: Value) -> Result<Vec<f64>, String> {
+    match value {
+        Value::Number(n) => n
+            .as_f64()
+            .map(|v| vec![v])
+            .ok_or_else(|| "rate must be a number".into()),
+        Value::Array(arr) => arr
+            .into_iter()
+            .map(|v| {
+                v.as_f64()
+                    .ok_or_else(|| "rate entries must be numbers".into())
+            })
+            .collect(),
+        Value::String(s) => {
+            if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                coerce_rates(v)
+            } else {
+                s.parse()
+                    .map(|v| vec![v])
+                    .map_err(|_| "invalid rate".into())
+            }
+        }
+        _ => Err("rate requires at least one value".into()),
+    }
 }
 
 /// How a replay profile turns trace timestamps into request targets.
@@ -240,31 +435,143 @@ fn coerce_streams_value(value: Value) -> Result<Vec<u64>, String> {
 }
 
 impl ProfileArgs {
+    /// Strategy type name for each row the live view reserves up front.
+    ///
+    /// Adaptive profiles list every probe they might run. Rates and stream
+    /// counts are filled in when that strategy actually starts.
+    pub fn strategy_types(&self) -> Vec<String> {
+        match self {
+            Self::Synchronous { .. } => vec!["synchronous".into()],
+            Self::Throughput { .. } => vec!["throughput".into()],
+            Self::Concurrent { streams, .. } => {
+                vec!["concurrent".into(); streams.len().max(1)]
+            }
+            Self::Constant(args) => vec!["constant".into(); args.rate.len().max(1)],
+            Self::Poisson(args) => vec!["poisson".into(); args.rate.len().max(1)],
+            Self::Sweep {
+                sweep_size,
+                strategy_type,
+                ..
+            } => {
+                let n = (*sweep_size).max(2) as usize;
+                let async_kind = match strategy_type {
+                    SweepStrategyType::Constant => "constant",
+                    SweepStrategyType::Poisson => "poisson",
+                };
+                let mut types = vec!["synchronous".into(), "throughput".into()];
+                types.extend(std::iter::repeat_n(
+                    async_kind.to_string(),
+                    n.saturating_sub(2),
+                ));
+                types
+            }
+            Self::Goodput { max_probes, .. } => {
+                vec!["concurrent".into(); (*max_probes).max(1) as usize]
+            }
+            Self::Knee {
+                streams,
+                adaptive,
+                points_each_side,
+                ..
+            } => {
+                let extra = if *adaptive {
+                    2 * (*points_each_side as usize) + 1
+                } else {
+                    0
+                };
+                vec!["concurrent".into(); streams.len() + extra]
+            }
+            Self::Replay { .. } => vec!["replay".into()],
+        }
+    }
+
+    /// How many strategy rows to reserve before adaptive profiles finish early.
+    pub fn planned_strategy_count(&self) -> usize {
+        match self {
+            Self::Synchronous { .. } | Self::Replay { .. } | Self::Throughput { .. } => 1,
+            Self::Concurrent { streams, .. } => streams.len().max(1),
+            Self::Constant(args) | Self::Poisson(args) => args.rate.len().max(1),
+            Self::Sweep { sweep_size, .. } => (*sweep_size).max(2) as usize,
+            Self::Goodput { max_probes, .. } => (*max_probes).max(1) as usize,
+            Self::Knee {
+                streams,
+                adaptive,
+                points_each_side,
+                ..
+            } => {
+                let extra = if *adaptive {
+                    2 * (*points_each_side as usize) + 1
+                } else {
+                    0
+                };
+                streams.len() + extra
+            }
+        }
+    }
+
     pub fn streams_list(&self) -> Vec<u64> {
         match self {
-            Self::Synchronous { .. } | Self::Replay { .. } => vec![1],
-            Self::Concurrent { streams, .. } => streams.clone(),
+            Self::Concurrent { streams, .. } | Self::Knee { streams, .. } => streams.clone(),
+            _ => vec![1; self.planned_strategy_count()],
         }
     }
 
     pub fn warmup(&self) -> TransientPhaseConfig {
         match self {
-            Self::Synchronous { warmup, .. } | Self::Concurrent { warmup, .. } => warmup.clone(),
+            Self::Synchronous { warmup, .. }
+            | Self::Concurrent { warmup, .. }
+            | Self::Throughput { warmup, .. }
+            | Self::Sweep { warmup, .. }
+            | Self::Goodput { warmup, .. }
+            | Self::Knee { warmup, .. } => warmup.clone(),
+            Self::Constant(args) | Self::Poisson(args) => args.warmup.clone(),
             Self::Replay { .. } => TransientPhaseConfig::default(),
         }
     }
 
     pub fn cooldown(&self) -> TransientPhaseConfig {
         match self {
-            Self::Synchronous { cooldown, .. } | Self::Concurrent { cooldown, .. } => {
-                cooldown.clone()
-            }
+            Self::Synchronous { cooldown, .. }
+            | Self::Concurrent { cooldown, .. }
+            | Self::Throughput { cooldown, .. }
+            | Self::Sweep { cooldown, .. }
+            | Self::Goodput { cooldown, .. }
+            | Self::Knee { cooldown, .. } => cooldown.clone(),
+            Self::Constant(args) | Self::Poisson(args) => args.cooldown.clone(),
             Self::Replay { .. } => TransientPhaseConfig::default(),
         }
     }
 
+    pub fn rampup_duration(&self) -> f64 {
+        match self {
+            Self::Synchronous {
+                rampup_duration, ..
+            }
+            | Self::Concurrent {
+                rampup_duration, ..
+            }
+            | Self::Throughput {
+                rampup_duration, ..
+            }
+            | Self::Sweep {
+                rampup_duration, ..
+            }
+            | Self::Goodput {
+                rampup_duration, ..
+            }
+            | Self::Knee {
+                rampup_duration, ..
+            } => rampup_duration.unwrap_or(0.0),
+            Self::Constant(args) | Self::Poisson(args) => args.rampup_duration.unwrap_or(0.0),
+            Self::Replay { .. } => 0.0,
+        }
+    }
+
     pub fn defines_arrival_schedule(&self) -> bool {
-        matches!(self, Self::Replay { .. })
+        matches!(
+            self,
+            Self::Replay { .. } | Self::Constant(_) | Self::Poisson(_)
+        )
     }
 }
 
@@ -873,6 +1180,68 @@ impl BenchmarkArgs {
             ProfileArgs::Replay { time_scale, .. } if *time_scale <= 0.0 => {
                 return Err("replay profile time_scale must be > 0".into());
             }
+            ProfileArgs::Constant(args) | ProfileArgs::Poisson(args) => {
+                if args.rate.is_empty() {
+                    return Err("rate requires at least one value".into());
+                }
+                if args.rate.iter().any(|r| *r <= 0.0) {
+                    return Err("rate values must be > 0".into());
+                }
+            }
+            ProfileArgs::Sweep { sweep_size, .. } if *sweep_size < 2 => {
+                return Err("sweep_size must be >= 2".into());
+            }
+            ProfileArgs::Goodput {
+                target_attainment,
+                initial_streams,
+                max_streams,
+                tolerance,
+                confidence,
+                ..
+            } => {
+                if self.metrics.slo.is_none() {
+                    return Err(
+                        "the goodput profile requires latency objectives on --metrics \
+                         (for example slo.ttft_ms)"
+                            .into(),
+                    );
+                }
+                if !(0.0 < *target_attainment && *target_attainment < 1.0) {
+                    return Err("goodput target_attainment must satisfy 0 < value < 1".into());
+                }
+                if *initial_streams > *max_streams {
+                    return Err(format!(
+                        "initial_streams ({initial_streams}) must not exceed max_streams ({max_streams})"
+                    ));
+                }
+                if !(0.0 < *tolerance && *tolerance <= 1.0) {
+                    return Err("goodput tolerance must satisfy 0 < value <= 1".into());
+                }
+                if !(0.5..=0.999).contains(confidence) {
+                    return Err("goodput confidence must be in [0.5, 0.999]".into());
+                }
+            }
+            ProfileArgs::Knee {
+                streams,
+                points_each_side,
+                max_step,
+                ..
+            } => {
+                if streams.is_empty() || streams.contains(&0) {
+                    return Err("knee streams must be positive integers".into());
+                }
+                if streams.len()
+                    != streams
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                {
+                    return Err("knee detection requires distinct concurrency points".into());
+                }
+                if *points_each_side == 0 || *max_step == 0 {
+                    return Err("knee points_each_side and max_step must be > 0".into());
+                }
+            }
             _ => {}
         }
         for (i, c) in self.constraints.iter().enumerate() {
@@ -969,5 +1338,38 @@ impl BenchmarkArgs {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sweep rows are synchronous, throughput, then the async strategy type.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn sweep_strategy_types_lead_with_sync_and_throughput() {
+        let constant: ProfileArgs =
+            serde_json::from_str(r#"{"kind":"sweep","sweep_size":10}"#).unwrap();
+        let types = constant.strategy_types();
+        assert_eq!(types.len(), constant.planned_strategy_count());
+        assert_eq!(types[0], "synchronous");
+        assert_eq!(types[1], "throughput");
+        assert!(types[2..].iter().all(|t| t == "constant"));
+        assert_eq!(types.len(), 10);
+
+        let poisson: ProfileArgs =
+            serde_json::from_str(r#"{"kind":"sweep","sweep_size":4,"strategy_type":"poisson"}"#)
+                .unwrap();
+        assert_eq!(
+            poisson.strategy_types(),
+            vec![
+                "synchronous".to_string(),
+                "throughput".to_string(),
+                "poisson".to_string(),
+                "poisson".to_string(),
+            ]
+        );
     }
 }

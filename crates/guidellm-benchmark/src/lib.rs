@@ -1,6 +1,8 @@
 //! Benchmark orchestration for GuideLLM Rust.
 
+mod knee;
 mod live;
+mod profiles;
 mod progress;
 
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use guidellm_data::{load_trace_graphs, SyntheticTextGenerator};
 use guidellm_report::{
     load_report_for_export, write_outputs, GenerativeBenchmark, GenerativeBenchmarksReport,
 };
-use guidellm_scheduler::{Scheduler, StrategyConfig, StrategyStopReason};
+use guidellm_scheduler::{Scheduler, StrategyStopReason};
 use guidellm_schemas::MetricsAccumulator;
 use guidellm_tokenizer::{HfTokenizer, Tokenizer};
 use thiserror::Error;
@@ -153,12 +155,13 @@ pub async fn benchmark_with_deps(
     let run_id = Uuid::new_v4().to_string();
     let mut report = GenerativeBenchmarksReport::new(scenario.clone());
 
-    let streams = scenario.spec.profile.streams_list();
+    let planned = scenario.spec.profile.planned_strategy_count();
     let parent_cancel = CancellationToken::new();
+    let mut driver = profiles::ProfileDriver::new(&scenario.spec.profile, scenario.spec.seed);
 
     info!(
         run_id = %run_id,
-        strategies = streams.len(),
+        strategies = planned,
         constraints = scenario.spec.constraints.len(),
         "starting benchmark run"
     );
@@ -185,15 +188,15 @@ pub async fn benchmark_with_deps(
 
     if let Some(ui) = live.as_mut() {
         // Python pre-creates one row per strategy: finished rows stay, later ones wait.
-        for index in 0..streams.len() {
-            let label = strategy_label(&scenario.spec.profile, index);
+        for index in 0..planned {
+            let label = strategy_label(&scenario.spec.profile, index, scenario.spec.seed);
             ui.add_strategy(&label);
         }
     }
 
-    for (strategy_index, &_streams) in streams.iter().enumerate() {
-        let strategy = StrategyConfig::from_profile(&scenario.spec.profile, strategy_index);
-        let strategy_label = strategy_label(&scenario.spec.profile, strategy_index);
+    let mut strategy_index = 0usize;
+    while let Some(strategy) = driver.next_strategy(strategy_index) {
+        let strategy_label = strategy.label();
 
         info!(
             strategy = %strategy_label,
@@ -233,7 +236,7 @@ pub async fn benchmark_with_deps(
         let accumulator = MetricsAccumulator::new(scenario.spec.metrics.prefer_response_metrics)
             .with_sample_size(scenario.spec.metrics.sample_size)
             .with_schedule(
-                scenario.spec.profile.defines_arrival_schedule(),
+                strategy.arrival.defines_arrival_schedule(),
                 scenario.spec.metrics.confidence,
             );
 
@@ -257,7 +260,7 @@ pub async fn benchmark_with_deps(
                 tokens,
                 overall: ui.overall(),
                 strategy_index,
-                strategy_count: streams.len(),
+                strategy_count: planned,
                 max_requests,
                 max_seconds,
                 start_hm: chrono::Local::now().format("%H:%M:%S").to_string(),
@@ -336,11 +339,7 @@ pub async fn benchmark_with_deps(
             run_id: run_id.clone(),
             run_index: strategy_index,
             strategy: serde_json::json!({
-                "kind": match &scenario.spec.profile {
-                    guidellm_config::ProfileArgs::Synchronous { .. } => "synchronous",
-                    guidellm_config::ProfileArgs::Concurrent { .. } => "concurrent",
-                    guidellm_config::ProfileArgs::Replay { .. } => "replay",
-                },
+                "kind": strategy.kind,
                 "streams": strategy.streams,
             }),
             start_time: strategy_metrics.start_time,
@@ -359,16 +358,36 @@ pub async fn benchmark_with_deps(
             },
         });
 
+        let saturation = scheduler.constraints_saturation().map(|snap| {
+            serde_json::json!({
+                "is_over_saturated": snap.is_over_saturated,
+                "concurrent_slope": snap.concurrent_slope,
+                "concurrent_slope_moe": snap.concurrent_slope_moe,
+                "concurrent_n": snap.concurrent_n,
+                "ttft_slope": snap.ttft_slope,
+                "ttft_slope_moe": snap.ttft_slope_moe,
+                "ttft_n": snap.ttft_n,
+                "ttft_violations": snap.ttft_violations,
+            })
+        });
+        if let Err(message) = driver.observe(
+            stop_reason,
+            &report.benchmarks.last().unwrap().metrics,
+            saturation,
+            strategy.streams,
+        ) {
+            return Err(BenchmarkError::Message(message));
+        }
+
         if parent_cancel.is_cancelled() || stop_reason == StrategyStopReason::Cancelled {
             break;
         }
-        if stop_reason == StrategyStopReason::ConstraintAll {
-            info!(
-                strategy = %strategy_label,
-                "constraint stopping_scope=all; skipping remaining strategies"
-            );
-            break;
-        }
+        strategy_index += 1;
+    }
+
+    if let Some(conclusion) = driver.conclusion() {
+        info!(conclusion = %conclusion, "profile conclusion");
+        report.conclusions.push(conclusion);
     }
 
     info!(
@@ -404,18 +423,12 @@ pub async fn export_report(
     Ok(())
 }
 
-fn strategy_label(profile: &guidellm_config::ProfileArgs, index: usize) -> String {
-    match profile {
-        guidellm_config::ProfileArgs::Synchronous { .. } => "synchronous".to_string(),
-        guidellm_config::ProfileArgs::Concurrent { .. } => {
-            let strategy = StrategyConfig::from_profile(profile, index);
-            format!("concurrent@{}", strategy.streams)
-        }
-        guidellm_config::ProfileArgs::Replay {
-            time_scale,
-            schedule_turn,
-        } => format!("replay@{time_scale:.2}/{schedule_turn:?}"),
-    }
+fn strategy_label(profile: &guidellm_config::ProfileArgs, index: usize, _seed: u64) -> String {
+    profile
+        .strategy_types()
+        .get(index)
+        .cloned()
+        .unwrap_or_else(|| "synchronous".into())
 }
 
 fn data_is_trace(data: &DataArgs) -> bool {

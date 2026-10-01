@@ -342,6 +342,23 @@ impl Constraint for OverSaturationConstraint {
         let mut state = self.state.lock();
         self.evaluate_locked(&mut state, duration)
     }
+
+    fn saturation_metadata(&self) -> Option<super::SaturationSnapshot> {
+        let duration = self.start.elapsed().as_secs_f64();
+        let mut state = self.state.lock();
+        self.update_duration(&mut state, duration);
+        let is_over_saturated = Self::check_alert(&mut state, self);
+        Some(super::SaturationSnapshot {
+            is_over_saturated,
+            concurrent_slope: state.concurrent_slope_checker.slope,
+            concurrent_slope_moe: state.concurrent_slope_checker.margin_of_error,
+            concurrent_n: state.concurrent_slope_checker.n(),
+            ttft_slope: state.ttft_slope_checker.slope,
+            ttft_slope_moe: state.ttft_slope_checker.margin_of_error,
+            ttft_n: state.ttft_slope_checker.n(),
+            ttft_violations: state.ttft_violations_counter,
+        })
+    }
 }
 
 #[cfg(test)]

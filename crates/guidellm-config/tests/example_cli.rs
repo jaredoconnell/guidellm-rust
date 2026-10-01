@@ -397,8 +397,7 @@ fn kind_min_requests_parses() {
     let scenario = build_run_scenario(&constraint_spec("kind=min_requests,count=8")).unwrap();
     match &scenario.spec.constraints[0] {
         guidellm_config::ConstraintArgs::MinRequests {
-            count: Some(count),
-            ..
+            count: Some(count), ..
         } => {
             assert_eq!(count.at(0), 8);
         }
