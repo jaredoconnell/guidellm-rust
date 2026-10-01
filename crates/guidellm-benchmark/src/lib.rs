@@ -434,7 +434,8 @@ fn finite_targets(
     let mut max_seconds = None;
     for constraint in constraints {
         match constraint {
-            guidellm_config::ConstraintArgs::MaxRequests { count: Some(v), .. } => {
+            guidellm_config::ConstraintArgs::MaxRequests { count: Some(v), .. }
+            | guidellm_config::ConstraintArgs::MinRequests { count: Some(v), .. } => {
                 let n = v.at(index);
                 if n > 0 {
                     max_requests = Some(max_requests.map(|m: u64| m.min(n)).unwrap_or(n));

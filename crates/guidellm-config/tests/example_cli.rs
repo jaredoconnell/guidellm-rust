@@ -330,7 +330,7 @@ fn constraint_spec(constraint: &str) -> RunSpec {
 }
 
 /// Order is the `ConstraintArgs` serde variant order, not a separate registry.
-const CONSTRAINT_USAGE: &str = "Expected format: kind=<type>,key=value,... or JSON/YAML object with a 'kind' field\n  Valid kinds: max_requests, max_duration, max_errors, max_error_rate, max_global_error_rate, over_saturation";
+const CONSTRAINT_USAGE: &str = "Expected format: kind=<type>,key=value,... or JSON/YAML object with a 'kind' field\n  Valid kinds: max_requests, min_requests, max_duration, max_errors, max_error_rate, max_global_error_rate, over_saturation";
 
 /// A bare constraint type is not a config object.
 ///
@@ -365,10 +365,10 @@ fn constraint_without_kind_reports_missing_key() {
 /// ## WRITTEN BY AI ##
 #[test]
 fn unknown_constraint_kind_reports_invalid_kind() {
-    let err = build_run_scenario(&constraint_spec("kind=min_requests"))
+    let err = build_run_scenario(&constraint_spec("kind=not_a_constraint"))
         .unwrap_err()
         .to_string();
-    assert!(err.starts_with("Invalid value for '--constraint': invalid kind 'min_requests'."));
+    assert!(err.starts_with("Invalid value for '--constraint': invalid kind 'not_a_constraint'."));
     assert!(err.contains(CONSTRAINT_USAGE));
 }
 
@@ -386,6 +386,23 @@ fn kind_max_duration_still_parses() {
             assert_eq!(seconds.at(0), 15.0);
         }
         _ => panic!("expected max_duration"),
+    }
+}
+
+/// `kind=min_requests` keeps queuing until the processed count is set.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn kind_min_requests_parses() {
+    let scenario = build_run_scenario(&constraint_spec("kind=min_requests,count=8")).unwrap();
+    match &scenario.spec.constraints[0] {
+        guidellm_config::ConstraintArgs::MinRequests {
+            count: Some(count),
+            ..
+        } => {
+            assert_eq!(count.at(0), 8);
+        }
+        _ => panic!("expected min_requests"),
     }
 }
 

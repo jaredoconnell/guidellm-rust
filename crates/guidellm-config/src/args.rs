@@ -296,6 +296,15 @@ pub enum ConstraintArgs {
         #[serde(default)]
         stopping_scope: StoppingScope,
     },
+    /// Stop once this many requests have finished. Queuing continues until then
+    /// so the pipeline stays full, unlike `max_requests`.
+    MinRequests {
+        /// Omit when supplying via `--override constraints[N].count ...`.
+        #[serde(default, alias = "value")]
+        count: Option<ConstraintValue<u64>>,
+        #[serde(default)]
+        stopping_scope: StoppingScope,
+    },
     MaxDuration {
         /// Omit when supplying via `--override constraints[N].seconds ...`.
         /// A value of `0` means no duration limit for that strategy.
@@ -385,6 +394,7 @@ impl ConstraintArgs {
     pub fn stopping_scope(&self) -> StoppingScope {
         match self {
             Self::MaxRequests { stopping_scope, .. }
+            | Self::MinRequests { stopping_scope, .. }
             | Self::MaxDuration { stopping_scope, .. }
             | Self::MaxErrors { stopping_scope, .. }
             | Self::MaxErrorRate { stopping_scope, .. }
@@ -876,6 +886,12 @@ impl BenchmarkArgs {
                 ConstraintArgs::MaxRequests { count: None, .. } => {
                     return Err(format!(
                         "constraints[{i}]: max_requests.count is required \
+                         (set on --constraint or via --override constraints[{i}].count)"
+                    ));
+                }
+                ConstraintArgs::MinRequests { count: None, .. } => {
+                    return Err(format!(
+                        "constraints[{i}]: min_requests.count is required \
                          (set on --constraint or via --override constraints[{i}].count)"
                     ));
                 }

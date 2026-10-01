@@ -102,6 +102,45 @@ impl Constraint for MaxRequestsConstraint {
     }
 }
 
+/// Stops queuing only after `limit` requests have been processed.
+///
+/// Creating requests does not close the queue. When the processed count is
+/// reached, in-flight work is left running (`StopQueuing`, not `StopAll`).
+pub struct MinRequestsConstraint {
+    limit: u64,
+    processed: AtomicU64,
+    stopping_scope: StoppingScope,
+}
+
+impl MinRequestsConstraint {
+    pub fn new(limit: u64, stopping_scope: StoppingScope) -> Self {
+        Self {
+            limit,
+            processed: AtomicU64::new(0),
+            stopping_scope,
+        }
+    }
+}
+
+impl Constraint for MinRequestsConstraint {
+    fn on_created(&self, _ctx: &ConstraintStartCtx) -> ConstraintUpdate {
+        ConstraintUpdate::continue_()
+    }
+
+    fn on_processed(&self, _info: &RequestInfo) -> ConstraintUpdate {
+        let n = self.processed.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= self.limit {
+            ConstraintUpdate::stop(SchedulerAction::StopQueuing, self.stopping_scope)
+        } else {
+            ConstraintUpdate::continue_()
+        }
+    }
+
+    fn evaluate_time(&self) -> ConstraintUpdate {
+        ConstraintUpdate::continue_()
+    }
+}
+
 pub struct MaxDurationConstraint {
     seconds: f64,
     start: Instant,
@@ -159,6 +198,15 @@ impl CompositeConstraint {
                     // count == 0 would stop immediately; skip as "unset".
                     if limit > 0 {
                         inner.push(Arc::new(MaxRequestsConstraint::new(limit, *stopping_scope)));
+                    }
+                }
+                ConstraintArgs::MinRequests {
+                    count: Some(count),
+                    stopping_scope,
+                } => {
+                    let limit = constraint_value_u64(count, strategy_index);
+                    if limit > 0 {
+                        inner.push(Arc::new(MinRequestsConstraint::new(limit, *stopping_scope)));
                     }
                 }
                 ConstraintArgs::MaxDuration {
@@ -226,6 +274,7 @@ impl CompositeConstraint {
                     )));
                 }
                 ConstraintArgs::MaxRequests { count: None, .. }
+                | ConstraintArgs::MinRequests { count: None, .. }
                 | ConstraintArgs::MaxDuration { seconds: None, .. }
                 | ConstraintArgs::MaxErrors { count: None, .. }
                 | ConstraintArgs::MaxErrorRate { rate: None, .. }
@@ -410,6 +459,28 @@ mod tests {
             c.on_processed(&RequestInfo::default()).action,
             SchedulerAction::StopAll
         );
+    }
+
+    /// Creating past the limit does not stop; processing it only closes the queue.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn min_requests_waits_for_processed() {
+        let c = MinRequestsConstraint::new(2, StoppingScope::Current);
+        let ctx = ConstraintStartCtx {
+            concurrent_requests: 1,
+            elapsed_secs: 0.0,
+        };
+        assert_eq!(c.on_created(&ctx).action, SchedulerAction::Continue);
+        assert_eq!(c.on_created(&ctx).action, SchedulerAction::Continue);
+        assert_eq!(c.on_created(&ctx).action, SchedulerAction::Continue);
+        assert_eq!(
+            c.on_processed(&RequestInfo::default()).action,
+            SchedulerAction::Continue
+        );
+        let stop = c.on_processed(&RequestInfo::default());
+        assert_eq!(stop.action, SchedulerAction::StopQueuing);
+        assert_ne!(stop.action, SchedulerAction::StopAll);
     }
 
     /// Composite sticky-records stopping_scope=all when any stop fires with All.

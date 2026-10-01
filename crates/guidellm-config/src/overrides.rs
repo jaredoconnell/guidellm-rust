@@ -149,6 +149,10 @@ pub fn resolve_to_single_benchmark(
                     ConstraintArgs::MaxRequests { count: cb, .. },
                 ) => extend_optional_constraint_value(ca, cb)?,
                 (
+                    ConstraintArgs::MinRequests { count: ca, .. },
+                    ConstraintArgs::MinRequests { count: cb, .. },
+                ) => extend_optional_constraint_value(ca, cb)?,
+                (
                     ConstraintArgs::MaxErrors { count: ca, .. },
                     ConstraintArgs::MaxErrors { count: cb, .. },
                 ) => extend_optional_constraint_value(ca, cb)?,
