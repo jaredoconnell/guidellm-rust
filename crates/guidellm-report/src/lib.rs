@@ -6,7 +6,7 @@ mod html;
 use std::path::{Path, PathBuf};
 
 use guidellm_config::BenchmarkScenario;
-use guidellm_schemas::{BenchmarkRequests, GenerativeMetrics};
+use guidellm_schemas::BenchmarkRequests;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -56,45 +56,178 @@ impl Default for GenerativeBenchmarkMetadata {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerativeBenchmark {
+    /// Python discriminator. Extra top-level fields are allowed on load.
+    #[serde(rename = "type_", default = "generative_benchmark_type")]
+    pub type_: String,
+    pub config: BenchmarkConfig,
     #[serde(default)]
-    pub run_id: String,
+    pub scheduler_state: SchedulerState,
     #[serde(default)]
-    pub run_index: usize,
+    pub scheduler_metrics: SchedulerMetrics,
     #[serde(default)]
-    pub strategy: serde_json::Value,
-    #[serde(default)]
-    pub metrics: GenerativeMetrics,
+    pub metrics: guidellm_schemas::PythonGenerativeMetrics,
     /// Per-request samples under successful/errored/incomplete (Python schema).
     #[serde(default)]
     pub requests: BenchmarkRequests,
     /// Unix epoch seconds (wall clock), matching Python benchmark.start_time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_time: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_time: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warmup_duration: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cooldown_duration: Option<f64>,
     #[serde(default)]
-    pub scheduler_metrics: SchedulerMetrics,
+    pub start_time: f64,
+    #[serde(default)]
+    pub end_time: f64,
+    #[serde(default)]
+    pub duration: f64,
+    #[serde(default)]
+    pub warmup_duration: f64,
+    #[serde(default)]
+    pub cooldown_duration: f64,
 }
 
-/// Scheduler-level samples. `generation_delay` is one observation per conversation.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SchedulerMetrics {
+fn generative_benchmark_type() -> String {
+    "generative_benchmark".into()
+}
+
+/// Per-benchmark execution snapshot. `strategy.type_` is the scheduler discriminator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkConfig {
+    #[serde(rename = "id_")]
+    pub id_: String,
+    pub run_id: String,
+    pub run_index: usize,
+    pub strategy: serde_json::Value,
     #[serde(default)]
+    pub constraints: serde_json::Value,
+    #[serde(default)]
+    pub sample_size: Option<usize>,
+    #[serde(default)]
+    pub warmup: guidellm_schemas::TransientPhaseConfig,
+    #[serde(default)]
+    pub cooldown: guidellm_schemas::TransientPhaseConfig,
+    #[serde(default = "default_true")]
+    pub prefer_response_metrics: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slo: Option<guidellm_schemas::GoodputSlo>,
+    #[serde(default = "default_confidence")]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub profile: serde_json::Value,
+    #[serde(default)]
+    pub requests: serde_json::Value,
+    #[serde(default)]
+    pub backend: serde_json::Value,
+    #[serde(default)]
+    pub environment: serde_json::Value,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_confidence() -> Option<f64> {
+    Some(0.95)
+}
+
+/// Scheduler counters. Fields Python defaults are filled when a file omits them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchedulerState {
+    #[serde(default = "default_neg")]
+    pub node_id: i64,
+    #[serde(default = "default_neg")]
+    pub num_processes: i64,
+    #[serde(default)]
+    pub start_time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<f64>,
+    #[serde(default)]
+    pub created_requests: u64,
+    #[serde(default)]
+    pub successful_requests: u64,
+    #[serde(default)]
+    pub errored_requests: u64,
+    #[serde(default)]
+    pub cancelled_requests: u64,
+    #[serde(default)]
+    pub processed_requests: u64,
+}
+
+fn default_neg() -> i64 {
+    -1
+}
+
+impl Default for SchedulerState {
+    fn default() -> Self {
+        Self {
+            node_id: -1,
+            num_processes: -1,
+            start_time: 0.0,
+            end_time: None,
+            created_requests: 0,
+            successful_requests: 0,
+            errored_requests: 0,
+            cancelled_requests: 0,
+            processed_requests: 0,
+        }
+    }
+}
+
+/// Scheduler timing block. Untracked queue averages use `-1.0` so the keys exist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchedulerMetrics {
+    pub start_time: f64,
+    pub request_start_time: f64,
+    pub measure_start_time: f64,
+    pub measure_end_time: f64,
+    pub request_end_time: f64,
+    pub end_time: f64,
+    pub requests_made: guidellm_schemas::TurnTotals,
     pub generation_delay: guidellm_schemas::PyDistribution,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_start_time: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub measure_start_time: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub measure_end_time: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_end_time: Option<f64>,
+    #[serde(default = "default_neg_f")]
+    pub queued_time_avg: f64,
+    #[serde(default = "default_neg_f")]
+    pub resolve_start_delay_avg: f64,
+    #[serde(default = "default_neg_f")]
+    pub resolve_targeted_start_delay_avg: f64,
+    #[serde(default = "default_neg_f")]
+    pub request_start_delay_avg: f64,
+    #[serde(default = "default_neg_f")]
+    pub request_targeted_start_delay_avg: f64,
+    #[serde(default = "default_neg_f")]
+    pub request_time_avg: f64,
+    #[serde(default = "default_neg_f")]
+    pub resolve_end_delay_avg: f64,
+    #[serde(default = "default_neg_f")]
+    pub resolve_time_avg: f64,
+    #[serde(default = "default_neg_f")]
+    pub finalized_delay_avg: f64,
+    #[serde(default = "default_neg_f")]
+    pub processed_delay_avg: f64,
+}
+
+fn default_neg_f() -> f64 {
+    -1.0
+}
+
+impl Default for SchedulerMetrics {
+    fn default() -> Self {
+        Self {
+            start_time: 0.0,
+            request_start_time: 0.0,
+            measure_start_time: 0.0,
+            measure_end_time: 0.0,
+            request_end_time: 0.0,
+            end_time: 0.0,
+            requests_made: guidellm_schemas::TurnTotals::default(),
+            generation_delay: guidellm_schemas::PyDistribution::from_samples(&[], None),
+            queued_time_avg: -1.0,
+            resolve_start_delay_avg: -1.0,
+            resolve_targeted_start_delay_avg: -1.0,
+            request_start_delay_avg: -1.0,
+            request_targeted_start_delay_avg: -1.0,
+            request_time_avg: -1.0,
+            resolve_end_delay_avg: -1.0,
+            resolve_time_avg: -1.0,
+            finalized_delay_avg: -1.0,
+            processed_delay_avg: -1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +400,22 @@ fn write_outputs_inner(
                 written.push(saved);
                 wrote_file = true;
             }
+            guidellm_config::OutputArgs::Csv { path } => {
+                let value =
+                    serde_json::to_value(report).map_err(|e| ReportError::Serde(e.to_string()))?;
+                let saved = write_csv_file(&value, Path::new(path))?;
+                generated.push(GeneratedOutput {
+                    kind: "csv".into(),
+                    value: saved.display().to_string(),
+                });
+                written.push(saved);
+                wrote_file = true;
+            }
+            guidellm_config::OutputArgs::Plot { .. } => {
+                return Err(ReportError::UnsupportedType(
+                    "plot output is not implemented".into(),
+                ));
+            }
         }
     }
     let only_console = !outputs.is_empty()
@@ -286,6 +435,197 @@ fn write_outputs_inner(
         print_generated_outputs(count, &generated).map_err(ReportError::Io)?;
     }
     Ok(written)
+}
+
+/// CSV with the same column groups as Python `GenerativeBenchmarkerCSV`.
+fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, ReportError> {
+    let file_path = resolve_path(path);
+    if let Some(parent) = file_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let benches = report
+        .get("benchmarks")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut headers: Vec<Vec<String>> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for bench in &benches {
+        let mut cols: Vec<(Vec<String>, String)> = Vec::new();
+        let add = |cols: &mut Vec<(Vec<String>, String)>,
+                   group: &str,
+                   field: &str,
+                   units: &str,
+                   value: String| {
+            cols.push((vec![group.into(), field.into(), units.into()], value));
+        };
+        let config = bench
+            .get("config")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        add(
+            &mut cols,
+            "Run Info",
+            "Run ID",
+            "",
+            json_string(config.get("run_id")),
+        );
+        add(
+            &mut cols,
+            "Run Info",
+            "Run Index",
+            "",
+            json_string(config.get("run_index")),
+        );
+        add(
+            &mut cols,
+            "Benchmark",
+            "Type",
+            "",
+            json_string(bench.get("type_")),
+        );
+        add(
+            &mut cols,
+            "Benchmark",
+            "ID",
+            "",
+            json_string(config.get("id_")),
+        );
+        add(
+            &mut cols,
+            "Benchmark",
+            "Strategy",
+            "",
+            json_string(config.pointer("/strategy/type_")),
+        );
+        let metrics = bench.get("metrics");
+        for status in ["successful", "incomplete", "errored", "total"] {
+            add(
+                &mut cols,
+                "Request Counts",
+                status,
+                "",
+                json_string(metrics.and_then(|m| m.pointer(&format!("/request_totals/{status}")))),
+            );
+        }
+        let sched = bench.get("scheduler_metrics");
+        for (field, key) in [
+            ("Start Time", "start_time"),
+            ("Request Start Time", "request_start_time"),
+            ("Measure Start Time", "measure_start_time"),
+            ("Measure End Time", "measure_end_time"),
+            ("Request End Time", "request_end_time"),
+            ("End Time", "end_time"),
+        ] {
+            add(
+                &mut cols,
+                "Timings",
+                field,
+                "",
+                json_string(sched.and_then(|s| s.get(key))),
+            );
+        }
+        add(
+            &mut cols,
+            "Timings",
+            "Duration",
+            "Sec",
+            json_string(bench.get("duration")),
+        );
+        add(
+            &mut cols,
+            "Timings",
+            "Warmup",
+            "Sec",
+            json_string(bench.get("warmup_duration")),
+        );
+        add(
+            &mut cols,
+            "Timings",
+            "Cooldown",
+            "Sec",
+            json_string(bench.get("cooldown_duration")),
+        );
+        for (group, key) in [
+            ("Request Latency", "request_latency"),
+            ("TTFT", "time_to_first_token_ms"),
+            ("ITL", "inter_token_latency_ms"),
+            ("TPOT", "time_per_output_token_ms"),
+            ("Prompt Tokens", "prompt_token_count"),
+            ("Output Tokens", "output_token_count"),
+        ] {
+            for stat in ["mean", "median", "p50", "p95"] {
+                let pointer = if stat.starts_with('p') {
+                    format!("/{key}/successful/percentiles/{stat}")
+                } else {
+                    format!("/{key}/successful/{stat}")
+                };
+                add(
+                    &mut cols,
+                    group,
+                    "Successful",
+                    stat,
+                    json_string(metrics.and_then(|m| m.pointer(&pointer))),
+                );
+            }
+        }
+        for (group, key) in [
+            ("Requests Per Second", "requests_per_second"),
+            ("Output Tokens Per Second", "output_tokens_per_second"),
+            ("Tokens Per Second", "tokens_per_second"),
+        ] {
+            add(
+                &mut cols,
+                group,
+                "Total Mean",
+                "",
+                json_string(metrics.and_then(|m| m.pointer(&format!("/{key}/total/mean")))),
+            );
+        }
+        if headers.is_empty() {
+            headers = cols.iter().map(|(h, _)| h.clone()).collect();
+        }
+        rows.push(cols.into_iter().map(|(_, v)| v).collect());
+    }
+    let mut text = String::new();
+    let width = headers.iter().map(|h| h.len()).max().unwrap_or(0);
+    for row_idx in 0..width {
+        let line: Vec<&str> = headers
+            .iter()
+            .map(|col| col.get(row_idx).map(String::as_str).unwrap_or(""))
+            .collect();
+        text.push_str(&csv_line(&line));
+        text.push('\n');
+    }
+    for row in &rows {
+        let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+        text.push_str(&csv_line(&refs));
+        text.push('\n');
+    }
+    std::fs::write(&file_path, text)?;
+    Ok(file_path)
+}
+
+fn json_string(value: Option<&serde_json::Value>) -> String {
+    match value {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn csv_line(fields: &[&str]) -> String {
+    fields
+        .iter()
+        .map(|field| {
+            if field.contains([',', '"', '\n']) {
+                format!("\"{}\"", field.replace('"', "\"\""))
+            } else {
+                (*field).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Load a report for export: prefer Rust typed deserialize, else raw JSON
@@ -376,6 +716,19 @@ impl ExportReport {
                                 value: saved.display().to_string(),
                             });
                             written.push(saved);
+                        }
+                        guidellm_config::OutputArgs::Csv { path } => {
+                            let saved = write_csv_file(value, Path::new(path))?;
+                            generated.push(GeneratedOutput {
+                                kind: "csv".into(),
+                                value: saved.display().to_string(),
+                            });
+                            written.push(saved);
+                        }
+                        guidellm_config::OutputArgs::Plot { .. } => {
+                            return Err(ReportError::UnsupportedType(
+                                "plot output is not implemented".into(),
+                            ));
                         }
                     }
                 }

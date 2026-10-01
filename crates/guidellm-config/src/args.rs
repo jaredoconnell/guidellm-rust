@@ -1,9 +1,143 @@
 //! Typed benchmark configuration (subset of Python BenchmarkArgs).
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use guidellm_schemas::{GoodputSlo, TransientPhaseConfig};
+
+/// A registry value that stays typed when this port knows the `kind`, and keeps
+/// the original JSON when it does not, so a Python report can still be re-exported.
+#[derive(Debug, Clone)]
+pub struct Lenient<T> {
+    pub known: T,
+    pub raw: Option<Value>,
+}
+
+impl<T> Lenient<T> {
+    pub fn known(value: T) -> Self {
+        Self {
+            known: value,
+            raw: None,
+        }
+    }
+
+    pub fn is_raw(&self) -> bool {
+        self.raw.is_some()
+    }
+}
+
+impl<T> std::ops::Deref for Lenient<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.known
+    }
+}
+
+impl<T> std::ops::DerefMut for Lenient<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.known
+    }
+}
+
+impl<T: Serialize> Serialize for Lenient<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(raw) = &self.raw {
+            raw.serialize(serializer)
+        } else {
+            self.known.serialize(serializer)
+        }
+    }
+}
+
+impl<'de, T: DeserializeOwned + Default> Deserialize<'de> for Lenient<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        match serde_json::from_value::<T>(value.clone()) {
+            Ok(known) => Ok(Self { known, raw: None }),
+            Err(_) => Ok(Self {
+                known: T::default(),
+                raw: Some(value),
+            }),
+        }
+    }
+}
+
+impl<T: Default> Default for Lenient<T> {
+    fn default() -> Self {
+        Self::known(T::default())
+    }
+}
+
+/// List of registry values. `raw` is the original array when any element is an
+/// unknown kind, so export writes the Python document back unchanged.
+#[derive(Debug, Clone)]
+pub struct LenientList<T> {
+    pub items: Vec<T>,
+    pub raw: Option<Vec<Value>>,
+}
+
+impl<T> LenientList<T> {
+    pub fn known(items: Vec<T>) -> Self {
+        Self { items, raw: None }
+    }
+
+    pub fn is_raw(&self) -> bool {
+        self.raw.is_some()
+    }
+}
+
+impl<T> std::ops::Deref for LenientList<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.items
+    }
+}
+
+impl<T> std::ops::DerefMut for LenientList<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.items
+    }
+}
+
+impl<T: Serialize> Serialize for LenientList<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(raw) = &self.raw {
+            raw.serialize(serializer)
+        } else {
+            self.items.serialize(serializer)
+        }
+    }
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for LenientList<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let values = Vec::<Value>::deserialize(deserializer)?;
+        let mut items = Vec::new();
+        let mut unknown = false;
+        for value in &values {
+            match serde_json::from_value::<T>(value.clone()) {
+                Ok(item) => items.push(item),
+                Err(_) => unknown = true,
+            }
+        }
+        Ok(Self {
+            items,
+            raw: if unknown { Some(values) } else { None },
+        })
+    }
+}
+
+impl<T> Default for LenientList<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            raw: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -68,6 +202,10 @@ pub enum RequestFormat {
     Embeddings,
     #[serde(rename = "/pooling")]
     Pooling,
+    #[serde(rename = "/v1/audio/transcriptions")]
+    AudioTranscriptions,
+    #[serde(rename = "/v1/audio/translations")]
+    AudioTranslations,
 }
 
 impl RequestFormat {
@@ -78,6 +216,8 @@ impl RequestFormat {
             Self::Responses => "/v1/responses",
             Self::Embeddings => "/v1/embeddings",
             Self::Pooling => "/pooling",
+            Self::AudioTranscriptions => "/v1/audio/transcriptions",
+            Self::AudioTranslations => "/v1/audio/translations",
         }
     }
 }
@@ -88,7 +228,8 @@ impl std::fmt::Display for RequestFormat {
     }
 }
 fn default_timeout_connect() -> Option<f64> {
-    Some(10.0)
+    // Python `OpenAIHTTPBackendArgs.timeout_connect` default.
+    Some(5.0)
 }
 fn default_true() -> bool {
     true
@@ -121,6 +262,12 @@ impl Default for OpenaiHttpBackendArgs {
             max_tokens: None,
             tool_call_missing_behavior: default_tool_call_missing(),
         }
+    }
+}
+
+impl Default for BackendArgs {
+    fn default() -> Self {
+        Self::OpenaiHttp(OpenaiHttpBackendArgs::default())
     }
 }
 
@@ -170,7 +317,11 @@ pub enum ProfileArgs {
             serialize_with = "serialize_phase"
         )]
         cooldown: TransientPhaseConfig,
-        #[serde(default)]
+        #[serde(
+            default,
+            serialize_with = "serialize_rampup",
+            deserialize_with = "deserialize_rampup"
+        )]
         rampup_duration: Option<f64>,
     },
     Concurrent {
@@ -189,7 +340,11 @@ pub enum ProfileArgs {
             serialize_with = "serialize_phase"
         )]
         cooldown: TransientPhaseConfig,
-        #[serde(default)]
+        #[serde(
+            default,
+            serialize_with = "serialize_rampup",
+            deserialize_with = "deserialize_rampup"
+        )]
         rampup_duration: Option<f64>,
     },
     /// Trace replay. Arrival times come from the dataset, not a stream count.
@@ -215,7 +370,11 @@ pub enum ProfileArgs {
             serialize_with = "serialize_phase"
         )]
         cooldown: TransientPhaseConfig,
-        #[serde(default)]
+        #[serde(
+            default,
+            serialize_with = "serialize_rampup",
+            deserialize_with = "deserialize_rampup"
+        )]
         rampup_duration: Option<f64>,
     },
     /// Constant inter-arrival. `kind=async` is the same profile.
@@ -241,7 +400,11 @@ pub enum ProfileArgs {
             serialize_with = "serialize_phase"
         )]
         cooldown: TransientPhaseConfig,
-        #[serde(default)]
+        #[serde(
+            default,
+            serialize_with = "serialize_rampup",
+            deserialize_with = "deserialize_rampup"
+        )]
         rampup_duration: Option<f64>,
     },
     Goodput {
@@ -269,7 +432,11 @@ pub enum ProfileArgs {
             serialize_with = "serialize_phase"
         )]
         cooldown: TransientPhaseConfig,
-        #[serde(default)]
+        #[serde(
+            default,
+            serialize_with = "serialize_rampup",
+            deserialize_with = "deserialize_rampup"
+        )]
         rampup_duration: Option<f64>,
     },
     /// Throughput-knee search. Not yet on Python main; matches PR 1199.
@@ -294,7 +461,11 @@ pub enum ProfileArgs {
             serialize_with = "serialize_phase"
         )]
         cooldown: TransientPhaseConfig,
-        #[serde(default)]
+        #[serde(
+            default,
+            serialize_with = "serialize_rampup",
+            deserialize_with = "deserialize_rampup"
+        )]
         rampup_duration: Option<f64>,
     },
 }
@@ -318,7 +489,11 @@ pub struct RateProfileArgs {
         serialize_with = "serialize_phase"
     )]
     pub cooldown: TransientPhaseConfig,
-    #[serde(default)]
+    #[serde(
+        default,
+        serialize_with = "serialize_rampup",
+        deserialize_with = "deserialize_rampup"
+    )]
     pub rampup_duration: Option<f64>,
 }
 
@@ -411,6 +586,16 @@ fn default_time_scale() -> f64 {
     1.0
 }
 
+impl Default for ProfileArgs {
+    fn default() -> Self {
+        Self::Synchronous {
+            warmup: TransientPhaseConfig::default(),
+            cooldown: TransientPhaseConfig::default(),
+            rampup_duration: None,
+        }
+    }
+}
+
 fn deserialize_phase<'de, D>(deserializer: D) -> Result<TransientPhaseConfig, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -421,13 +606,27 @@ where
 
 fn serialize_phase<S>(phase: &TransientPhaseConfig, serializer: S) -> Result<S::Ok, S::Error>
 where
-    S: serde::Serializer,
+    S: Serializer,
 {
-    if phase.is_active() {
-        phase.serialize(serializer)
-    } else {
-        serializer.serialize_none()
-    }
+    // Inactive phases are the default object. JSON null fails Python's
+    // `NonNegativeFloat` ramp and is only tolerated for warmup via a validator.
+    phase.serialize(serializer)
+}
+
+fn serialize_rampup<S>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    // Internally `None` means inactive. Python's field is a float and rejects null.
+    serializer.serialize_f64(value.unwrap_or(0.0))
+}
+
+fn deserialize_rampup<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<f64>::deserialize(deserializer)?;
+    Ok(value.filter(|v| *v != 0.0))
 }
 
 fn deserialize_streams<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
@@ -1273,6 +1472,16 @@ pub enum OutputArgs {
         #[serde(default = "default_html_path")]
         path: String,
     },
+    /// Tabular extract. Column groups follow Python `GenerativeBenchmarkerCSV`.
+    Csv {
+        #[serde(default = "default_csv_path")]
+        path: String,
+    },
+    /// Accepted so Python reports load. Selecting it as an output is an error.
+    Plot {
+        #[serde(default = "default_plot_path")]
+        path: String,
+    },
 }
 
 fn default_json_path() -> String {
@@ -1283,6 +1492,12 @@ fn default_yaml_path() -> String {
 }
 fn default_html_path() -> String {
     "benchmarks.html".into()
+}
+fn default_csv_path() -> String {
+    "benchmarks.csv".into()
+}
+fn default_plot_path() -> String {
+    "benchmarks.png".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1330,36 +1545,82 @@ impl Default for GenerativeMetricsArgs {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkArgs {
-    pub backend: BackendArgs,
-    pub profile: ProfileArgs,
+    pub backend: Lenient<BackendArgs>,
+    pub profile: Lenient<ProfileArgs>,
     #[serde(default)]
-    pub constraints: Vec<ConstraintArgs>,
+    pub constraints: LenientList<ConstraintArgs>,
     #[serde(default)]
-    pub tokenizer: TokenizerArgs,
-    pub data: Vec<DataArgs>,
+    pub tokenizer: Lenient<TokenizerArgs>,
+    pub data: LenientList<DataArgs>,
     #[serde(default = "default_outputs")]
-    pub outputs: Vec<OutputArgs>,
+    pub outputs: LenientList<OutputArgs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_column_mapper: Option<DataColumnMapperArgs>,
+    pub data_column_mapper: Option<Lenient<DataColumnMapperArgs>>,
     /// Iteration options. Absent means one pass over a finite dataset (`samples=-1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_loader: Option<DataLoaderArgs>,
+    pub data_loader: Option<Lenient<DataLoaderArgs>>,
+    /// Stored for Python round-trip. This port does not run them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_preprocessors: Vec<Value>,
+    /// Stored for Python round-trip. This port does not run it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_finalizer: Option<Value>,
     #[serde(default)]
     pub metrics: GenerativeMetricsArgs,
-    #[serde(default = "default_seed")]
+    #[serde(
+        default = "default_seed",
+        serialize_with = "serialize_seed",
+        deserialize_with = "deserialize_seed"
+    )]
     pub seed: u64,
 }
 
-fn default_outputs() -> Vec<OutputArgs> {
-    vec![
-        OutputArgs::Console,
+fn default_outputs() -> LenientList<OutputArgs> {
+    // Python `BenchmarkArgs.outputs` default is json + csv. Console tables are
+    // printed separately and are not part of that default list.
+    LenientList::known(vec![
         OutputArgs::Json {
             path: default_json_path(),
         },
-    ]
+        OutputArgs::Csv {
+            path: default_csv_path(),
+        },
+    ])
 }
 fn default_seed() -> u64 {
     42
+}
+
+/// Wire form is `{kind, value}`. The in-memory value stays a bare integer.
+fn serialize_seed<S>(seed: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(Some(2))?;
+    map.serialize_entry("kind", "static")?;
+    map.serialize_entry("value", seed)?;
+    map.end()
+}
+
+fn deserialize_seed<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_i64().map(|v| v as u64))
+            .ok_or_else(|| serde::de::Error::custom("seed must be an integer")),
+        Value::Object(map) => map
+            .get("value")
+            .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
+            .ok_or_else(|| serde::de::Error::custom("seed.value is required")),
+        _ => Err(serde::de::Error::custom(
+            "seed must be an integer or {kind, value}",
+        )),
+    }
 }
 
 fn data_kind_name(data: &DataArgs) -> &'static str {
@@ -1399,6 +1660,14 @@ pub enum DataColumnMapperArgs {
     },
 }
 
+impl Default for DataColumnMapperArgs {
+    fn default() -> Self {
+        Self::Generative {
+            column_mappings: None,
+        }
+    }
+}
+
 /// In-process stand-in for Python's pytorch loader. Workers and shuffle are ignored.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1417,6 +1686,17 @@ pub enum DataLoaderArgs {
     },
 }
 
+impl Default for DataLoaderArgs {
+    fn default() -> Self {
+        Self::Pytorch {
+            samples: default_loader_samples(),
+            shuffle: false,
+            num_workers: default_num_workers(),
+            prefetch_factor: default_prefetch(),
+        }
+    }
+}
+
 fn default_loader_samples() -> i64 {
     -1
 }
@@ -1430,13 +1710,26 @@ fn default_prefetch() -> u32 {
 impl BenchmarkArgs {
     /// `samples` from `--data-loader`, or `-1` when the loader is omitted.
     pub fn data_samples(&self) -> i64 {
-        match &self.data_loader {
+        match self.data_loader.as_deref() {
             Some(DataLoaderArgs::Pytorch { samples, .. }) => *samples,
-            None => -1,
+            _ => -1,
         }
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.backend.is_raw()
+            || self.profile.is_raw()
+            || self.tokenizer.is_raw()
+            || self.data.is_raw()
+            || self.constraints.is_raw()
+            || self.outputs.is_raw()
+            || self.data_column_mapper.as_ref().is_some_and(|v| v.is_raw())
+            || self.data_loader.as_ref().is_some_and(|v| v.is_raw())
+        {
+            return Err(
+                "unsupported kind in this configuration; it can be re-exported but not run".into(),
+            );
+        }
         if self.backend.as_openai().server_history
             && self.backend.as_openai().request_format != RequestFormat::Responses
         {
@@ -1445,9 +1738,9 @@ impl BenchmarkArgs {
                 self.backend.as_openai().request_format
             ));
         }
-        match &self.data_column_mapper {
+        match self.data_column_mapper.as_deref() {
             Some(DataColumnMapperArgs::PoolingColumnMapper) => {
-                for d in &self.data {
+                for d in self.data.iter() {
                     match d {
                         DataArgs::JsonFile(_)
                         | DataArgs::ParquetFile(_)
@@ -1478,7 +1771,7 @@ impl BenchmarkArgs {
         let mut synthetic = false;
         let mut trace = false;
         let mut tar = false;
-        for d in &self.data {
+        for d in self.data.iter() {
             if d.is_columnar() {
                 columnar = true;
             } else if d.is_synthetic() {
@@ -1496,7 +1789,7 @@ impl BenchmarkArgs {
         if shapes > 1 {
             return Err("cannot mix columnar datasets with synthetic, trace, or tar data".into());
         }
-        for d in &self.data {
+        for d in self.data.iter() {
             match d {
                 DataArgs::SyntheticText(s) => s.validate()?,
                 DataArgs::JsonFile(file)
@@ -1536,7 +1829,7 @@ impl BenchmarkArgs {
                 | DataArgs::HuggingFace { .. } => {}
             }
         }
-        match &self.profile {
+        match &*self.profile {
             ProfileArgs::Concurrent { streams, .. } if streams.is_empty() => {
                 return Err(
                     "concurrent profile requires streams (via profile or --override)".into(),

@@ -1,4 +1,7 @@
 {
+  "benchmarks": [
+    null
+  ],
   "metadata": {
     "labels": {}
   },
@@ -11,7 +14,7 @@
       "request_format": "/v1/chat/completions",
       "stream": true,
       "target": "http://localhost:8000",
-      "timeout_connect": 10.0,
+      "timeout_connect": 5.0,
       "validate_backend": true,
       "verify": false
     },
@@ -35,15 +38,22 @@
       }
     ],
     "profile": {
-      "cooldown": null,
+      "cooldown": {
+        "mode": "prefer_duration"
+      },
       "kind": "sweep",
       "max_concurrency": 512,
-      "rampup_duration": null,
+      "rampup_duration": 0.0,
       "strategy_type": "constant",
       "sweep_size": 10,
-      "warmup": null
+      "warmup": {
+        "mode": "prefer_duration"
+      }
     },
-    "seed": 42,
+    "seed": {
+      "kind": "static",
+      "value": 42
+    },
     "tokenizer": {
       "kind": "huggingface_auto",
       "model": ""

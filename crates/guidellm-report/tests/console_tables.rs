@@ -1,31 +1,32 @@
 //! Console tables for Python/Rust side-by-side comparison.
 
 use guidellm_config::{
-    BackendArgs, BenchmarkArgs, BenchmarkScenario, DataArgs, OpenaiHttpBackendArgs, OutputArgs,
-    ProfileArgs, SyntheticTextDataArgs, TokenizerArgs,
+    BackendArgs, BenchmarkArgs, BenchmarkScenario, DataArgs, Lenient, LenientList,
+    OpenaiHttpBackendArgs, OutputArgs, ProfileArgs, SyntheticTextDataArgs, TokenizerArgs,
 };
-use guidellm_report::{print_console_report_to, GenerativeBenchmark, GenerativeBenchmarksReport};
-use guidellm_schemas::{DistributionStats, GenerativeMetrics, StatusMetrics};
+use guidellm_report::{
+    print_console_report_to, BenchmarkConfig, GenerativeBenchmark, GenerativeBenchmarksReport,
+};
 
 fn sample_report() -> GenerativeBenchmarksReport {
     let mut report = GenerativeBenchmarksReport::new(BenchmarkScenario::from_spec(BenchmarkArgs {
-        backend: BackendArgs::OpenaiHttp(OpenaiHttpBackendArgs {
+        backend: Lenient::known(BackendArgs::OpenaiHttp(OpenaiHttpBackendArgs {
             target: "http://localhost:8000".into(),
             model: "test".into(),
             validate_backend: false,
             ..Default::default()
-        }),
-        profile: ProfileArgs::Concurrent {
+        })),
+        profile: Lenient::known(ProfileArgs::Concurrent {
             streams: vec![1, 5],
             warmup: Default::default(),
             cooldown: Default::default(),
             rampup_duration: None,
-        },
-        constraints: vec![],
-        tokenizer: TokenizerArgs::HuggingfaceAuto {
+        }),
+        constraints: LenientList::known(vec![]),
+        tokenizer: Lenient::known(TokenizerArgs::HuggingfaceAuto {
             model: "test".into(),
-        },
-        data: vec![DataArgs::SyntheticText(SyntheticTextDataArgs {
+        }),
+        data: LenientList::known(vec![DataArgs::SyntheticText(SyntheticTextDataArgs {
             prompt_tokens: 8,
             prompt_tokens_stdev: None,
             prompt_tokens_min: None,
@@ -55,80 +56,44 @@ fn sample_report() -> GenerativeBenchmarksReport {
             tool_response_tokens_stdev: None,
             tool_response_tokens_min: None,
             tool_response_tokens_max: None,
-        })],
-        outputs: vec![OutputArgs::Console],
+        })]),
+        outputs: LenientList::known(vec![OutputArgs::Console]),
         data_column_mapper: None,
         data_loader: None,
+        data_preprocessors: vec![],
+        data_finalizer: None,
         metrics: Default::default(),
         seed: 42,
     }));
 
-    let mut percentiles = serde_json::Map::new();
-    percentiles.insert("p95".into(), serde_json::json!(42.0));
-    let latency = DistributionStats {
-        count: 10,
-        mean: Some(20.0),
-        median: Some(18.0),
-        min: Some(10.0),
-        max: Some(50.0),
-        percentiles,
-        mean_ci: None,
-    };
-
     report.benchmarks.push(GenerativeBenchmark {
-        run_id: "r1".into(),
-        run_index: 0,
-        strategy: serde_json::json!({"kind":"concurrent","streams":1}),
-        start_time: Some(1_700_000_000.0),
-        end_time: Some(1_700_000_003.0),
-        duration: Some(2.8),
-        warmup_duration: Some(0.0),
-        cooldown_duration: Some(0.0),
-        requests: Default::default(),
-        scheduler_metrics: Default::default(),
-        metrics: GenerativeMetrics {
-            successful: StatusMetrics {
-                request_count: 10,
-                input_tokens: 100,
-                output_tokens: 50,
-                input_tokens_per_request: DistributionStats {
-                    count: 10,
-                    mean: Some(10.0),
-                    median: Some(10.0),
-                    ..Default::default()
-                },
-                output_tokens_per_request: DistributionStats {
-                    count: 10,
-                    mean: Some(5.0),
-                    median: Some(5.0),
-                    ..Default::default()
-                },
-                request_latency_ms: latency.clone(),
-                time_to_first_token_ms: latency.clone(),
-                time_to_first_output_token_ms: latency.clone(),
-                time_per_output_token_ms: latency.clone(),
-                inter_token_latency_ms: latency,
-                ..Default::default()
-            },
-            incomplete: StatusMetrics {
-                request_count: 1,
-                input_tokens: 5,
-                output_tokens: 2,
-                ..Default::default()
-            },
-            total: StatusMetrics {
-                request_count: 11,
-                input_tokens: 105,
-                output_tokens: 52,
-                ..Default::default()
-            },
-            requests_per_second: 3.5,
-            input_tokens_per_second: 35.0,
-            output_tokens_per_second: 17.5,
-            tokens_per_second: 52.5,
-            duration_seconds: 2.8,
-            ..Default::default()
+        type_: "generative_benchmark".into(),
+        config: BenchmarkConfig {
+            id_: "bench".into(),
+            run_id: "r1".into(),
+            run_index: 0,
+            strategy: serde_json::json!({"type_": "concurrent", "streams": 1, "rampup_duration": 0.0}),
+            constraints: serde_json::json!({}),
+            sample_size: None,
+            warmup: Default::default(),
+            cooldown: Default::default(),
+            prefer_response_metrics: true,
+            slo: None,
+            confidence: Some(0.95),
+            profile: serde_json::json!({"kind": "concurrent"}),
+            requests: serde_json::json!({"data": []}),
+            backend: serde_json::json!({"kind": "openai_http"}),
+            environment: serde_json::json!({}),
         },
+        scheduler_state: Default::default(),
+        scheduler_metrics: Default::default(),
+        metrics: Default::default(),
+        requests: Default::default(),
+        start_time: 1_700_000_000.0,
+        end_time: 1_700_000_003.0,
+        duration: 2.8,
+        warmup_duration: 0.0,
+        cooldown_duration: 0.0,
     });
     report
 }
@@ -173,6 +138,9 @@ fn console_from_python_shaped_fixture() {
     let out = String::from_utf8(buf).unwrap();
     assert!(out.contains("Run Summary Info"));
     assert!(out.contains("synchronous"));
+    let typed = guidellm_report::GenerativeBenchmarksReport::load_file(path, Some("json")).unwrap();
+    assert_eq!(typed.benchmarks[0].type_, "generative_benchmark");
+    assert_eq!(typed.config.spec.seed, 42);
     assert!(report_has_request_buckets(&value));
 }
 

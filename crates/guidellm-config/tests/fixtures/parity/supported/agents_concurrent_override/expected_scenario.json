@@ -1,4 +1,18 @@
 {
+  "benchmarks": [
+    {
+      "constraints[0].seconds": 60,
+      "profile.streams": 1
+    },
+    {
+      "constraints[0].seconds": 120,
+      "profile.streams": 5
+    },
+    {
+      "constraints[0].seconds": 120,
+      "profile.streams": 25
+    }
+  ],
   "metadata": {
     "labels": {}
   },
@@ -47,17 +61,24 @@
       }
     ],
     "profile": {
-      "cooldown": null,
+      "cooldown": {
+        "mode": "prefer_duration"
+      },
       "kind": "concurrent",
-      "rampup_duration": null,
+      "rampup_duration": 0.0,
       "streams": [
         1,
         5,
         25
       ],
-      "warmup": null
+      "warmup": {
+        "mode": "prefer_duration"
+      }
     },
-    "seed": 42,
+    "seed": {
+      "kind": "static",
+      "value": 42
+    },
     "tokenizer": {
       "kind": "huggingface_auto",
       "model": ""

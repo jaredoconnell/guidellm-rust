@@ -2,6 +2,7 @@
 
 mod conversation;
 mod metrics;
+mod python_metrics;
 mod request;
 mod request_stats;
 mod response;
@@ -10,7 +11,10 @@ mod window;
 pub use conversation::*;
 pub use metrics::{
     DistributionStats, GenerativeMetrics, GoodputSlo, MetricsAccumulator, ProgressSnapshot,
-    PyDistribution, StatusMetrics, ToolCallMetrics,
+    PyDistribution, StatusDistribution, StatusMetrics, ToolCallMetrics, TurnMetrics, TurnTotals,
+};
+pub use python_metrics::{
+    compile_python_metrics, PythonGenerativeMetrics, PythonMetricSources, ScheduleDists,
 };
 pub use request::*;
 pub use request_stats::{BenchmarkRequests, GenerativeRequestStats};

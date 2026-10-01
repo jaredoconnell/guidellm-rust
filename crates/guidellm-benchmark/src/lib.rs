@@ -82,7 +82,7 @@ pub async fn benchmark_generative_text(
 ) -> Result<GenerativeBenchmarksReport, BenchmarkError> {
     scenario.spec.validate().map_err(BenchmarkError::Message)?;
 
-    let mut backend_args = match &scenario.spec.backend {
+    let mut backend_args = match &*scenario.spec.backend {
         BackendArgs::OpenaiHttp(a) => a.clone(),
     };
 
@@ -101,7 +101,7 @@ pub async fn benchmark_generative_text(
     }
 
     // Resolve model: CLI tokenizer/backend, else discover from /v1/models.
-    let mut tokenizer_model = match &scenario.spec.tokenizer {
+    let mut tokenizer_model = match &*scenario.spec.tokenizer {
         TokenizerArgs::HuggingfaceAuto { model } => model.clone(),
     };
     if tokenizer_model.is_empty() {
@@ -217,7 +217,7 @@ pub async fn benchmark_with_deps(
             .first()
             .ok_or_else(|| BenchmarkError::Message("no data configured".into()))?;
         let finite = if matches!(
-            scenario.spec.data_column_mapper,
+            scenario.spec.data_column_mapper.as_deref(),
             Some(guidellm_config::DataColumnMapperArgs::PoolingColumnMapper)
         ) {
             Some(GraphSequence::once(
@@ -237,8 +237,8 @@ pub async fn benchmark_with_deps(
             Some(
                 load_finite_dataset(
                     &scenario.spec.data,
-                    scenario.spec.data_column_mapper.as_ref(),
-                    scenario.spec.data_loader.as_ref(),
+                    scenario.spec.data_column_mapper.as_deref(),
+                    scenario.spec.data_loader.as_deref(),
                 )
                 .await
                 .map_err(|e| BenchmarkError::Message(e.to_string()))?,
@@ -357,24 +357,77 @@ pub async fn benchmark_with_deps(
             "strategy complete"
         );
 
+        let strategy_value = strategy_report_value(&strategy);
+        let python_metrics =
+            guidellm_schemas::compile_python_metrics(guidellm_schemas::PythonMetricSources {
+                successful: &requests.successful,
+                incomplete: &requests.incomplete,
+                errored: &requests.errored,
+                measure_start: window.measure_start,
+                measure_end: window.measure_end,
+                confidence: scenario.spec.metrics.confidence,
+                slo_attainment: metrics.slo_attainment,
+                slo_determined_requests: metrics.slo_determined_requests,
+                goodput_per_second: metrics.request_goodput,
+                turns: metrics.turns.clone(),
+                schedule: None,
+            });
+        let end_time = strategy_metrics.end_time.unwrap_or(window.request_end);
         report.benchmarks.push(GenerativeBenchmark {
-            run_id: run_id.clone(),
-            run_index: strategy_index,
-            strategy: strategy_report_value(&strategy),
-            start_time: strategy_metrics.start_time,
-            end_time: strategy_metrics.end_time,
-            duration: Some(window.run_duration()),
-            warmup_duration: Some(window.warmup_duration()),
-            cooldown_duration: Some(window.cooldown_duration()),
-            metrics,
-            requests,
-            scheduler_metrics: guidellm_report::SchedulerMetrics {
-                generation_delay,
-                request_start_time: Some(window.request_start),
-                measure_start_time: Some(window.measure_start),
-                measure_end_time: Some(window.measure_end),
-                request_end_time: Some(window.request_end),
+            type_: "generative_benchmark".into(),
+            config: guidellm_report::BenchmarkConfig {
+                id_: Uuid::new_v4().to_string(),
+                run_id: run_id.clone(),
+                run_index: strategy_index,
+                strategy: strategy_value.clone(),
+                constraints: serde_json::json!({}),
+                sample_size: scenario.spec.metrics.sample_size,
+                warmup: strategy.warmup.clone(),
+                cooldown: strategy.cooldown.clone(),
+                prefer_response_metrics: scenario.spec.metrics.prefer_response_metrics,
+                slo: scenario.spec.metrics.slo.clone(),
+                confidence: scenario.spec.metrics.confidence,
+                profile: serde_json::to_value(&scenario.spec.profile)
+                    .unwrap_or(serde_json::Value::Null),
+                // `config.requests` must be an object. The data list is nested under `data`.
+                requests: serde_json::json!({
+                    "data": serde_json::to_value(&scenario.spec.data)
+                        .unwrap_or(serde_json::Value::Null)
+                }),
+                backend: serde_json::to_value(&scenario.spec.backend)
+                    .unwrap_or(serde_json::Value::Null),
+                environment: serde_json::json!({"kind": "rust"}),
             },
+            scheduler_state: guidellm_report::SchedulerState {
+                start_time: strategy_metrics
+                    .start_time
+                    .unwrap_or(window.request_start),
+                end_time: Some(end_time),
+                created_requests: metrics.request_totals.total,
+                successful_requests: metrics.request_totals.successful,
+                errored_requests: metrics.request_totals.errored,
+                cancelled_requests: metrics.request_totals.incomplete,
+                processed_requests: metrics.request_totals.total,
+                ..guidellm_report::SchedulerState::default()
+            },
+            scheduler_metrics: guidellm_report::SchedulerMetrics {
+                start_time: window.request_start,
+                request_start_time: window.request_start,
+                measure_start_time: window.measure_start,
+                measure_end_time: window.measure_end,
+                request_end_time: window.request_end,
+                end_time,
+                requests_made: metrics.request_totals.clone(),
+                generation_delay,
+                ..guidellm_report::SchedulerMetrics::default()
+            },
+            metrics: python_metrics,
+            requests,
+            start_time: window.measure_start,
+            end_time: window.measure_end,
+            duration: window.run_duration(),
+            warmup_duration: window.warmup_duration(),
+            cooldown_duration: window.cooldown_duration(),
         });
 
         let saturation = scheduler.constraints_saturation().map(|snap| {
@@ -389,12 +442,7 @@ pub async fn benchmark_with_deps(
                 "ttft_violations": snap.ttft_violations,
             })
         });
-        if let Err(message) = driver.observe(
-            stop_reason,
-            &report.benchmarks.last().unwrap().metrics,
-            saturation,
-            strategy.streams,
-        ) {
+        if let Err(message) = driver.observe(stop_reason, &metrics, saturation, strategy.streams) {
             return Err(BenchmarkError::Message(message));
         }
 
@@ -480,12 +528,16 @@ fn finite_targets(
     (max_requests, max_seconds)
 }
 
-/// Fields the HTML report uses for strategy labels (`constant@1.50`, concurrency cap).
+/// Scheduler strategy object. The discriminator is `type_`, not `kind`.
 fn strategy_report_value(strategy: &StrategyConfig) -> serde_json::Value {
     let mut value = serde_json::json!({
-        "kind": strategy.kind,
-        "streams": strategy.streams,
+        "type_": strategy.kind,
     });
+    if strategy.kind == "concurrent" {
+        value["streams"] = serde_json::json!(strategy.streams);
+        // Required float on the concurrent strategy. `0.0` is "no ramp".
+        value["rampup_duration"] = serde_json::json!(0.0);
+    }
     match &strategy.arrival {
         ArrivalPlan::OpenLoop {
             rate,
@@ -553,7 +605,7 @@ mod strategy_report_tests {
             },
         };
         let value = strategy_report_value(&strategy);
-        assert_eq!(value["kind"], "constant");
+        assert_eq!(value["type_"], "constant");
         assert_eq!(value["rate"], 12.5);
         assert!(value.get("max_concurrency").is_none());
     }

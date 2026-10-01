@@ -40,7 +40,7 @@ fn parse_sync_dag_example() {
 
     let scenario = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap();
     scenario.spec.validate().unwrap();
-    match &scenario.spec.profile {
+    match &*scenario.spec.profile {
         ProfileArgs::Synchronous { .. } => {}
         _ => panic!("expected synchronous"),
     }
@@ -97,7 +97,7 @@ fn parse_concurrent_override_example() {
 
     let scenario = BenchmarkScenario::merge_cli(None, fields, overrides).unwrap();
     scenario.spec.validate().unwrap();
-    match &scenario.spec.profile {
+    match &*scenario.spec.profile {
         ProfileArgs::Concurrent { streams, .. } => {
             assert_eq!(streams.len(), 12);
             assert_eq!(streams[0], 1);
@@ -429,7 +429,7 @@ fn replay_profile_and_trace_data_parse() {
     fields.insert(k, v);
     let scenario = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap();
     scenario.spec.validate().unwrap();
-    match scenario.spec.profile {
+    match scenario.spec.profile.known {
         ProfileArgs::Replay {
             time_scale,
             schedule_turn,

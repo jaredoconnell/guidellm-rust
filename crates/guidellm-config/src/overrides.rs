@@ -102,7 +102,7 @@ pub fn resolve_to_single_benchmark(
     let mut merged = benchmarks.remove(0);
     for other in benchmarks {
         // Merge streams
-        match (&mut merged.profile, &other.profile) {
+        match (&mut merged.profile.known, &other.profile.known) {
             (
                 ProfileArgs::Concurrent {
                     streams: a,

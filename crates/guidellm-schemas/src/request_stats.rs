@@ -80,7 +80,7 @@ pub struct BenchmarkRequests {
     #[serde(default)]
     pub incomplete: Vec<GenerativeRequestStats>,
     /// Python writes `null` for the combined bucket.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub total: Option<()>,
 }
 

@@ -82,6 +82,12 @@ impl OpenaiHttpBackend {
             RequestFormat::Pooling => {
                 Ok((build_pooling_body(&self.args, request), self.args.stream))
             }
+            RequestFormat::AudioTranscriptions | RequestFormat::AudioTranslations => {
+                Err(BackendError::UnsupportedFormat(
+                    "audio request formats are accepted in saved configs but not executed by this port"
+                        .into(),
+                ))
+            }
         }
     }
 }
@@ -837,6 +843,12 @@ impl Backend for OpenaiHttpBackend {
                 RequestFormat::Pooling => decode_pooling(&data),
                 RequestFormat::ChatCompletions => decode_chat(&data),
                 RequestFormat::Completions => decode_completions(&data),
+                RequestFormat::AudioTranscriptions | RequestFormat::AudioTranslations => {
+                    return Err(BackendError::UnsupportedFormat(
+                        "audio request formats are accepted in saved configs but not executed by this port"
+                            .into(),
+                    ));
+                }
             };
             info.status = RequestStatus::Completed;
             let response = finish_response(request, history, &decoded);

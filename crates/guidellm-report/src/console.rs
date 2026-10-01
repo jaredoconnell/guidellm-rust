@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use guidellm_schemas::{DistributionStats, GenerativeMetrics};
 
-use crate::{GenerativeBenchmark, GenerativeBenchmarksReport};
+use crate::GenerativeBenchmarksReport;
 
 /// Rich `StatusStyles["info"]`: bold `Colors.info` (`light_steel_blue`, `#B0C4DE`).
 const INFO_TITLE: &str = "\x1b[1;38;2;176;196;222m";
@@ -111,26 +111,8 @@ fn render_console_report(
     report: &GenerativeBenchmarksReport,
     color: bool,
 ) -> io::Result<()> {
-    writeln!(out)?;
-    print_run_summary(out, report, color)?;
-    writeln!(out)?;
-    print_text_metrics(out, report, color)?;
-    writeln!(out)?;
-    print_request_counts(out, report, color)?;
-    writeln!(out)?;
-    print_latency(out, report, color)?;
-    writeln!(out)?;
-    print_throughput(out, report, color)?;
-    if report
-        .benchmarks
-        .iter()
-        .any(|bench| !bench.metrics.tool_call.is_empty())
-    {
-        writeln!(out)?;
-        print_tool_call_metrics(out, report, color)?;
-    }
-    writeln!(out)?;
-    Ok(())
+    let value = serde_json::to_value(report).unwrap_or(Value::Null);
+    render_python_console(out, &value, color)
 }
 
 /// Print console tables from a raw JSON report (Rust or Python GuideLLM shape).
@@ -155,13 +137,26 @@ fn render_console_from_json(out: &mut impl Write, root: &Value, color: bool) -> 
         return Ok(());
     }
 
-    // Prefer typed path when metrics look like Rust's flat GenerativeMetrics.
+    // Older Rust files used a flat StatusMetrics tree. New files and Python
+    // files share the metric-first tree.
     if benches.iter().all(is_rust_shaped_benchmark) {
-        if let Ok(report) = serde_json::from_value::<GenerativeBenchmarksReport>(root.clone()) {
-            return render_console_report(out, &report, color);
-        }
+        let flat = flat_benches(&benches);
+        return render_flat_console(out, &flat, color);
     }
 
+    render_python_console(out, root, color)
+}
+
+fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io::Result<()> {
+    let benches = root
+        .get("benchmarks")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if benches.is_empty() {
+        writeln!(out, "(no benchmarks in report)")?;
+        return Ok(());
+    }
     writeln!(out)?;
     print_python_run_summary(out, &benches, color)?;
     writeln!(out)?;
@@ -208,7 +203,57 @@ fn is_rust_shaped_benchmark(b: &Value) -> bool {
         .is_some()
 }
 
-fn strategy_label(bench: &GenerativeBenchmark) -> String {
+struct FlatBench {
+    strategy: Value,
+    start_time: Option<f64>,
+    end_time: Option<f64>,
+    duration: Option<f64>,
+    warmup_duration: Option<f64>,
+    cooldown_duration: Option<f64>,
+    metrics: GenerativeMetrics,
+}
+
+fn flat_benches(benches: &[Value]) -> Vec<FlatBench> {
+    benches
+        .iter()
+        .map(|b| FlatBench {
+            strategy: b.get("strategy").cloned().unwrap_or(Value::Null),
+            start_time: b.get("start_time").and_then(|v| v.as_f64()),
+            end_time: b.get("end_time").and_then(|v| v.as_f64()),
+            duration: b.get("duration").and_then(|v| v.as_f64()),
+            warmup_duration: b.get("warmup_duration").and_then(|v| v.as_f64()),
+            cooldown_duration: b.get("cooldown_duration").and_then(|v| v.as_f64()),
+            metrics: b
+                .get("metrics")
+                .and_then(|m| serde_json::from_value(m.clone()).ok())
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn render_flat_console(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
+    writeln!(out)?;
+    print_run_summary(out, benches, color)?;
+    writeln!(out)?;
+    print_text_metrics(out, benches, color)?;
+    writeln!(out)?;
+    print_request_counts(out, benches, color)?;
+    writeln!(out)?;
+    print_latency(out, benches, color)?;
+    writeln!(out)?;
+    print_throughput(out, benches, color)?;
+    if benches
+        .iter()
+        .any(|bench| !bench.metrics.tool_call.is_empty())
+    {
+        writeln!(out)?;
+        print_tool_call_metrics(out, benches, color)?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+fn strategy_label(bench: &FlatBench) -> String {
     let kind = bench
         .strategy
         .get("kind")
@@ -466,11 +511,7 @@ fn is_word(ch: char) -> bool {
 
 // --- Rust typed tables -------------------------------------------------------
 
-fn print_run_summary(
-    out: &mut impl Write,
-    report: &GenerativeBenchmarksReport,
-    color: bool,
-) -> io::Result<()> {
+fn print_run_summary(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
         vec!["Timings", "Start", ""],
@@ -489,7 +530,7 @@ fn print_run_summary(
         vec!["", "Err", "Tot"],
     ];
     let mut rows = Vec::new();
-    for bench in &report.benchmarks {
+    for bench in benches {
         let m = &bench.metrics;
         rows.push(vec![
             strategy_label(bench),
@@ -524,11 +565,7 @@ fn rate_from_mdn(mdn: Option<f64>, duration: f64, count: u64) -> Option<f64> {
     mdn.map(|m| (m * count as f64) / duration)
 }
 
-fn print_text_metrics(
-    out: &mut impl Write,
-    report: &GenerativeBenchmarksReport,
-    color: bool,
-) -> io::Result<()> {
+fn print_text_metrics(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
     // Subset of Python's Text Metrics table (tokens / words / characters).
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -550,7 +587,7 @@ fn print_text_metrics(
         vec!["", "", "p95"],
     ];
     let mut rows = Vec::new();
-    for bench in &report.benchmarks {
+    for bench in benches {
         let m = &bench.metrics;
         let s = &m.successful;
         let (in_mdn, in_p95) = dist_mdn_p95(&s.input_tokens_per_request);
@@ -591,7 +628,7 @@ fn print_text_metrics(
 
 fn print_tool_call_metrics(
     out: &mut impl Write,
-    report: &GenerativeBenchmarksReport,
+    benches: &[FlatBench],
     color: bool,
 ) -> io::Result<()> {
     let headers = vec![
@@ -604,7 +641,7 @@ fn print_tool_call_metrics(
         vec!["", "", "p95"],
     ];
     let mut rows = Vec::new();
-    for bench in &report.benchmarks {
+    for bench in benches {
         let tool = &bench.metrics.tool_call;
         let (tok_mdn, tok_p95) = dist_mdn_p95(&tool.tokens);
         let (mix_mdn, mix_p95) = dist_mdn_p95(&tool.mixed_tokens);
@@ -630,7 +667,7 @@ fn print_tool_call_metrics(
 
 fn print_request_counts(
     out: &mut impl Write,
-    report: &GenerativeBenchmarksReport,
+    benches: &[FlatBench],
     color: bool,
 ) -> io::Result<()> {
     let headers = vec![
@@ -643,7 +680,7 @@ fn print_request_counts(
         vec!["", "", "p95"],
     ];
     let mut rows = Vec::new();
-    for bench in &report.benchmarks {
+    for bench in benches {
         let succ = &bench.metrics.successful;
         let (in_mdn, in_p95) = dist_mdn_p95(&succ.input_tokens_per_request);
         let (out_mdn, out_p95) = dist_mdn_p95(&succ.output_tokens_per_request);
@@ -687,11 +724,7 @@ fn avg_tokens(tokens: u64, requests: u64) -> Option<f64> {
     }
 }
 
-fn print_latency(
-    out: &mut impl Write,
-    report: &GenerativeBenchmarksReport,
-    color: bool,
-) -> io::Result<()> {
+fn print_latency(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
         vec!["Request Latency", "Sec", "Mdn"],
@@ -706,7 +739,7 @@ fn print_latency(
         vec!["", "", "p95"],
     ];
     let mut rows = Vec::new();
-    for bench in &report.benchmarks {
+    for bench in benches {
         let s = &bench.metrics.successful;
         rows.push(vec![
             strategy_label(bench),
@@ -731,11 +764,7 @@ fn print_latency(
     )
 }
 
-fn print_throughput(
-    out: &mut impl Write,
-    report: &GenerativeBenchmarksReport,
-    color: bool,
-) -> io::Result<()> {
+fn print_throughput(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
         vec!["Requests", "Per Sec", "Mean"],
@@ -744,7 +773,7 @@ fn print_throughput(
         vec!["Total Tokens", "Per Sec", "Mean"],
     ];
     let mut rows = Vec::new();
-    for bench in &report.benchmarks {
+    for bench in benches {
         let m: &GenerativeMetrics = &bench.metrics;
         let total_tps = if m.tokens_per_second > 0.0 {
             m.tokens_per_second

@@ -13,20 +13,32 @@
         "target": "http://localhost:8000",
         "model": "demo",
         "request_format": "/v1/chat/completions",
-        "validate_backend": false
+        "validate_backend": false,
+        "timeout_connect": 5.0
       },
-      "profile": { "kind": "synchronous" },
+      "profile": { "kind": "synchronous", "rampup_duration": 0.0 },
       "data": [
         { "kind": "synthetic_text", "prompt_tokens": 8, "output_tokens": 4 }
       ],
-      "outputs": [{ "kind": "console" }]
-    }
+      "outputs": [{ "kind": "console" }],
+      "seed": { "kind": "static", "value": 42 }
+    },
+    "benchmarks": [null]
   },
   "benchmarks": [
     {
-      "run_id": "py",
-      "run_index": 0,
-      "strategy": { "kind": "synchronous", "streams": 1 },
+      "type_": "generative_benchmark",
+      "config": {
+        "id_": "bench",
+        "run_id": "py",
+        "run_index": 0,
+        "strategy": { "type_": "synchronous" },
+        "constraints": {},
+        "profile": { "kind": "synchronous", "rampup_duration": 0.0 },
+        "requests": {"data": []},
+        "backend": { "kind": "openai_http" },
+        "environment": {}
+      },
       "requests": {
         "successful": [
           {
@@ -48,10 +60,6 @@
         "errored": [],
         "incomplete": [],
         "total": null
-      },
-      "metrics": {
-        "requests_per_second": 1.0,
-        "duration_seconds": 1.0
       }
     }
   ]

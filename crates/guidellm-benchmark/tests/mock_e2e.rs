@@ -101,7 +101,7 @@ async fn run(
     })
     .unwrap();
 
-    let BackendArgs::OpenaiHttp(args) = scenario.spec.backend.clone();
+    let BackendArgs::OpenaiHttp(args) = scenario.spec.backend.known.clone();
     let mut backend = OpenaiHttpBackend::new(args);
     backend.process_startup().await.unwrap();
 

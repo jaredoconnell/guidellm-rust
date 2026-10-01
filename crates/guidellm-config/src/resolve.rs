@@ -131,6 +131,11 @@ pub struct RunSpec {
     pub data: Vec<String>,
     pub data_column_mapper: Option<String>,
     pub data_loader: Option<String>,
+    pub data_preprocessors: Vec<String>,
+    pub data_finalizer: Option<String>,
+    pub metrics: Option<String>,
+    pub seed: Option<String>,
+    pub labels: Vec<String>,
     pub outputs: Vec<String>,
     /// `--override KEY VALUES` pairs.
     pub overrides: Vec<(String, String)>,
@@ -179,12 +184,38 @@ pub fn build_run_scenario(spec: &RunSpec) -> Result<BenchmarkScenario, ScenarioE
     if let Some(raw) = &spec.data_loader {
         insert_registry::<DataLoaderArgs>(&mut fields, "data_loader", "--data-loader", raw)?;
     }
+    if !spec.data_preprocessors.is_empty() {
+        let (k, v) = cli_field_list("data_preprocessors", &spec.data_preprocessors)?;
+        fields.insert(k, v);
+    }
+    if let Some(raw) = &spec.data_finalizer {
+        let (k, v) = cli_field("data_finalizer", raw)?;
+        fields.insert(k, v);
+    }
+    if let Some(raw) = &spec.metrics {
+        let (k, v) = cli_field("metrics", raw)?;
+        fields.insert(k, v);
+    }
+    if let Some(raw) = &spec.seed {
+        let (k, v) = cli_field("seed", raw)?;
+        fields.insert(k, v);
+    }
+    let mut labels = serde_json::Map::new();
+    for raw in &spec.labels {
+        let (key, value) = raw
+            .split_once('=')
+            .ok_or_else(|| ScenarioError::Parse(format!("--label expects key=value, got {raw}")))?;
+        labels.insert(key.to_string(), Value::String(value.to_string()));
+    }
     if !spec.outputs.is_empty() {
         insert_registry_list::<OutputArgs>(&mut fields, "outputs", "--output", &spec.outputs)?;
     } else if spec.config.is_none() {
         fields.insert(
             "outputs".into(),
-            Value::Array(vec![json!({"kind": "console"}), json!({"kind": "json"})]),
+            Value::Array(vec![
+                json!({"kind": "json", "path": "benchmarks.json"}),
+                json!({"kind": "csv", "path": "benchmarks.csv"}),
+            ]),
         );
     }
 
@@ -202,14 +233,20 @@ pub fn build_run_scenario(spec: &RunSpec) -> Result<BenchmarkScenario, ScenarioE
             ));
         }
         if !fields.contains_key("profile") {
-            fields.insert("profile".into(), json!({"kind": "synchronous"}));
+            return Err(ScenarioError::Parse(
+                "--profile is required (or provide --config)".into(),
+            ));
         }
         if !fields.contains_key("tokenizer") {
             fields.insert("tokenizer".into(), json!({"kind": "huggingface_auto"}));
         }
     }
 
-    BenchmarkScenario::merge_cli(spec.config.clone(), fields, override_maps)
+    let mut scenario = BenchmarkScenario::merge_cli(spec.config.clone(), fields, override_maps)?;
+    if !labels.is_empty() {
+        scenario.metadata.labels = labels;
+    }
+    Ok(scenario)
 }
 
 #[cfg(test)]

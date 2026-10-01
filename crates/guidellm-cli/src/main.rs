@@ -74,7 +74,27 @@ struct RunArgs {
     #[arg(long = "data-loader")]
     data_loader: Option<String>,
 
-    /// Output formats (repeatable; `kind=console|json|yaml|html`). Default: console + json.
+    /// Preprocessor applied to each dataset row (repeatable).
+    #[arg(long = "data-preprocessor")]
+    data_preprocessors: Vec<String>,
+
+    /// Finalizer that turns samples into requests.
+    #[arg(long = "data-finalizer")]
+    data_finalizer: Option<String>,
+
+    /// Metrics configuration (`kind=generative,...`).
+    #[arg(long)]
+    metrics: Option<String>,
+
+    /// Random seed (`kind=static,value=42`).
+    #[arg(long)]
+    seed: Option<String>,
+
+    /// Metadata label `key=value` (repeatable).
+    #[arg(long = "label", short = 'l')]
+    labels: Vec<String>,
+
+    /// Output formats (repeatable; `kind=console|json|yaml|html|csv`). Default: json + csv.
     #[arg(long = "output")]
     outputs: Vec<String>,
 
@@ -431,6 +451,11 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
         data: args.data,
         data_column_mapper: args.data_column_mapper,
         data_loader: args.data_loader,
+        data_preprocessors: args.data_preprocessors,
+        data_finalizer: args.data_finalizer,
+        metrics: args.metrics,
+        seed: args.seed,
+        labels: args.labels,
         outputs: args.outputs,
         overrides,
     }) {
@@ -460,7 +485,18 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
 async fn export(args: ExportArgs) -> Result<()> {
     let outputs = if args.outputs.is_empty() {
         // Default export to console so Python/Rust reports can be compared visually.
-        vec![OutputArgs::Console]
+        vec![
+            OutputArgs::Console,
+            OutputArgs::Json {
+                path: "benchmarks.json".into(),
+            },
+            OutputArgs::Html {
+                path: "benchmarks.html".into(),
+            },
+            OutputArgs::Csv {
+                path: "benchmarks.csv".into(),
+            },
+        ]
     } else {
         let (_k, v) = cli_field_list("outputs", &args.outputs)?;
         if let Some(items) = v.as_array() {

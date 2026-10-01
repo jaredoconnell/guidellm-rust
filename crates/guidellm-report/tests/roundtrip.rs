@@ -1,29 +1,28 @@
 //! Report JSON/YAML round-trip shared by run and export.
 
 use guidellm_config::{
-    BackendArgs, BenchmarkArgs, BenchmarkScenario, DataArgs, OpenaiHttpBackendArgs, OutputArgs,
-    ProfileArgs, SyntheticTextDataArgs, TokenizerArgs,
+    BackendArgs, BenchmarkArgs, BenchmarkScenario, DataArgs, Lenient, LenientList,
+    OpenaiHttpBackendArgs, OutputArgs, ProfileArgs, SyntheticTextDataArgs, TokenizerArgs,
 };
-use guidellm_report::{GenerativeBenchmark, GenerativeBenchmarksReport};
-use guidellm_schemas::GenerativeMetrics;
+use guidellm_report::{BenchmarkConfig, GenerativeBenchmark, GenerativeBenchmarksReport};
 fn sample_scenario() -> BenchmarkScenario {
     BenchmarkScenario::from_spec(BenchmarkArgs {
-        backend: BackendArgs::OpenaiHttp(OpenaiHttpBackendArgs {
+        backend: Lenient::known(BackendArgs::OpenaiHttp(OpenaiHttpBackendArgs {
             target: "http://localhost:8000".into(),
             model: "test".into(),
             validate_backend: false,
             ..Default::default()
-        }),
-        profile: ProfileArgs::Synchronous {
+        })),
+        profile: Lenient::known(ProfileArgs::Synchronous {
             warmup: Default::default(),
             cooldown: Default::default(),
             rampup_duration: None,
-        },
-        constraints: vec![],
-        tokenizer: TokenizerArgs::HuggingfaceAuto {
+        }),
+        constraints: LenientList::known(vec![]),
+        tokenizer: Lenient::known(TokenizerArgs::HuggingfaceAuto {
             model: "test".into(),
-        },
-        data: vec![DataArgs::SyntheticText(SyntheticTextDataArgs {
+        }),
+        data: LenientList::known(vec![DataArgs::SyntheticText(SyntheticTextDataArgs {
             prompt_tokens: 8,
             prompt_tokens_stdev: None,
             prompt_tokens_min: None,
@@ -53,12 +52,14 @@ fn sample_scenario() -> BenchmarkScenario {
             tool_response_tokens_stdev: None,
             tool_response_tokens_min: None,
             tool_response_tokens_max: None,
-        })],
-        outputs: vec![OutputArgs::Json {
+        })]),
+        outputs: LenientList::known(vec![OutputArgs::Json {
             path: "benchmarks.json".into(),
-        }],
+        }]),
         data_column_mapper: None,
         data_loader: None,
+        data_preprocessors: vec![],
+        data_finalizer: None,
         metrics: Default::default(),
         seed: 42,
     })
@@ -69,37 +70,116 @@ fn sample_scenario() -> BenchmarkScenario {
 /// ## WRITTEN BY AI ##
 #[test]
 fn json_yaml_roundtrip() {
+    let json_path = write_sample();
+    let yaml_path = json_path.with_file_name("benchmarks.yaml");
+    check_roundtrip(&json_path, &yaml_path);
+}
+
+fn write_sample() -> std::path::PathBuf {
     let mut report = GenerativeBenchmarksReport::new(sample_scenario());
     report.benchmarks.push(GenerativeBenchmark {
-        run_id: "abc".into(),
-        run_index: 0,
-        strategy: serde_json::json!({"kind":"synchronous","streams":1}),
-        start_time: None,
-        end_time: None,
-        duration: None,
-        warmup_duration: None,
-        cooldown_duration: None,
-        requests: Default::default(),
-        scheduler_metrics: Default::default(),
-        metrics: GenerativeMetrics {
-            requests_per_second: 1.5,
-            ..Default::default()
+        type_: "generative_benchmark".into(),
+        config: BenchmarkConfig {
+            id_: "id".into(),
+            run_id: "abc".into(),
+            run_index: 0,
+            strategy: serde_json::json!({"type_": "synchronous"}),
+            constraints: serde_json::json!({}),
+            sample_size: None,
+            warmup: Default::default(),
+            cooldown: Default::default(),
+            prefer_response_metrics: true,
+            slo: None,
+            confidence: Some(0.95),
+            profile: serde_json::json!({"kind": "synchronous", "rampup_duration": 0.0}),
+            requests: serde_json::json!({"data": []}),
+            backend: serde_json::json!({"kind": "openai_http"}),
+            environment: serde_json::json!({}),
         },
+        scheduler_state: Default::default(),
+        scheduler_metrics: Default::default(),
+        metrics: Default::default(),
+        requests: Default::default(),
+        start_time: 0.0,
+        end_time: 0.0,
+        duration: 0.0,
+        warmup_duration: 0.0,
+        cooldown_duration: 0.0,
     });
 
     let dir = std::env::temp_dir().join("guidellm_report_test");
     let _ = std::fs::create_dir_all(&dir);
     let json_path = dir.join("benchmarks.json");
-    let yaml_path = dir.join("benchmarks.yaml");
 
     report.save_file(&json_path, Some("json")).unwrap();
-    let loaded = GenerativeBenchmarksReport::load_file(&json_path, Some("json")).unwrap();
+    json_path
+}
+
+fn check_roundtrip(json_path: &std::path::Path, yaml_path: &std::path::Path) {
+    let raw =
+        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(json_path).unwrap())
+            .unwrap();
+    assert_eq!(raw["metadata"]["version"], 2);
+    assert_eq!(raw["config"]["spec"]["seed"]["kind"], "static");
+    assert_eq!(raw["config"]["spec"]["seed"]["value"], 42);
+    assert_eq!(raw["benchmarks"][0]["type_"], "generative_benchmark");
+    assert_eq!(
+        raw["benchmarks"][0]["config"]["strategy"]["type_"],
+        "synchronous"
+    );
+    assert!(
+        raw["benchmarks"][0]["metrics"]["request_latency"]["successful"]["percentiles"]["p50"]
+            .is_number()
+    );
+    assert!(raw["benchmarks"][0]["requests"]["total"].is_null());
+    assert_eq!(
+        raw["config"]["spec"]["profile"]["rampup_duration"],
+        serde_json::json!(0.0)
+    );
+
+    let loaded = GenerativeBenchmarksReport::load_file(json_path, Some("json")).unwrap();
     assert_eq!(loaded.metadata.version, 2);
     assert_eq!(loaded.benchmarks.len(), 1);
-    assert_eq!(loaded.benchmarks[0].metrics.requests_per_second, 1.5);
+    assert_eq!(loaded.benchmarks[0].type_, "generative_benchmark");
+    assert_eq!(loaded.config.spec.seed, 42);
 
-    loaded.save_file(&yaml_path, Some("yaml")).unwrap();
-    let loaded_yaml = GenerativeBenchmarksReport::load_file(&yaml_path, Some("yaml")).unwrap();
-    assert_eq!(loaded_yaml.benchmarks[0].run_id, "abc");
+    loaded.save_file(yaml_path, Some("yaml")).unwrap();
+    let loaded_yaml = GenerativeBenchmarksReport::load_file(yaml_path, Some("yaml")).unwrap();
+    assert_eq!(loaded_yaml.benchmarks[0].config.run_id, "abc");
     assert_eq!(loaded_yaml.metadata.python_version, "rust");
+}
+
+/// Rust JSON passes Python `model_validate`, and the Python dump loads here.
+///
+/// Skipped when the sibling checkout is not importable.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn python_model_validate_and_rust_load() {
+    let py =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../guidellm/.venv/bin/python");
+    if !py.is_file() {
+        return;
+    }
+    let json_path = write_sample();
+    let dumped = json_path.with_file_name("python_dump.json");
+    let script = r#"
+import json, sys
+from guidellm.benchmark.schemas.report import GenerativeBenchmarksReport
+report = GenerativeBenchmarksReport.model_validate_json(open(sys.argv[1]).read())
+json.dump(report.model_dump(mode="json"), open(sys.argv[2], "w"))
+"#;
+    let status = std::process::Command::new(&py)
+        .args([
+            "-c",
+            script,
+            json_path.to_str().unwrap(),
+            dumped.to_str().unwrap(),
+        ])
+        .status()
+        .expect("python");
+    assert!(status.success(), "Python model_validate failed");
+    let loaded = GenerativeBenchmarksReport::load_file(&dumped, Some("json")).unwrap();
+    assert_eq!(loaded.benchmarks[0].type_, "generative_benchmark");
+    assert_eq!(loaded.config.spec.seed, 42);
 }

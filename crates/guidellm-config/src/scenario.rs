@@ -29,11 +29,19 @@ pub struct BenchmarkMetadata {
     pub labels: Map<String, Value>,
 }
 
+fn default_benchmarks() -> Vec<Value> {
+    vec![Value::Null]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkScenario {
     #[serde(default)]
     pub metadata: BenchmarkMetadata,
     pub spec: BenchmarkArgs,
+    /// Per-strategy override dicts. `[null]` means one run of `spec` unchanged.
+    /// Kept after merging so a saved report still reloads in Python.
+    #[serde(default = "default_benchmarks")]
+    pub benchmarks: Vec<Value>,
 }
 
 impl BenchmarkScenario {
@@ -41,6 +49,7 @@ impl BenchmarkScenario {
         Self {
             metadata: BenchmarkMetadata::default(),
             spec,
+            benchmarks: default_benchmarks(),
         }
     }
 
@@ -90,14 +99,17 @@ impl BenchmarkScenario {
 
         if override_maps.is_empty() {
             normalize_keys(&mut root);
-            let scenario: BenchmarkScenario =
+            let mut scenario: BenchmarkScenario =
                 serde_json::from_value(root).map_err(|e| ScenarioError::Parse(e.to_string()))?;
+            if scenario.benchmarks.is_empty() {
+                scenario.benchmarks = default_benchmarks();
+            }
             scenario.spec.validate().map_err(ScenarioError::Parse)?;
             return Ok(scenario);
         }
 
         let mut benchmarks = Vec::new();
-        for ov in override_maps {
+        for ov in &override_maps {
             let mut copy = root.clone();
             let spec = copy
                 .as_object_mut()
@@ -106,7 +118,7 @@ impl BenchmarkScenario {
                 .unwrap()
                 .as_object_mut()
                 .unwrap();
-            apply_override_map(spec, &ov)?;
+            apply_override_map(spec, ov)?;
             normalize_keys(&mut copy);
             let scenario: BenchmarkScenario =
                 serde_json::from_value(copy).map_err(|e| ScenarioError::Parse(e.to_string()))?;
@@ -114,7 +126,21 @@ impl BenchmarkScenario {
         }
         let merged = resolve_to_single_benchmark(benchmarks)?;
         merged.validate().map_err(ScenarioError::Parse)?;
-        Ok(BenchmarkScenario::from_spec(merged))
+        let mut scenario = BenchmarkScenario::from_spec(merged);
+        scenario.benchmarks = override_maps
+            .into_iter()
+            .map(|map| {
+                if map.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Object(map)
+                }
+            })
+            .collect();
+        if scenario.benchmarks.is_empty() {
+            scenario.benchmarks = default_benchmarks();
+        }
+        Ok(scenario)
     }
 }
 

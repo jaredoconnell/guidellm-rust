@@ -59,6 +59,20 @@ fn load_spec(dir: &Path) -> RunSpec {
             .get("data_loader")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
+        data_preprocessors: strings("data_preprocessors"),
+        data_finalizer: input
+            .get("data_finalizer")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        metrics: input
+            .get("metrics")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        seed: input
+            .get("seed")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        labels: strings("labels"),
         outputs: strings("outputs"),
         overrides,
     }
@@ -121,7 +135,7 @@ fn unsupported_docs_examples_error() {
             dir.display()
         );
     }
-    assert!(saw >= 4, "expected unsupported feature exemplars");
+    assert!(saw >= 3, "expected unsupported feature exemplars");
 }
 
 /// Scenario files accept kebab-case keys.

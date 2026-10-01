@@ -1,6 +1,0 @@
-{
-  "backend": "kind=openai_http,target=http://localhost:8000",
-  "profile": "kind=synchronous",
-  "data": ["kind=synthetic_text,prompt_tokens=8"],
-  "outputs": ["kind=csv"]
-}
