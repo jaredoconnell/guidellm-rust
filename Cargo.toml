@@ -52,7 +52,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 indicatif = "0.17"
-arrow = { version = "56", default-features = false }
+arrow = { version = "56", default-features = false, features = ["ipc"] }
+csv = "1"
+tar = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
 arrow-json = "56"
 parquet = { version = "56", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "brotli"] }
 async-trait = "0.1"

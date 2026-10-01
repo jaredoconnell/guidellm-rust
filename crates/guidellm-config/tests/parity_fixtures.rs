@@ -55,6 +55,10 @@ fn load_spec(dir: &Path) -> RunSpec {
             .get("data_column_mapper")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
+        data_loader: input
+            .get("data_loader")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
         outputs: strings("outputs"),
         overrides,
     }

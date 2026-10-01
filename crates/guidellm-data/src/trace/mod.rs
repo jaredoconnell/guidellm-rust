@@ -1,7 +1,7 @@
 //! Trace replay datasets: one timing pipeline, one plugin per format.
 
 mod formats;
-mod load;
+pub(crate) mod load;
 mod prompt;
 mod session;
 

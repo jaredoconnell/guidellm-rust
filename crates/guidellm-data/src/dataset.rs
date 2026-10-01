@@ -1,0 +1,84 @@
+//! Finite datasets: columnar tables and tar samples.
+
+use guidellm_config::{DataArgs, DataColumnMapperArgs, DataLoaderArgs};
+use tracing::debug;
+
+use crate::bind::{
+    apply_samples, column_names, graphs_from_tables, single_turn_graph, FieldBinding, GraphSequence,
+};
+use crate::files::load_columnar_rows;
+use crate::tar_samples::read_tar_prompts;
+use crate::DataError;
+use guidellm_schemas::GenerationRequest;
+
+pub async fn load_finite_dataset(
+    data: &[DataArgs],
+    mapper: Option<&DataColumnMapperArgs>,
+    loader: Option<&DataLoaderArgs>,
+) -> Result<GraphSequence, DataError> {
+    if let Some(DataLoaderArgs::Pytorch {
+        shuffle,
+        num_workers,
+        prefetch_factor,
+        ..
+    }) = loader
+    {
+        if *shuffle || *num_workers != 1 || *prefetch_factor != 4096 {
+            debug!("data_loader shuffle, num_workers, and prefetch_factor are ignored");
+        }
+    }
+    let samples = match loader {
+        Some(DataLoaderArgs::Pytorch { samples, .. }) => *samples,
+        None => -1,
+    };
+    if data.iter().all(DataArgs::is_tar) {
+        if mapper.is_some() {
+            return Err(DataError::Message(
+                "field mapping applies only to columnar datasets".into(),
+            ));
+        }
+        let mut prompts = Vec::new();
+        for source in data {
+            let DataArgs::TarFile(file) = source else {
+                continue;
+            };
+            prompts.extend(read_tar_prompts(file)?);
+        }
+        let mut graphs = Vec::new();
+        for prompt in prompts {
+            let request = text_request(prompt);
+            graphs.push(single_turn_graph(graphs.len(), request)?);
+        }
+        if graphs.is_empty() {
+            return Err(DataError::Message(
+                "tar dataset produced no requests".into(),
+            ));
+        }
+        return apply_samples(graphs, samples);
+    }
+    if !data.iter().all(DataArgs::is_columnar) {
+        return Err(DataError::Message(
+            "field binding is only for columnar datasets".into(),
+        ));
+    }
+    let mut tables = Vec::new();
+    for source in data {
+        let rows = load_columnar_rows(source).await?;
+        let columns = column_names(&rows);
+        let binding =
+            FieldBinding::resolve(&columns, mapper, matches!(source, DataArgs::TextFile(_)))?;
+        tables.push((rows, binding));
+    }
+    let graphs = graphs_from_tables(tables)?;
+    apply_samples(graphs, samples)
+}
+
+fn text_request(prompt: String) -> GenerationRequest {
+    let mut request = GenerationRequest::new(prompt, 0, None);
+    let mut input = guidellm_schemas::UsageMetrics::default();
+    let text = request.text.clone().unwrap_or_default();
+    input.text_characters = Some(text.chars().count() as u64);
+    input.text_words = Some(text.split_whitespace().count() as u64);
+    request.input_metrics = input;
+    request
+}

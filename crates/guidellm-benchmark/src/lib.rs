@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use guidellm_backend::{Backend, OpenaiHttpBackend};
 use guidellm_config::{BackendArgs, BenchmarkScenario, DataArgs, TokenizerArgs};
-use guidellm_data::{load_pooling_graphs, load_trace_graphs, SyntheticTextGenerator};
+use guidellm_data::{
+    load_finite_dataset, load_pooling_graphs, load_trace_graphs, GraphSequence,
+    SyntheticTextGenerator,
+};
 use guidellm_report::{
     load_report_for_export, write_outputs, GenerativeBenchmark, GenerativeBenchmarksReport,
 };
@@ -213,22 +216,35 @@ pub async fn benchmark_with_deps(
             .data
             .first()
             .ok_or_else(|| BenchmarkError::Message("no data configured".into()))?;
-        let trace_graphs = if scenario.spec.data_column_mapper.is_some() {
-            Some(
+        let finite = if matches!(
+            scenario.spec.data_column_mapper,
+            Some(guidellm_config::DataColumnMapperArgs::PoolingColumnMapper)
+        ) {
+            Some(GraphSequence::once(
                 load_pooling_graphs(data)
                     .await
                     .map_err(|e| BenchmarkError::Message(e.to_string()))?,
-            )
-        } else if data_is_trace(data) {
-            Some(
+            ))
+        } else if data.is_trace() {
+            Some(GraphSequence::once(
                 load_trace_graphs(data, tokenizer.as_ref(), scenario.spec.seed)
                     .await
                     .map_err(|e| BenchmarkError::Message(e.to_string()))?,
-            )
-        } else {
+            ))
+        } else if data.is_synthetic() {
             None
+        } else {
+            Some(
+                load_finite_dataset(
+                    &scenario.spec.data,
+                    scenario.spec.data_column_mapper.as_ref(),
+                    scenario.spec.data_loader.as_ref(),
+                )
+                .await
+                .map_err(|e| BenchmarkError::Message(e.to_string()))?,
+            )
         };
-        let mut generator = if trace_graphs.is_none() {
+        let mut generator = if finite.is_none() {
             Some(SyntheticTextGenerator::from_data_args(
                 data,
                 tokenizer.clone(),
@@ -290,10 +306,10 @@ pub async fn benchmark_with_deps(
         // Tokenizer encode loops are CPU-heavy; block_in_place keeps the
         // multi-threaded runtime responsive for HTTP streams.
         let next_graph = {
-            let mut trace_iter = trace_graphs.map(|graphs| graphs.into_iter());
+            let mut finite = finite;
             move || {
-                if let Some(iter) = trace_iter.as_mut() {
-                    iter.next()
+                if let Some(sequence) = finite.as_mut() {
+                    sequence.next_graph()
                 } else {
                     tokio::task::block_in_place(|| {
                         generator.as_mut().and_then(|gen| gen.next_graph().ok())
@@ -434,13 +450,6 @@ fn strategy_label(profile: &guidellm_config::ProfileArgs, index: usize, _seed: u
         .unwrap_or_else(|| "synchronous".into())
 }
 
-fn data_is_trace(data: &DataArgs) -> bool {
-    matches!(
-        data,
-        DataArgs::TraceSynthetic(_) | DataArgs::Mooncake(_) | DataArgs::Weka(_) | DataArgs::Otel(_)
-    )
-}
-
 /// Tightest finite request-count and duration limits for this strategy index.
 fn finite_targets(
     constraints: &[guidellm_config::ConstraintArgs],
@@ -504,8 +513,13 @@ fn strategy_report_value(strategy: &StrategyConfig) -> serde_json::Value {
 pub fn _data_kind(data: &DataArgs) -> &'static str {
     match data {
         DataArgs::SyntheticText(_) => "synthetic_text",
-        DataArgs::JsonFile { .. } => "json_file",
-        DataArgs::ParquetFile { .. } => "parquet_file",
+        DataArgs::JsonFile(_) => "json_file",
+        DataArgs::ParquetFile(_) => "parquet_file",
+        DataArgs::TextFile(_) => "text_file",
+        DataArgs::CsvFile(_) => "csv_file",
+        DataArgs::ArrowFile(_) => "arrow_file",
+        DataArgs::TarFile(_) => "tar_file",
+        DataArgs::DbFile(_) => "db_file",
         DataArgs::HuggingFace { .. } => "huggingface",
         DataArgs::TraceSynthetic(_) => "trace_synthetic",
         DataArgs::Mooncake(_) => "mooncake",

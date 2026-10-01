@@ -1,0 +1,487 @@
+//! Turn columnar rows into single-turn conversation graphs.
+//!
+//! This is a role-to-column map. It is not applied to synthetic, trace, or tar data.
+
+use guidellm_config::DataColumnMapperArgs;
+use guidellm_schemas::{ConversationGraph, ConversationTurnData, GenerationRequest, UsageMetrics};
+use serde_json::{json, Map, Value};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::DataError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FieldBinding {
+    pub prompt: Option<String>,
+    pub prefix: Option<String>,
+    pub messages: Option<String>,
+    pub input_tokens: Option<String>,
+    pub output_tokens: Option<String>,
+    pub tools: Option<String>,
+}
+
+const PROMPT_COLUMNS: &[&str] = &["prompt", "instruction", "question", "input", "text"];
+const PREFIX_COLUMNS: &[&str] = &["system_prompt", "system", "prefix"];
+const MESSAGE_COLUMNS: &[&str] = &["messages", "chat_messages"];
+const INPUT_TOKEN_COLUMNS: &[&str] = &["prompt_tokens_count", "input_tokens_count"];
+const OUTPUT_TOKEN_COLUMNS: &[&str] = &["output_tokens_count", "completion_tokens_count"];
+const TOOL_COLUMNS: &[&str] = &["tools", "functions", "tool_definitions"];
+
+impl FieldBinding {
+    pub(crate) fn resolve(
+        columns: &[String],
+        mapper: Option<&DataColumnMapperArgs>,
+        force_text_prompt: bool,
+    ) -> Result<Self, DataError> {
+        let explicit = explicit_roles(mapper);
+        let mut binding = Self {
+            prompt: pick(columns, &explicit.prompt, PROMPT_COLUMNS)?,
+            prefix: pick(columns, &explicit.prefix, PREFIX_COLUMNS)?,
+            messages: pick(columns, &explicit.messages, MESSAGE_COLUMNS)?,
+            input_tokens: pick(columns, &explicit.input_tokens, INPUT_TOKEN_COLUMNS)?,
+            output_tokens: pick(columns, &explicit.output_tokens, OUTPUT_TOKEN_COLUMNS)?,
+            tools: pick(columns, &explicit.tools, TOOL_COLUMNS)?,
+        };
+        if force_text_prompt && explicit.prompt.is_empty() {
+            binding.prompt = Some("text".into());
+        }
+        if binding.prompt.is_none() && binding.messages.is_none() {
+            return Err(DataError::Message(format!(
+                "no prompt or messages column in [{}]",
+                columns.join(", ")
+            )));
+        }
+        Ok(binding)
+    }
+}
+
+struct ExplicitRoles {
+    prompt: Vec<String>,
+    prefix: Vec<String>,
+    messages: Vec<String>,
+    input_tokens: Vec<String>,
+    output_tokens: Vec<String>,
+    tools: Vec<String>,
+}
+
+fn explicit_roles(mapper: Option<&DataColumnMapperArgs>) -> ExplicitRoles {
+    let Some(DataColumnMapperArgs::Generative {
+        column_mappings: Some(mappings),
+    }) = mapper
+    else {
+        return ExplicitRoles {
+            prompt: Vec::new(),
+            prefix: Vec::new(),
+            messages: Vec::new(),
+            input_tokens: Vec::new(),
+            output_tokens: Vec::new(),
+            tools: Vec::new(),
+        };
+    };
+    ExplicitRoles {
+        prompt: mapping_names(mappings, "text_column"),
+        prefix: mapping_names(mappings, "prefix_column"),
+        messages: mapping_names(mappings, "raw_messages_column"),
+        input_tokens: mapping_names(mappings, "prompt_tokens_count_column"),
+        output_tokens: mapping_names(mappings, "output_tokens_count_column"),
+        tools: mapping_names(mappings, "tools_column"),
+    }
+}
+
+fn mapping_names(mappings: &Map<String, Value>, role: &str) -> Vec<String> {
+    let Some(value) = mappings.get(role) else {
+        return Vec::new();
+    };
+    if let Some(name) = value.as_str() {
+        return vec![name.to_string()];
+    }
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pick(
+    columns: &[String],
+    explicit: &[String],
+    defaults: &[&str],
+) -> Result<Option<String>, DataError> {
+    if !explicit.is_empty() {
+        if let Some(name) = explicit
+            .iter()
+            .find(|name| columns.iter().any(|column| column == *name))
+        {
+            return Ok(Some(name.clone()));
+        }
+        return Err(DataError::Message(format!(
+            "column '{}' was not found in [{}]",
+            explicit.join(", "),
+            columns.join(", ")
+        )));
+    }
+    Ok(defaults
+        .iter()
+        .find_map(|candidate| columns.iter().find(|column| column.as_str() == *candidate))
+        .cloned())
+}
+
+pub(crate) fn column_names(rows: &[Map<String, Value>]) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(row) = rows.first() {
+        names.extend(row.keys().cloned());
+    }
+    names
+}
+
+struct PartialRequest {
+    text: Option<String>,
+    prefix: Option<String>,
+    messages: Option<Vec<Value>>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    tools: Option<Vec<Value>>,
+}
+
+pub(crate) fn graphs_from_tables(
+    tables: Vec<(Vec<Map<String, Value>>, FieldBinding)>,
+) -> Result<Vec<ConversationGraph>, DataError> {
+    if tables.is_empty() {
+        return Err(DataError::Message("no columnar datasets".into()));
+    }
+    if tables.iter().any(|(rows, _)| rows.is_empty()) {
+        return Err(DataError::Message(
+            "columnar dataset produced no rows".into(),
+        ));
+    }
+    let count = tables.iter().map(|(rows, _)| rows.len()).min().unwrap_or(0);
+    let mut graphs = Vec::new();
+    let mut skipped = 0u64;
+    for index in 0..count {
+        let mut parts = Vec::new();
+        let mut row_error = None;
+        for (rows, binding) in &tables {
+            match partial_from_row(&rows[index], binding) {
+                Ok(partial) => parts.push(partial),
+                Err(err) => {
+                    row_error = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = row_error {
+            skipped += 1;
+            warn!(row = index, error = %err, "skipping data row");
+            continue;
+        }
+        match merge_partials(parts) {
+            Some(request) => graphs.push(single_turn_graph(graphs.len(), request)?),
+            None => {
+                skipped += 1;
+            }
+        }
+    }
+    if graphs.is_empty() {
+        return Err(DataError::Message(format!(
+            "dataset produced no requests ({skipped} rows skipped)"
+        )));
+    }
+    Ok(graphs)
+}
+
+fn partial_from_row(
+    row: &Map<String, Value>,
+    binding: &FieldBinding,
+) -> Result<PartialRequest, DataError> {
+    let prompt = binding.prompt.as_deref().and_then(|name| row.get(name));
+    let (text, prompt_messages) = match prompt {
+        Some(value) if value.is_null() || value.as_str().is_some_and(|text| text.is_empty()) => {
+            (None, None)
+        }
+        Some(value) => match message_list(value) {
+            Some(messages) => (None, Some(messages)),
+            None => (Some(string_value(value)?), None),
+        },
+        None => (None, None),
+    };
+    let messages = match (
+        prompt_messages,
+        binding.messages.as_deref().and_then(|name| row.get(name)),
+    ) {
+        (Some(messages), _) => Some(messages),
+        (None, Some(value)) if !value.is_null() => Some(message_list(value).ok_or_else(|| {
+            DataError::Message("messages column is not a list of message objects".into())
+        })?),
+        _ => None,
+    };
+    let prefix = match binding.prefix.as_deref().and_then(|name| row.get(name)) {
+        Some(value) if !value.is_null() => Some(string_value(value)?),
+        _ => None,
+    };
+    Ok(PartialRequest {
+        text,
+        prefix,
+        messages,
+        input_tokens: optional_u64(row, binding.input_tokens.as_deref())?,
+        output_tokens: optional_u64(row, binding.output_tokens.as_deref())?,
+        tools: optional_tools(row, binding.tools.as_deref())?,
+    })
+}
+
+fn merge_partials(parts: Vec<PartialRequest>) -> Option<GenerationRequest> {
+    let mut text = None;
+    let mut prefix = None;
+    let mut messages = None;
+    let mut input_tokens = None;
+    let mut output_tokens = None;
+    let mut tools = None;
+    for part in parts {
+        if text.is_none() {
+            text = part.text;
+        }
+        if prefix.is_none() {
+            prefix = part.prefix;
+        }
+        if messages.is_none() {
+            messages = part.messages;
+        }
+        if input_tokens.is_none() {
+            input_tokens = part.input_tokens;
+        }
+        if output_tokens.is_none() {
+            output_tokens = part.output_tokens;
+        }
+        if tools.is_none() {
+            tools = part.tools;
+        }
+    }
+    let text_empty = text.as_deref().is_none_or(str::is_empty);
+    if text_empty && messages.is_none() {
+        return None;
+    }
+    let mut input = UsageMetrics::default();
+    add_text_metrics(&mut input, prefix.as_deref().unwrap_or(""));
+    add_text_metrics(&mut input, text.as_deref().unwrap_or(""));
+    if let Some(tokens) = input_tokens {
+        input.text_tokens = Some(tokens);
+        input.total_tokens = Some(tokens);
+    }
+    let mut request = GenerationRequest::new(text.clone().unwrap_or_default(), 0, output_tokens);
+    if text_empty {
+        request.text = None;
+    } else {
+        request.text = text;
+    }
+    request.prefix = prefix.filter(|value| !value.is_empty());
+    request.messages = messages;
+    request.input_metrics = input;
+    request.tools = tools;
+    Some(request)
+}
+
+fn add_text_metrics(metrics: &mut UsageMetrics, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    metrics.text_characters =
+        Some(metrics.text_characters.unwrap_or(0) + text.chars().count() as u64);
+    metrics.text_words =
+        Some(metrics.text_words.unwrap_or(0) + text.split_whitespace().count() as u64);
+}
+
+fn string_value(value: &Value) -> Result<String, DataError> {
+    match value {
+        Value::String(text) => Ok(text.clone()),
+        Value::Number(number) => Ok(number.to_string()),
+        Value::Bool(flag) => Ok(flag.to_string()),
+        _ => Err(DataError::Message(
+            "prompt column must be a string or a message list".into(),
+        )),
+    }
+}
+
+fn optional_u64(row: &Map<String, Value>, column: Option<&str>) -> Result<Option<u64>, DataError> {
+    let Some(name) = column else {
+        return Ok(None);
+    };
+    let Some(value) = row.get(name) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    if let Some(number) = value.as_u64() {
+        return Ok(Some(number));
+    }
+    if let Some(number) = value.as_i64() {
+        if number < 0 {
+            return Err(DataError::Message(format!(
+                "column '{name}' token count is negative"
+            )));
+        }
+        return Ok(Some(number as u64));
+    }
+    if let Some(number) = value.as_f64() {
+        if number >= 0.0 && number.fract() == 0.0 {
+            return Ok(Some(number as u64));
+        }
+    }
+    if let Some(text) = value.as_str() {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        return text.parse::<u64>().map(Some).map_err(|_| {
+            DataError::Message(format!("column '{name}' is not an integer token count"))
+        });
+    }
+    Err(DataError::Message(format!(
+        "column '{name}' is not an integer token count"
+    )))
+}
+
+fn optional_tools(
+    row: &Map<String, Value>,
+    column: Option<&str>,
+) -> Result<Option<Vec<Value>>, DataError> {
+    let Some(name) = column else {
+        return Ok(None);
+    };
+    let Some(value) = row.get(name) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let parsed = if let Some(text) = value.as_str() {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str::<Value>(text)
+            .map_err(|e| DataError::Message(format!("column '{name}' is not JSON tools: {e}")))?
+    } else {
+        value.clone()
+    };
+    match parsed {
+        Value::Array(items) => Ok(Some(items)),
+        Value::Object(_) => Ok(Some(vec![parsed])),
+        _ => Err(DataError::Message(format!(
+            "column '{name}' tools value must be a JSON array or object"
+        ))),
+    }
+}
+
+fn message_list(value: &Value) -> Option<Vec<Value>> {
+    let items = value.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut messages = Vec::with_capacity(items.len());
+    for item in items {
+        let object = item.as_object()?;
+        if object.contains_key("role") && object.contains_key("content") {
+            messages.push(json!({
+                "role": object.get("role").cloned().unwrap_or(Value::Null),
+                "content": object.get("content").cloned().unwrap_or(Value::Null),
+            }));
+        } else if object.contains_key("from") && object.contains_key("value") {
+            let role = match object.get("from").and_then(Value::as_str)? {
+                "human" | "user" => "user",
+                "gpt" | "assistant" => "assistant",
+                "system" => "system",
+                other => other,
+            };
+            messages.push(json!({
+                "role": role,
+                "content": object.get("value").cloned().unwrap_or(Value::Null),
+            }));
+        } else {
+            return None;
+        }
+    }
+    Some(messages)
+}
+
+pub(crate) fn single_turn_graph(
+    index: usize,
+    request: GenerationRequest,
+) -> Result<ConversationGraph, DataError> {
+    let turn = ConversationTurnData {
+        node_id: format!("turn_{index}"),
+        agent_id: "default".into(),
+        parents: Vec::new(),
+        columns: Map::new(),
+        settings: None,
+    };
+    ConversationGraph::from_turns(
+        Some(format!("row-{index}-{}", Uuid::new_v4())),
+        vec![(turn, request)],
+    )
+    .map_err(Into::into)
+}
+
+/// Finite dataset cursor. `cycle` repeats `graphs` forever.
+#[derive(Debug)]
+pub struct GraphSequence {
+    graphs: Vec<ConversationGraph>,
+    index: usize,
+    cycle: bool,
+}
+
+impl GraphSequence {
+    pub fn once(graphs: Vec<ConversationGraph>) -> Self {
+        Self {
+            graphs,
+            index: 0,
+            cycle: false,
+        }
+    }
+
+    pub fn cycling(graphs: Vec<ConversationGraph>) -> Self {
+        Self {
+            graphs,
+            index: 0,
+            cycle: true,
+        }
+    }
+
+    pub fn next_graph(&mut self) -> Option<ConversationGraph> {
+        if self.graphs.is_empty() {
+            return None;
+        }
+        if self.cycle {
+            let graph = self.graphs[self.index % self.graphs.len()].clone();
+            self.index += 1;
+            Some(graph)
+        } else if self.index < self.graphs.len() {
+            let graph = self.graphs[self.index].clone();
+            self.index += 1;
+            Some(graph)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn apply_samples(
+    mut graphs: Vec<ConversationGraph>,
+    samples: i64,
+) -> Result<GraphSequence, DataError> {
+    if samples > 0 {
+        let samples = samples as usize;
+        if graphs.len() < samples {
+            return Err(DataError::Message(format!(
+                "requested {samples} samples, but only {} available",
+                graphs.len()
+            )));
+        }
+        graphs.truncate(samples);
+        Ok(GraphSequence::cycling(graphs))
+    } else {
+        Ok(GraphSequence::once(graphs))
+    }
+}

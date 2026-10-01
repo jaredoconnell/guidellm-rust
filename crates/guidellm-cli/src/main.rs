@@ -66,9 +66,13 @@ struct RunArgs {
     #[arg(long = "data")]
     data: Vec<String>,
 
-    /// Map file-dataset columns (`kind=pooling_column_mapper`).
+    /// Column selection for a columnar dataset, or `kind=pooling_column_mapper`.
     #[arg(long = "data-column-mapper")]
     data_column_mapper: Option<String>,
+
+    /// Dataset iteration (`kind=pytorch,samples=-1`). Workers and shuffle are ignored.
+    #[arg(long = "data-loader")]
+    data_loader: Option<String>,
 
     /// Output formats (repeatable; `kind=console|json|yaml|html`). Default: console + json.
     #[arg(long = "output")]
@@ -426,6 +430,7 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
         constraints: args.constraints,
         data: args.data,
         data_column_mapper: args.data_column_mapper,
+        data_loader: args.data_loader,
         outputs: args.outputs,
         overrides,
     }) {

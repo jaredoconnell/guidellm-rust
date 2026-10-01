@@ -810,21 +810,48 @@ fn default_worker() -> String {
     "worker".into()
 }
 
+/// Local file shared by columnar loaders and trace sources.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileDataArgs {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub load_kwargs: serde_json::Map<String, Value>,
+}
+
+/// SQL dataset. The URI scheme selects the driver; only `sqlite` is implemented.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbFileDataArgs {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub load_kwargs: serde_json::Map<String, Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DataArgs {
     SyntheticText(SyntheticTextDataArgs),
     /// Local JSON array or JSONL file. Nested `source` for traces.
     #[serde(rename = "json_file")]
-    JsonFile {
-        path: String,
-    },
+    JsonFile(FileDataArgs),
     /// Local Parquet file. Rows become the same JSON objects as JSONL.
     #[serde(rename = "parquet_file")]
-    ParquetFile {
-        path: String,
-    },
-    /// Hugging Face dataset repo. JSON/JSONL snapshots only (no Parquet).
+    ParquetFile(FileDataArgs),
+    /// One row per line of a `.txt` or `.text` file, column `text`.
+    #[serde(rename = "text_file")]
+    TextFile(FileDataArgs),
+    /// Headered CSV table.
+    #[serde(rename = "csv_file")]
+    CsvFile(FileDataArgs),
+    /// Arrow IPC file.
+    #[serde(rename = "arrow_file")]
+    ArrowFile(FileDataArgs),
+    /// WebDataset-style tar of text samples. Not a columnar table.
+    #[serde(rename = "tar_file")]
+    TarFile(FileDataArgs),
+    /// SQL query against a database URI. Runtime supports `sqlite` only.
+    #[serde(rename = "db_file")]
+    DbFile(DbFileDataArgs),
+    /// Hugging Face dataset repo. JSON, JSONL, or Parquet snapshots.
     #[serde(rename = "huggingface", alias = "hf")]
     HuggingFace {
         #[serde(alias = "src", alias = "from", alias = "path", alias = "name")]
@@ -838,6 +865,37 @@ pub enum DataArgs {
     Weka(WekaTraceArgs),
     #[serde(alias = "opentelemetry")]
     Otel(OtelTraceArgs),
+}
+
+impl DataArgs {
+    /// Named-field table. Field binding applies only to these kinds.
+    pub fn is_columnar(&self) -> bool {
+        matches!(
+            self,
+            Self::JsonFile(_)
+                | Self::ParquetFile(_)
+                | Self::TextFile(_)
+                | Self::CsvFile(_)
+                | Self::ArrowFile(_)
+                | Self::DbFile(_)
+                | Self::HuggingFace { .. }
+        )
+    }
+
+    pub fn is_trace(&self) -> bool {
+        matches!(
+            self,
+            Self::TraceSynthetic(_) | Self::Mooncake(_) | Self::Weka(_) | Self::Otel(_)
+        )
+    }
+
+    pub fn is_tar(&self) -> bool {
+        matches!(self, Self::TarFile(_))
+    }
+
+    pub fn is_synthetic(&self) -> bool {
+        matches!(self, Self::SyntheticText(_))
+    }
 }
 
 /// Shared trace timing and column options. Format-specific defaults are applied
@@ -1283,6 +1341,9 @@ pub struct BenchmarkArgs {
     pub outputs: Vec<OutputArgs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_column_mapper: Option<DataColumnMapperArgs>,
+    /// Iteration options. Absent means one pass over a finite dataset (`samples=-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_loader: Option<DataLoaderArgs>,
     #[serde(default)]
     pub metrics: GenerativeMetricsArgs,
     #[serde(default = "default_seed")]
@@ -1301,16 +1362,80 @@ fn default_seed() -> u64 {
     42
 }
 
-/// Column mapping for file datasets. Only the pooling mapper is implemented.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn data_kind_name(data: &DataArgs) -> &'static str {
+    match data {
+        DataArgs::SyntheticText(_) => "synthetic_text",
+        DataArgs::JsonFile(_) => "json_file",
+        DataArgs::ParquetFile(_) => "parquet_file",
+        DataArgs::TextFile(_) => "text_file",
+        DataArgs::CsvFile(_) => "csv_file",
+        DataArgs::ArrowFile(_) => "arrow_file",
+        DataArgs::TarFile(_) => "tar_file",
+        DataArgs::DbFile(_) => "db_file",
+        DataArgs::HuggingFace { .. } => "huggingface",
+        DataArgs::TraceSynthetic(_) => "trace_synthetic",
+        DataArgs::Mooncake(_) => "mooncake",
+        DataArgs::Weka(_) => "weka",
+        DataArgs::Otel(_) => "otel",
+    }
+}
+
+/// Optional column selection. Columnar tables use defaults when this is absent.
+///
+/// `pooling_column_mapper` is a separate embeddings path and is not field binding.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DataColumnMapperArgs {
     /// Map dataset column `prompt` onto the pooling request object.
     #[serde(rename = "pooling_column_mapper")]
     PoolingColumnMapper,
+    /// Explicit role-to-column names for a columnar table.
+    #[serde(rename = "generative_column_mapper")]
+    Generative {
+        /// Python-shaped map. Values are a column name or a list of names.
+        /// Only the first listed name that exists is used for each known role.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        column_mappings: Option<serde_json::Map<String, Value>>,
+    },
+}
+
+/// In-process stand-in for Python's pytorch loader. Workers and shuffle are ignored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DataLoaderArgs {
+    #[serde(rename = "pytorch")]
+    Pytorch {
+        /// `-1` (default) yields one pass. A positive count cycles that many graphs.
+        #[serde(default = "default_loader_samples")]
+        samples: i64,
+        #[serde(default)]
+        shuffle: bool,
+        #[serde(default = "default_num_workers")]
+        num_workers: u32,
+        #[serde(default = "default_prefetch")]
+        prefetch_factor: u32,
+    },
+}
+
+fn default_loader_samples() -> i64 {
+    -1
+}
+fn default_num_workers() -> u32 {
+    1
+}
+fn default_prefetch() -> u32 {
+    4096
 }
 
 impl BenchmarkArgs {
+    /// `samples` from `--data-loader`, or `-1` when the loader is omitted.
+    pub fn data_samples(&self) -> i64 {
+        match &self.data_loader {
+            Some(DataLoaderArgs::Pytorch { samples, .. }) => *samples,
+            None => -1,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.backend.as_openai().server_history
             && self.backend.as_openai().request_format != RequestFormat::Responses
@@ -1320,32 +1445,72 @@ impl BenchmarkArgs {
                 self.backend.as_openai().request_format
             ));
         }
-        if self.data_column_mapper.is_some() {
-            for d in &self.data {
-                match d {
-                    DataArgs::JsonFile { .. }
-                    | DataArgs::ParquetFile { .. }
-                    | DataArgs::HuggingFace { .. } => {}
-                    _ => {
-                        return Err(
-                            "pooling_column_mapper requires json_file, parquet_file, or huggingface data"
-                                .into(),
-                        );
+        match &self.data_column_mapper {
+            Some(DataColumnMapperArgs::PoolingColumnMapper) => {
+                for d in &self.data {
+                    match d {
+                        DataArgs::JsonFile(_)
+                        | DataArgs::ParquetFile(_)
+                        | DataArgs::HuggingFace { .. } => {}
+                        _ => {
+                            return Err(
+                                "pooling_column_mapper requires json_file, parquet_file, or huggingface data"
+                                    .into(),
+                            );
+                        }
                     }
                 }
             }
+            Some(DataColumnMapperArgs::Generative { .. }) => {
+                if self.data.iter().all(|d| !d.is_columnar()) {
+                    return Err(
+                        "field mapping applies only to columnar datasets (csv, json, parquet, arrow, text, sqlite, or huggingface)"
+                            .into(),
+                    );
+                }
+            }
+            None => {}
         }
         if self.data.is_empty() {
             return Err("at least one --data source is required".into());
         }
+        let mut columnar = false;
+        let mut synthetic = false;
+        let mut trace = false;
+        let mut tar = false;
+        for d in &self.data {
+            if d.is_columnar() {
+                columnar = true;
+            } else if d.is_synthetic() {
+                synthetic = true;
+            } else if d.is_trace() {
+                trace = true;
+            } else if d.is_tar() {
+                tar = true;
+            }
+        }
+        let shapes = [columnar, synthetic, trace, tar]
+            .into_iter()
+            .filter(|set| *set)
+            .count();
+        if shapes > 1 {
+            return Err("cannot mix columnar datasets with synthetic, trace, or tar data".into());
+        }
         for d in &self.data {
             match d {
                 DataArgs::SyntheticText(s) => s.validate()?,
-                DataArgs::JsonFile { path } if path.is_empty() => {
-                    return Err("json_file path is required".into());
+                DataArgs::JsonFile(file)
+                | DataArgs::ParquetFile(file)
+                | DataArgs::TextFile(file)
+                | DataArgs::CsvFile(file)
+                | DataArgs::ArrowFile(file)
+                | DataArgs::TarFile(file)
+                    if file.path.is_empty() =>
+                {
+                    return Err(format!("{} path is required", data_kind_name(d)));
                 }
-                DataArgs::ParquetFile { path } if path.is_empty() => {
-                    return Err("parquet_file path is required".into());
+                DataArgs::DbFile(file) if file.uri.is_empty() => {
+                    return Err("db_file uri is required".into());
                 }
                 DataArgs::HuggingFace { source, .. } if source.is_empty() => {
                     return Err("huggingface source is required".into());
@@ -1361,8 +1526,13 @@ impl BenchmarkArgs {
                         return Err("trace time_scale must be > 0 and copy_offset >= 0".into());
                     }
                 }
-                DataArgs::JsonFile { .. }
-                | DataArgs::ParquetFile { .. }
+                DataArgs::JsonFile(_)
+                | DataArgs::ParquetFile(_)
+                | DataArgs::TextFile(_)
+                | DataArgs::CsvFile(_)
+                | DataArgs::ArrowFile(_)
+                | DataArgs::TarFile(_)
+                | DataArgs::DbFile(_)
                 | DataArgs::HuggingFace { .. } => {}
             }
         }

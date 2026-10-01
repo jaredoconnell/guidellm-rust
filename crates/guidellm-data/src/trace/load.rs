@@ -163,8 +163,8 @@ pub async fn load_pooling_graphs(data: &DataArgs) -> Result<Vec<ConversationGrap
 
 async fn load_source(source: &DataArgs) -> Result<Vec<Map<String, Value>>, DataError> {
     match source {
-        DataArgs::JsonFile { path } => read_json_rows(Path::new(path)),
-        DataArgs::ParquetFile { path } => read_parquet_rows(Path::new(path)),
+        DataArgs::JsonFile(file) => read_json_rows(Path::new(&file.path)),
+        DataArgs::ParquetFile(file) => read_parquet_rows(Path::new(&file.path)),
         DataArgs::HuggingFace {
             source,
             load_kwargs,
@@ -175,7 +175,7 @@ async fn load_source(source: &DataArgs) -> Result<Vec<Map<String, Value>>, DataE
     }
 }
 
-fn read_json_rows(path: &Path) -> Result<Vec<Map<String, Value>>, DataError> {
+pub(crate) fn read_json_rows(path: &Path) -> Result<Vec<Map<String, Value>>, DataError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| DataError::Message(format!("read {}: {e}", path.display())))?;
     let trimmed = text.trim();
@@ -217,7 +217,7 @@ fn read_json_rows(path: &Path) -> Result<Vec<Map<String, Value>>, DataError> {
     Ok(rows)
 }
 
-async fn load_hf_rows(
+pub(crate) async fn load_hf_rows(
     repo: &str,
     load_kwargs: &Map<String, Value>,
 ) -> Result<Vec<Map<String, Value>>, DataError> {
@@ -322,7 +322,7 @@ fn snapshot_rank(path: &str) -> u8 {
     }
 }
 
-fn read_parquet_rows(path: &Path) -> Result<Vec<Map<String, Value>>, DataError> {
+pub(crate) fn read_parquet_rows(path: &Path) -> Result<Vec<Map<String, Value>>, DataError> {
     let file = std::fs::File::open(path)
         .map_err(|e| DataError::Message(format!("read {}: {e}", path.display())))?;
     let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
@@ -333,27 +333,38 @@ fn read_parquet_rows(path: &Path) -> Result<Vec<Map<String, Value>>, DataError> 
     for batch in reader {
         let batch =
             batch.map_err(|e| DataError::Message(format!("parquet {}: {e}", path.display())))?;
-        let mut buf = Vec::new();
-        let mut writer = arrow_json::ArrayWriter::new(&mut buf);
-        writer
-            .write(&batch)
-            .map_err(|e| DataError::Message(format!("parquet {}: {e}", path.display())))?;
-        writer
-            .finish()
-            .map_err(|e| DataError::Message(format!("parquet {}: {e}", path.display())))?;
-        let value: Value = serde_json::from_slice(&buf)
-            .map_err(|e| DataError::Message(format!("parquet {}: {e}", path.display())))?;
-        let arr = value.as_array().ok_or_else(|| {
-            DataError::Message(format!("parquet {}: expected a JSON array", path.display()))
-        })?;
-        for item in arr {
-            let obj = item.as_object().cloned().ok_or_else(|| {
-                DataError::Message(format!("parquet {}: rows must be objects", path.display()))
-            })?;
-            rows.push(obj);
-        }
+        rows.extend(rows_from_batch(
+            &batch,
+            &format!("parquet {}", path.display()),
+        )?);
     }
     Ok(rows)
+}
+
+pub(crate) fn rows_from_batch(
+    batch: &arrow::record_batch::RecordBatch,
+    label: &str,
+) -> Result<Vec<Map<String, Value>>, DataError> {
+    let mut buf = Vec::new();
+    let mut writer = arrow_json::ArrayWriter::new(&mut buf);
+    writer
+        .write(batch)
+        .map_err(|e| DataError::Message(format!("{label}: {e}")))?;
+    writer
+        .finish()
+        .map_err(|e| DataError::Message(format!("{label}: {e}")))?;
+    let value: Value =
+        serde_json::from_slice(&buf).map_err(|e| DataError::Message(format!("{label}: {e}")))?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| DataError::Message(format!("{label}: expected a JSON array")))?;
+    arr.iter()
+        .map(|item| {
+            item.as_object()
+                .cloned()
+                .ok_or_else(|| DataError::Message(format!("{label}: rows must be objects")))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -445,9 +456,10 @@ mod snapshot_tests {
             "{\"prompt\":{\"data\":{\"data\":\"https://example.com/a.tif\"},\"priority\":1}}\n",
         )
         .unwrap();
-        let graphs = load_pooling_graphs(&DataArgs::JsonFile {
+        let graphs = load_pooling_graphs(&DataArgs::JsonFile(guidellm_config::FileDataArgs {
             path: path.to_string_lossy().into_owned(),
-        })
+            load_kwargs: Default::default(),
+        }))
         .await
         .unwrap();
         assert_eq!(graphs.len(), 1);

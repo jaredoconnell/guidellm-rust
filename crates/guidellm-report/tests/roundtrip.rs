@@ -58,6 +58,7 @@ fn sample_scenario() -> BenchmarkScenario {
             path: "benchmarks.json".into(),
         }],
         data_column_mapper: None,
+        data_loader: None,
         metrics: Default::default(),
         seed: 42,
     })
