@@ -266,17 +266,36 @@ impl DAGExecutionState {
 }
 
 fn append_pair(messages: &mut Vec<HistoryMessage>, data: &CompletedNodeData) {
-    if let Some(text) = &data.request.text {
+    // Recorded transcripts already include the user side. `text` is the same
+    // content in that case, so emitting both would duplicate the turn.
+    if let Some(recorded) = &data.request.messages {
+        for value in recorded {
+            if let Some(message) = guidellm_backend::history_from_recorded(value) {
+                messages.push(message);
+            }
+        }
+    } else if let Some(text) = &data.request.text {
         messages.push(HistoryMessage {
             role: "user".into(),
             content: text.clone(),
+            ..Default::default()
         });
     }
     if let Some(resp) = &data.response {
-        if let Some(text) = &resp.text {
+        for injected in &resp.injected_tool_messages {
+            messages.push(HistoryMessage {
+                role: "tool".into(),
+                content: injected.content.clone(),
+                tool_call_id: Some(injected.tool_call_id.clone()),
+                ..Default::default()
+            });
+        }
+        if resp.text.is_some() || resp.tool_calls.is_some() {
             messages.push(HistoryMessage {
                 role: "assistant".into(),
-                content: text.clone(),
+                content: resp.text.clone().unwrap_or_default(),
+                tool_calls: resp.tool_calls.clone(),
+                ..Default::default()
             });
         }
     }

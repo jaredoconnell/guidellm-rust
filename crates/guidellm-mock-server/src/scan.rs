@@ -12,6 +12,8 @@ pub(crate) struct Scan {
     pub max_output_tokens: Option<u64>,
     pub include_usage: bool,
     pub tool_choice_required: bool,
+    /// First function name under `tools`, when the body names one.
+    pub tool_name: Option<String>,
     /// Completions: explicit `"stop": null` means emit `max_tokens` exactly.
     pub stop_is_null: bool,
     pub text_tokens: u64,
@@ -32,6 +34,7 @@ impl Default for Scan {
             max_output_tokens: None,
             include_usage: false,
             tool_choice_required: false,
+            tool_name: None,
             stop_is_null: false,
             text_tokens: 0,
             prompt_text: None,
@@ -67,6 +70,8 @@ enum Key {
     MaxOutputTokens,
     IncludeUsage,
     ToolChoice,
+    Tools,
+    Name,
     Content,
     Text,
     Prompt,
@@ -122,6 +127,7 @@ struct Parser<'a> {
     audio_depth: u32,
     audio_bytes: u64,
     audio_wav: bool,
+    tools_depth: u32,
 }
 
 pub(crate) fn scan(input: &[u8], capture_text: bool) -> Result<Scan, ScanError> {
@@ -140,6 +146,7 @@ pub(crate) fn scan(input: &[u8], capture_text: bool) -> Result<Scan, ScanError> 
         audio_depth: 0,
         audio_bytes: 0,
         audio_wav: false,
+        tools_depth: 0,
     };
     parser.skip_ws()?;
     parser.parse_value(Key::Other)?;
@@ -234,6 +241,10 @@ impl<'a> Parser<'a> {
         if key == Key::Tokens {
             self.counting_tokens = true;
         }
+        let entered_tools = key == Key::Tools;
+        if entered_tools {
+            self.tools_depth += 1;
+        }
         loop {
             self.skip_ws()?;
             if self.peek()? == b']' {
@@ -252,6 +263,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.counting_tokens = outer;
+        if entered_tools {
+            self.tools_depth -= 1;
+        }
         Ok(())
     }
 
@@ -281,6 +295,8 @@ impl<'a> Parser<'a> {
                     b"max_output_tokens" => Key::MaxOutputTokens,
                     b"include_usage" => Key::IncludeUsage,
                     b"tool_choice" => Key::ToolChoice,
+                    b"tools" => Key::Tools,
+                    b"name" => Key::Name,
                     b"content" => Key::Content,
                     b"text" => Key::Text,
                     b"prompt" => Key::Prompt,
@@ -375,7 +391,7 @@ impl<'a> Parser<'a> {
             count: 0,
         };
         let mut literal = String::new();
-        let keep_literal = matches!(key, Key::Type | Key::ToolChoice | Key::Format);
+        let keep_literal = matches!(key, Key::Type | Key::ToolChoice | Key::Format | Key::Name);
         let count_b64 = key == Key::Data && self.audio_depth > 0;
         let mut b64_chars = 0u64;
 
@@ -426,6 +442,13 @@ impl<'a> Parser<'a> {
         }
         if key == Key::ToolChoice && literal == "required" {
             self.scan.tool_choice_required = true;
+        }
+        if key == Key::Name
+            && self.tools_depth > 0
+            && self.scan.tool_name.is_none()
+            && !literal.is_empty()
+        {
+            self.scan.tool_name = Some(literal.clone());
         }
         if key == Key::Format && self.audio_depth > 0 {
             let lower = literal.to_ascii_lowercase();

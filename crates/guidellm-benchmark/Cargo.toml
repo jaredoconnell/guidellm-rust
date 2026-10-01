@@ -22,3 +22,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 indicatif = { workspace = true }
+
+[dev-dependencies]
+guidellm-mock-server = { workspace = true }
+tokio = { workspace = true }

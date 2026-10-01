@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use guidellm_schemas::{GenerationRequest, GenerationResponse, RequestInfo};
+use guidellm_schemas::{GenerationRequest, GenerationResponse, RequestInfo, ToolCall};
+use serde_json::Value;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
@@ -52,8 +53,41 @@ pub trait Backend: Send + Sync {
     ) -> Result<ResolveOutcome, BackendError>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HistoryMessage {
     pub role: String,
     pub content: String,
+    pub tool_calls: Option<Vec<ToolCall>>,
+    pub tool_call_id: Option<String>,
+}
+
+/// One recorded chat message, preserving tool calls and tool-role ids.
+pub fn history_from_recorded(value: &Value) -> Option<HistoryMessage> {
+    let role = value.get("role")?.as_str()?.to_string();
+    let content = match value.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.get("content").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    };
+    let tool_calls = value
+        .get("tool_calls")
+        .and_then(|calls| serde_json::from_value(calls.clone()).ok());
+    let tool_call_id = value
+        .get("tool_call_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(HistoryMessage {
+        role,
+        content,
+        tool_calls,
+        tool_call_id,
+    })
 }

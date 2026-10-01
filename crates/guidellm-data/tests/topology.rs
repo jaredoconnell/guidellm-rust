@@ -94,6 +94,11 @@ fn cfg() -> SyntheticTextDataArgs {
         }],
         tool_call_turns: vec![],
         server_tool_call_turns: vec![],
+        tools: None,
+        tool_response_tokens: None,
+        tool_response_tokens_stdev: None,
+        tool_response_tokens_min: None,
+        tool_response_tokens_max: None,
     }
 }
 
@@ -129,4 +134,80 @@ fn branched_topology_and_token_counts() {
         let expected = node.request.input_metrics.text_tokens.unwrap() as usize;
         assert_eq!(tok.encode_len(text).unwrap(), expected);
     }
+}
+
+/// Client tool turns grow the graph by an injection node and move the output budget.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn synthetic_tool_call_turns_expand() {
+    let mut args = cfg();
+    args.turns = 2;
+    args.branches.clear();
+    args.tool_call_turns = vec![0];
+    args.output_tokens = Some(4);
+    let mut gen = SyntheticTextGenerator::new(args, Arc::new(WordTokenizer), 1).unwrap();
+    let graph = gen.next_graph().unwrap();
+    let call = &graph.nodes["main_0"].request;
+    assert_eq!(call.turn_type, guidellm_schemas::TurnType::ClientToolCall);
+    assert_eq!(
+        call.tools.as_ref().unwrap()[0]["function"]["name"],
+        "get_data"
+    );
+    assert!(call.output_metrics.text_tokens.is_none());
+    let injection = &graph.nodes["main_0_tool"].request;
+    assert_eq!(
+        injection.turn_type,
+        guidellm_schemas::TurnType::ToolResponseInjection
+    );
+    assert_eq!(
+        injection.tool_responses,
+        vec!["{\"status\": \"ok\"}".to_string()]
+    );
+    assert_eq!(injection.output_metrics.text_tokens, Some(4));
+    assert!(injection.text.is_none());
+    let follow = graph
+        .edges
+        .iter()
+        .find(|edge| edge.target_node_id == "main_1")
+        .unwrap();
+    assert_eq!(follow.source_node_id, "main_0_tool");
+}
+
+/// A sampled tool response is JSON wrapped around generated text.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn synthetic_custom_tools_and_response_wrapper() {
+    let mut args = cfg();
+    args.turns = 1;
+    args.branches.clear();
+    args.tool_call_turns = guidellm_config::coerce_tool_turns(serde_json::json!(1)).unwrap();
+    args.tools = Some(serde_json::json!([{
+        "type": "function",
+        "function": {"name": "lookup", "parameters": {"type": "object"}}
+    }]));
+    args.tool_response_tokens = Some(3);
+    let mut gen = SyntheticTextGenerator::new(args, Arc::new(WordTokenizer), 7).unwrap();
+    let graph = gen.next_graph().unwrap();
+    let call = &graph.nodes["main_0"].request;
+    assert_eq!(
+        call.tools.as_ref().unwrap()[0]["function"]["name"],
+        "lookup"
+    );
+    let injection = &graph.nodes["main_0_tool"].request;
+    let parsed: serde_json::Value = serde_json::from_str(&injection.tool_responses[0]).unwrap();
+    assert!(parsed.get("result").and_then(|v| v.as_str()).is_some());
+}
+
+/// Overlapping client and server tool turns are rejected.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn synthetic_tool_turn_overlap_is_rejected() {
+    let mut args = cfg();
+    args.turns = 2;
+    args.tool_call_turns = vec![0];
+    args.server_tool_call_turns = vec![0];
+    assert!(args.validate().is_err());
 }

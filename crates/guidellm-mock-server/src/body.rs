@@ -16,12 +16,10 @@ pub(crate) struct Templates {
     pub chat_chunk: Bytes,
     pub chat_finish: Bytes,
     pub chat_usage_prefix: Bytes,
-    pub chat_tool_chunk: Bytes,
     pub completion_chunk: Bytes,
     pub completion_finish: Bytes,
     pub completion_usage_prefix: Bytes,
     pub response_delta: Bytes,
-    pub response_tool_chunk: Bytes,
     pub done: Bytes,
     pub model_json: String,
     pub health: Bytes,
@@ -43,9 +41,6 @@ impl Templates {
         let chat_usage_prefix = format!(
             "data: {{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"{model_json}\",\"choices\":[],\"usage\":"
         );
-        let chat_tool_chunk = format!(
-            "data: {{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"{model_json}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_mock\",\"type\":\"function\",\"function\":{{\"name\":\"mock\",\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":null}}]}}\n\n"
-        );
         // arguments "{}" is written as "{{}}" so format! emits a JSON object.
         let completion_chunk = format!(
             "data: {{\"id\":\"cmpl-mock\",\"object\":\"text_completion\",\"created\":0,\"model\":\"{model_json}\",\"choices\":[{{\"text\":\"x\",\"index\":0,\"finish_reason\":null}}]}}\n\n"
@@ -58,7 +53,6 @@ impl Templates {
         );
         let response_delta =
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n".to_string();
-        let response_tool_chunk = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_mock\",\"name\":\"mock\",\"arguments\":\"\"}}\n\n".to_string();
         let models = format!(
             "{{\"object\":\"list\",\"data\":[{{\"id\":\"{model_json}\",\"object\":\"model\",\"owned_by\":\"guidellm-mock\"}}]}}"
         );
@@ -66,12 +60,10 @@ impl Templates {
             chat_chunk: Bytes::from(chat_chunk),
             chat_finish: Bytes::from(chat_finish),
             chat_usage_prefix: Bytes::from(chat_usage_prefix),
-            chat_tool_chunk: Bytes::from(chat_tool_chunk),
             completion_chunk: Bytes::from(completion_chunk),
             completion_finish: Bytes::from(completion_finish),
             completion_usage_prefix: Bytes::from(completion_usage_prefix),
             response_delta: Bytes::from(response_delta),
-            response_tool_chunk: Bytes::from(response_tool_chunk),
             done: Bytes::from_static(DONE),
             model_json,
             health: Bytes::from_static(b"{\"status\":\"healthy\",\"timestamp\":0}"),
@@ -93,7 +85,7 @@ fn put(buf: &mut Vec<u8>, args: std::fmt::Arguments<'_>) {
     buf.write_fmt(args).expect("format into vec");
 }
 
-fn escape_json(value: &str) -> String {
+pub(crate) fn escape_json(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
@@ -309,15 +301,17 @@ pub(crate) fn nonstream_body(
     tokens: u64,
     usage: &UsageStats,
     tool: bool,
+    tool_name: &str,
 ) -> Bytes {
     let mut buf = pool.take();
     let n = tokens.min(usize::MAX as u64) as usize;
     match frames {
         FrameSet::Chat if tool => {
+            let name = escape_json(tool_name);
             put(
                 &mut buf,
                 format_args!(
-                    "{{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"call_mock\",\"type\":\"function\",\"function\":{{\"name\":\"mock\",\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":",
+                    "{{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion\",\"created\":0,\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"call_mock\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":",
                     templates.model_json
                 ),
             );
@@ -351,8 +345,12 @@ pub(crate) fn nonstream_body(
             buf.push(b'}');
         }
         FrameSet::Responses if tool => {
-            buf.extend_from_slice(
-                b"{\"id\":\"resp_mock\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_mock\",\"name\":\"mock\",\"arguments\":\"{}\"}],\"usage\":",
+            let name = escape_json(tool_name);
+            put(
+                &mut buf,
+                format_args!(
+                    "{{\"id\":\"resp_mock\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{{\"type\":\"function_call\",\"call_id\":\"call_mock\",\"name\":\"{name}\",\"arguments\":\"{{}}\"}}],\"usage\":"
+                ),
             );
             append_response_usage(&mut buf, usage, 1);
             buf.push(b'}');
@@ -461,7 +459,15 @@ mod tests {
     #[test]
     fn tool_call_json_parses() {
         let templates = Templates::build("m");
-        let bytes = nonstream_body(&Pool::new(), &templates, FrameSet::Chat, 1, &stats(), true);
+        let bytes = nonstream_body(
+            &Pool::new(),
+            &templates,
+            FrameSet::Chat,
+            1,
+            &stats(),
+            true,
+            "mock",
+        );
         let value: serde_json::Value = serde_json::from_slice(&bytes).expect("tool json");
         assert_eq!(value["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(

@@ -341,12 +341,15 @@ impl State {
         // Responses usage rides on response.completed even when the client omits
         // stream_options. Chat and completions follow include_usage.
         let include_usage = scan.include_usage || matches!(frames, FrameSet::Responses);
+        let tool_name = scan
+            .tool_choice_required
+            .then(|| scan.tool_name.as_deref().unwrap_or("mock"));
         self.finish_generate(
             frames,
             tokens,
             &usage,
             scan.stream,
-            scan.tool_choice_required,
+            tool_name,
             include_usage,
         )
         .await
@@ -358,7 +361,7 @@ impl State {
         tokens: u64,
         usage: &scan::UsageStats,
         stream: bool,
-        tool: bool,
+        tool_name: Option<&str>,
         include_usage: bool,
     ) -> Response<RespBody> {
         if !stream {
@@ -374,12 +377,13 @@ impl State {
                     frames,
                     tokens,
                     usage,
-                    tool,
+                    tool_name.is_some(),
+                    tool_name.unwrap_or("mock"),
                 )),
             );
         }
-        if tool {
-            return self.tool_stream(frames, usage);
+        if let Some(tool_name) = tool_name {
+            return self.tool_stream(frames, usage, tool_name);
         }
         match self.delay {
             DelayMode::Zero => sse(full(body::zero_delay_stream(
@@ -398,11 +402,29 @@ impl State {
 
     /// One static tool-call frame, then the same finish/usage tail as an empty
     /// generation so the client still sees usage.
-    fn tool_stream(&self, frames: FrameSet, usage: &scan::UsageStats) -> Response<RespBody> {
+    fn tool_stream(
+        &self,
+        frames: FrameSet,
+        usage: &scan::UsageStats,
+        tool_name: &str,
+    ) -> Response<RespBody> {
         let mut buf = Vec::new();
         match frames {
-            FrameSet::Chat => buf.extend_from_slice(&self.templates.chat_tool_chunk),
-            FrameSet::Responses => buf.extend_from_slice(&self.templates.response_tool_chunk),
+            FrameSet::Chat => {
+                let name = body::escape_json(tool_name);
+                let chunk = format!(
+                    "data: {{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_mock\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                    self.templates.model_json
+                );
+                buf.extend_from_slice(chunk.as_bytes());
+            }
+            FrameSet::Responses => {
+                let name = body::escape_json(tool_name);
+                let chunk = format!(
+                    "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"type\":\"function_call\",\"call_id\":\"call_mock\",\"name\":\"{name}\",\"arguments\":\"\"}}}}\n\n"
+                );
+                buf.extend_from_slice(chunk.as_bytes());
+            }
             FrameSet::Completions => {}
         }
         let tail = body::stream_tail(&self.pool, &self.templates, frames, 1, true, usage);

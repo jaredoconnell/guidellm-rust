@@ -216,7 +216,15 @@ impl GenerativeRequestStats {
             }),
             output: result.response.as_ref().and_then(|r| r.text.clone()),
             reasoning_output: None,
-            tool_calls: None,
+            tool_calls: result.response.as_ref().and_then(|response| {
+                response.tool_calls.as_ref().and_then(|calls| {
+                    if calls.is_empty() {
+                        None
+                    } else {
+                        serde_json::to_value(calls).ok()
+                    }
+                })
+            }),
             info,
             input_metrics: input,
             output_metrics: output,

@@ -3,7 +3,7 @@
 use guidellm_config::{BranchSpec, DataArgs, SyntheticTextDataArgs};
 use guidellm_schemas::{
     ConversationGraph, ConversationGraphData, ConversationParentRef, ConversationTurnData,
-    GenerationRequest, HistoryContext, RequestSettings,
+    GenerationRequest, HistoryContext, RequestSettings, TurnType, DEFAULT_SYNTHETIC_TOOL_RESPONSE,
 };
 use std::sync::Arc;
 
@@ -125,14 +125,29 @@ impl SyntheticTextGenerator {
         // One RNG per conversation (like Python's Faker.seed_instance), advanced
         // per prompt so multiturn text is not identical filler.
         let mut text_rng = StdRng::seed_from_u64(self.seed.wrapping_add(samples_count));
+        let mut tool_response_sampler = self.config.tool_response_tokens.map(|avg| {
+            IntegerRangeSampler::new(
+                avg,
+                self.config.tool_response_tokens_stdev,
+                self.config.tool_response_tokens_min,
+                self.config.tool_response_tokens_max,
+                self.seed + samples_count * 3 + 2,
+            )
+        });
+        let (client_tools, server_tools) = self
+            .config
+            .resolved_tool_turns()
+            .map_err(DataError::Message)?;
+        let tool_defs = resolve_tool_defs(self.config.tools.as_ref());
 
         let mut turns = Vec::new();
+        let mut prev_main: Option<String> = None;
 
         for turn_idx in 0..self.config.turns {
             let mut parents = Vec::new();
-            if turn_idx > 0 {
+            if let Some(prev) = &prev_main {
                 parents.push(ConversationParentRef {
-                    parent_node_id: format!("main_{}", turn_idx - 1),
+                    parent_node_id: prev.clone(),
                     history_context: HistoryContext::Full,
                 });
             }
@@ -159,20 +174,67 @@ impl SyntheticTextGenerator {
                 &mut text_rng,
             )?;
 
+            let node_id = format!("main_{turn_idx}");
             let mut columns = Map::new();
             columns.insert("text_column".into(), json!([text]));
             columns.insert("prompt_tokens_count_column".into(), json!([prompt_tokens]));
-            if let Some(out) = output_tokens {
-                columns.insert("output_tokens_count_column".into(), json!([out]));
-            }
 
-            turns.push(ConversationTurnData {
-                node_id: format!("main_{turn_idx}"),
-                agent_id: "default".into(),
-                parents,
-                columns,
-                settings: turn_settings.clone(),
-            });
+            if client_tools.contains(&turn_idx) {
+                // The tool-call turn is length-unconstrained. The planned
+                // output budget moves onto the injection that follows.
+                columns.insert("turn_type_column".into(), json!(["client_tool_call"]));
+                columns.insert("tools_column".into(), Value::Array(tool_defs.clone()));
+                columns.insert("tool_choice_column".into(), json!(["required"]));
+                turns.push(ConversationTurnData {
+                    node_id: node_id.clone(),
+                    agent_id: "default".into(),
+                    parents,
+                    columns,
+                    settings: turn_settings.clone(),
+                });
+                let response = tool_response_text(
+                    self.tokenizer.as_ref(),
+                    tool_response_sampler.as_mut(),
+                    &mut text_rng,
+                )?;
+                let mut injection = Map::new();
+                injection.insert("text_column".into(), json!([""]));
+                injection.insert(
+                    "turn_type_column".into(),
+                    json!(["tool_response_injection"]),
+                );
+                injection.insert("tool_response_column".into(), json!([response]));
+                if let Some(out) = output_tokens {
+                    injection.insert("output_tokens_count_column".into(), json!([out]));
+                }
+                let injection_id = format!("{node_id}_tool");
+                turns.push(ConversationTurnData {
+                    node_id: injection_id.clone(),
+                    agent_id: "default".into(),
+                    parents: vec![ConversationParentRef {
+                        parent_node_id: node_id,
+                        history_context: HistoryContext::Full,
+                    }],
+                    columns: injection,
+                    settings: turn_settings.clone(),
+                });
+                prev_main = Some(injection_id);
+            } else {
+                if server_tools.contains(&turn_idx) {
+                    columns.insert("turn_type_column".into(), json!(["server_tool_call"]));
+                }
+                if let Some(out) = output_tokens {
+                    columns.insert("output_tokens_count_column".into(), json!([out]));
+                }
+                turns.push(ConversationTurnData {
+                    node_id: node_id.clone(),
+                    agent_id: "default".into(),
+                    parents,
+                    columns,
+                    settings: turn_settings.clone(),
+                });
+                prev_main = Some(node_id);
+            }
         }
 
         for (b_idx, branch) in self.config.branches.iter().enumerate() {
@@ -298,8 +360,37 @@ impl SyntheticTextGenerator {
     }
 }
 
+pub(crate) fn resolve_tool_defs(tools: Option<&Value>) -> Vec<Value> {
+    let Some(tools) = tools else {
+        return guidellm_schemas::default_synthetic_tools();
+    };
+    let parsed = if let Some(text) = tools.as_str() {
+        serde_json::from_str::<Value>(text).unwrap_or(Value::Null)
+    } else {
+        tools.clone()
+    };
+    parsed
+        .as_array()
+        .cloned()
+        .filter(|items| !items.is_empty())
+        .unwrap_or_else(guidellm_schemas::default_synthetic_tools)
+}
+
+pub(crate) fn tool_response_text(
+    tokenizer: &dyn Tokenizer,
+    sampler: Option<&mut IntegerRangeSampler>,
+    rng: &mut StdRng,
+) -> Result<String, DataError> {
+    let Some(sampler) = sampler else {
+        return Ok(DEFAULT_SYNTHETIC_TOOL_RESPONSE.to_string());
+    };
+    let tokens = sampler.sample() as usize;
+    let body = create_prompt(tokenizer, tokens, "", rng)?;
+    Ok(json!({"result": body}).to_string())
+}
+
 /// Port of Python `_SyntheticTextExamplesIterable._create_prompt`.
-fn create_prompt(
+pub(crate) fn create_prompt(
     tokenizer: &dyn Tokenizer,
     prompt_tokens_count: usize,
     unique: &str,
@@ -365,6 +456,21 @@ fn first_column_str(columns: &Map<String, Value>, key: &str) -> Option<String> {
     })
 }
 
+fn string_list(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .or_else(|| Some(item.to_string()))
+            })
+            .collect(),
+        Value::String(text) => vec![text.clone()],
+        _ => Vec::new(),
+    }
+}
+
 fn first_column_u64(columns: &Map<String, Value>, key: &str) -> Option<u64> {
     columns.get(key).and_then(|v| {
         v.as_array()
@@ -379,14 +485,41 @@ fn finalize_turns(
 ) -> Result<Vec<(ConversationTurnData, GenerationRequest)>, DataError> {
     let mut out = Vec::new();
     for turn in &graph_data.turns {
-        let text = first_column_str(&turn.columns, "text_column")
-            .ok_or_else(|| DataError::Message(format!("turn {} missing text", turn.node_id)))?;
+        let turn_type = match first_column_str(&turn.columns, "turn_type_column").as_deref() {
+            Some("client_tool_call") => TurnType::ClientToolCall,
+            Some("tool_response_injection") => TurnType::ToolResponseInjection,
+            Some("server_tool_call") => TurnType::ServerToolCall,
+            _ => TurnType::Standard,
+        };
+        let text = first_column_str(&turn.columns, "text_column").unwrap_or_default();
+        if text.is_empty() && turn_type != TurnType::ToolResponseInjection {
+            return Err(DataError::Message(format!(
+                "turn {} missing text",
+                turn.node_id
+            )));
+        }
         let prompt_tokens = first_column_u64(&turn.columns, "prompt_tokens_count_column")
             .unwrap_or_else(|| text.split_whitespace().count() as u64);
         let output_tokens = first_column_u64(&turn.columns, "output_tokens_count_column");
         let mut request = GenerationRequest::new(text, prompt_tokens, output_tokens);
+        request.turn_type = turn_type;
+        if turn_type == TurnType::ToolResponseInjection {
+            request.text = None;
+        }
         if let Some(prefix) = first_column_str(&turn.columns, "prefix_column") {
             request.prefix = Some(prefix);
+        }
+        if let Some(tools) = turn.columns.get("tools_column") {
+            let tools = tools
+                .as_array()
+                .and_then(|items| items.first())
+                .filter(|first| first.as_array().is_some())
+                .unwrap_or(tools);
+            request.tools = Some(resolve_tool_defs(Some(tools)));
+        }
+        request.tool_choice = first_column_str(&turn.columns, "tool_choice_column");
+        if let Some(responses) = turn.columns.get("tool_response_column") {
+            request.tool_responses = string_list(responses);
         }
         out.push((turn.clone(), request));
     }
@@ -438,6 +571,11 @@ mod tests {
             }],
             tool_call_turns: vec![],
             server_tool_call_turns: vec![],
+            tools: None,
+            tool_response_tokens: None,
+            tool_response_tokens_stdev: None,
+            tool_response_tokens_min: None,
+            tool_response_tokens_max: None,
         };
         assert!(cfg.validate().is_ok());
         // merge at 3+3=6 < 10

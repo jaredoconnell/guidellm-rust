@@ -9,6 +9,7 @@ use guidellm_schemas::{
     HistoryContext, RequestSettings, TurnType,
 };
 use guidellm_tokenizer::Tokenizer;
+use rand::SeedableRng;
 use serde_json::{Map, Value};
 use tracing::warn;
 
@@ -257,6 +258,8 @@ struct TurnSpec {
     row: Map<String, Value>,
     absolute_t: f64,
     turn_type: TurnType,
+    include_tools: bool,
+    include_response: bool,
 }
 
 fn requests_list(row: &Map<String, Value>) -> Result<Vec<Value>, DataError> {
@@ -397,7 +400,7 @@ fn emit_chain(
         }
         let raw_t = obj.get(ctx.ts).and_then(Value::as_f64).unwrap_or(0.0);
         let node_id = format!("{}_{chain_idx}", ctx.node_prefix);
-        let turn_type = classify_weka(obj, prev_stop.as_deref());
+        let class = classify_weka(obj, prev_stop.as_deref());
         specs.push(TurnSpec {
             node_id: node_id.clone(),
             agent_id: ctx.agent_id.to_string(),
@@ -408,7 +411,9 @@ fn emit_chain(
             } else {
                 raw_t
             },
-            turn_type,
+            turn_type: class.turn_type,
+            include_tools: class.include_tools,
+            include_response: class.include_response,
         });
         last_chain_id = Some(node_id);
         chain_idx += 1;
@@ -420,7 +425,13 @@ fn emit_chain(
     (specs, last_chain_id)
 }
 
-fn classify_weka(row: &Map<String, Value>, prev_stop: Option<&str>) -> TurnType {
+struct WekaToolClass {
+    turn_type: TurnType,
+    include_tools: bool,
+    include_response: bool,
+}
+
+fn classify_weka(row: &Map<String, Value>, prev_stop: Option<&str>) -> WekaToolClass {
     let input_types: Vec<String> = row
         .get("input_types")
         .and_then(Value::as_array)
@@ -437,11 +448,25 @@ fn classify_weka(row: &Map<String, Value>, prev_stop: Option<&str>) -> TurnType 
         is_tool_result = true;
     }
     if is_tool_result {
-        TurnType::ToolResponseInjection
+        // A row that both consumes a tool result and stops on tool_use stays
+        // in the tool loop, so the next completion still receives tools.
+        WekaToolClass {
+            turn_type: TurnType::ToolResponseInjection,
+            include_tools: is_tool_call,
+            include_response: true,
+        }
     } else if is_tool_call {
-        TurnType::ClientToolCall
+        WekaToolClass {
+            turn_type: TurnType::ClientToolCall,
+            include_tools: true,
+            include_response: false,
+        }
     } else {
-        TurnType::Standard
+        WekaToolClass {
+            turn_type: TurnType::Standard,
+            include_tools: false,
+            include_response: false,
+        }
     }
 }
 
@@ -459,6 +484,16 @@ fn specs_to_graph(
     let mut running = 0u64;
     let mut turns = Vec::new();
     let mut requests = Vec::new();
+    let mut tool_rng = rand::rngs::StdRng::seed_from_u64(origin.to_bits().max(1));
+    let mut tool_sampler = cfg.tool_response_tokens.map(|avg| {
+        crate::sampler::IntegerRangeSampler::new(
+            avg,
+            cfg.tool_response_tokens_stdev,
+            cfg.tool_response_tokens_min,
+            cfg.tool_response_tokens_max,
+            origin.to_bits().max(1),
+        )
+    });
     for spec in specs {
         let n_in = u64_col(&spec.row, &prompt_col)?;
         let n_out = u64_col(&spec.row, &output_col)?;
@@ -479,8 +514,27 @@ fn specs_to_graph(
         }
         let ids = hash_ids(&spec.row, &cfg.hash_ids_column).unwrap_or_default();
         let text = builder.prompt(tokenizer, &ids, n_in)?;
-        let mut request = GenerationRequest::new(text, n_in, Some(n_out));
+        let output_tokens = if spec.turn_type == TurnType::ClientToolCall {
+            None
+        } else {
+            Some(n_out)
+        };
+        let mut request = GenerationRequest::new(text, n_in, output_tokens);
         request.turn_type = spec.turn_type;
+        if spec.include_tools {
+            request.tools = Some(crate::synthetic::resolve_tool_defs(cfg.tools.as_ref()));
+            request.tool_choice = Some("required".into());
+        }
+        if spec.include_response {
+            request.tool_responses = vec![crate::synthetic::tool_response_text(
+                tokenizer,
+                tool_sampler.as_mut(),
+                &mut tool_rng,
+            )?];
+            if spec.turn_type == TurnType::ToolResponseInjection {
+                request.text = None;
+            }
+        }
         turns.push(turn(
             spec.node_id.clone(),
             spec.agent_id.clone(),
@@ -522,7 +576,10 @@ pub fn otel(
             .unwrap_or(0.0);
         let mut prev_messages: Vec<Value> = Vec::new();
         let mut prev_id: Option<String> = None;
-        for (turn_i, span) in llm.iter().enumerate() {
+        let mut cursor = 0usize;
+        let mut node_i = 0usize;
+        while cursor < llm.len() {
+            let span = llm[cursor];
             let attrs = span_attributes(span);
             let input = parse_messages(attrs.get("gen_ai.input.messages"));
             let (messages, history) = match cfg.history {
@@ -534,7 +591,8 @@ pub fn otel(
             };
             let n_in = usage_tokens(&attrs, &cfg.input_tokens_attributes).unwrap_or(0);
             let n_out = usage_tokens(&attrs, &cfg.output_tokens_attributes).unwrap_or(0);
-            let node_id = format!("otel_{index}_{turn_i}");
+            let node_id = format!("otel_{index}_{node_i}");
+            node_i += 1;
             let mut parents = Vec::new();
             if let Some(prev) = &prev_id {
                 parents.push(ConversationParentRef {
@@ -543,6 +601,7 @@ pub fn otel(
                 });
             }
             let ts = span_time(span, &cfg.span_timestamp_field).unwrap_or(origin) - origin;
+            let toolish = is_tool_call_span(&attrs);
             let mut request = GenerationRequest::new(
                 messages
                     .last()
@@ -550,13 +609,17 @@ pub fn otel(
                     .map(|c| c.to_string())
                     .unwrap_or_default(),
                 n_in,
-                Some(n_out),
+                if toolish { None } else { Some(n_out) },
             );
             if !messages.is_empty() {
                 request.messages = Some(messages.clone());
                 request.text = None;
             }
-            let toolish = messages_have_tool_calls(&messages) || finish_is_tool(&attrs);
+            if toolish {
+                request.turn_type = TurnType::ClientToolCall;
+                request.tools = Some(tools_for_span(&attrs)?);
+                request.tool_choice = Some(cfg.tool_choice.clone());
+            }
             turns.push(turn(
                 node_id.clone(),
                 "default",
@@ -565,27 +628,88 @@ pub fn otel(
                 span_duration(span),
             ));
             requests.push(request);
-            if toolish {
-                let inject_id = format!("{node_id}_tool");
-                let mut inject = GenerationRequest::new("tool", 0, Some(0));
+            prev_messages = input;
+            if !toolish {
+                prev_id = Some(node_id);
+                cursor += 1;
+                continue;
+            }
+            let mut call_cursor = cursor;
+            loop {
+                let next = call_cursor + 1;
+                if next < llm.len() {
+                    if let Some(responses) = tool_result_delta(llm[call_cursor], llm[next]) {
+                        let next_span = llm[next];
+                        let next_attrs = span_attributes(next_span);
+                        let chained = is_tool_call_span(&next_attrs);
+                        let next_out =
+                            usage_tokens(&next_attrs, &cfg.output_tokens_attributes).unwrap_or(0);
+                        let mut inject = GenerationRequest::new(
+                            "",
+                            0,
+                            if chained { None } else { Some(next_out) },
+                        );
+                        inject.turn_type = TurnType::ToolResponseInjection;
+                        inject.text = None;
+                        inject.tool_responses = responses;
+                        if chained {
+                            inject.tools = Some(tools_for_span(&next_attrs)?);
+                            inject.tool_choice = Some(cfg.tool_choice.clone());
+                        }
+                        let inject_id = format!("otel_{index}_{node_i}");
+                        node_i += 1;
+                        let inject_ts = span_time(next_span, &cfg.span_timestamp_field)
+                            .unwrap_or(origin)
+                            - origin;
+                        let parent = turns
+                            .last()
+                            .map(|node| node.node_id.clone())
+                            .unwrap_or_else(|| node_id.clone());
+                        turns.push(turn(
+                            inject_id.clone(),
+                            "default",
+                            vec![ConversationParentRef {
+                                parent_node_id: parent,
+                                history_context: HistoryContext::Full,
+                            }],
+                            inject_ts,
+                            span_duration(next_span),
+                        ));
+                        requests.push(inject);
+                        prev_id = Some(inject_id);
+                        prev_messages = parse_messages(next_attrs.get("gen_ai.input.messages"));
+                        call_cursor = next;
+                        if chained {
+                            continue;
+                        }
+                        cursor = call_cursor + 1;
+                        break;
+                    }
+                }
+                let (responses, inject_ts) =
+                    placeholder_tool_results(&spans, llm[call_cursor], cfg, origin);
+                let mut inject = GenerationRequest::new("", 0, None);
                 inject.turn_type = TurnType::ToolResponseInjection;
-                inject.skip_backend = true;
+                inject.text = None;
+                inject.tool_responses = responses;
+                let inject_id = format!("otel_{index}_{node_i}");
+                node_i += 1;
+                let parent = turns.last().map(|t| t.node_id.clone()).unwrap_or(node_id);
                 turns.push(turn(
-                    inject_id,
+                    inject_id.clone(),
                     "default",
                     vec![ConversationParentRef {
-                        parent_node_id: node_id.clone(),
+                        parent_node_id: parent,
                         history_context: HistoryContext::Full,
                     }],
-                    ts,
+                    inject_ts,
                     Some(0.0),
                 ));
                 requests.push(inject);
-                prev_id = Some(format!("{node_id}_tool"));
-            } else {
-                prev_id = Some(node_id);
+                prev_id = Some(inject_id);
+                cursor = call_cursor + 1;
+                break;
             }
-            prev_messages = input;
         }
         out.push(BuiltGraph {
             data: ConversationGraphData {
@@ -772,6 +896,230 @@ fn messages_have_tool_calls(messages: &[Value]) -> bool {
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty())
     })
+}
+
+fn is_tool_call_span(attrs: &Map<String, Value>) -> bool {
+    // Output messages, not the input transcript. Prior tool calls in history
+    // must not mark the next text turn as a tool request.
+    messages_have_tool_calls(&span_output_messages(attrs)) || finish_is_tool(attrs)
+}
+
+fn span_output_messages(attrs: &Map<String, Value>) -> Vec<Value> {
+    let messages = parse_messages(attrs.get("gen_ai.output.messages"));
+    if !messages.is_empty() {
+        return messages;
+    }
+    match attrs.get("gen_ai.output.text").and_then(Value::as_str) {
+        Some(text) if !text.is_empty() => {
+            vec![serde_json::json!({"role": "assistant", "content": text})]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn tools_for_span(attrs: &Map<String, Value>) -> Result<Vec<Value>, DataError> {
+    let Some(raw) = attrs.get("gen_ai.tool.definitions") else {
+        return Ok(guidellm_schemas::default_synthetic_tools());
+    };
+    if raw.as_str() == Some("") || raw.is_null() {
+        return Ok(guidellm_schemas::default_synthetic_tools());
+    }
+    let parsed = if let Some(text) = raw.as_str() {
+        serde_json::from_str::<Value>(text).map_err(|_| {
+            DataError::Message("OTEL format: gen_ai.tool.definitions is not valid JSON".into())
+        })?
+    } else {
+        raw.clone()
+    };
+    if parsed.is_null() {
+        return Ok(guidellm_schemas::default_synthetic_tools());
+    }
+    parsed.as_array().cloned().ok_or_else(|| {
+        DataError::Message("OTEL format: gen_ai.tool.definitions must be a list".into())
+    })
+}
+
+fn tool_result_delta(prev: &Map<String, Value>, curr: &Map<String, Value>) -> Option<Vec<String>> {
+    let prev_attrs = span_attributes(prev);
+    let curr_attrs = span_attributes(curr);
+    let prev_input = parse_messages(prev_attrs.get("gen_ai.input.messages"));
+    let prev_output = span_output_messages(&prev_attrs);
+    let curr_input = parse_messages(curr_attrs.get("gen_ai.input.messages"));
+    if prev_input.is_empty() || prev_output.is_empty() || curr_input.is_empty() {
+        return None;
+    }
+    let prefix_len = prev_input.len() + prev_output.len();
+    if curr_input.len() < prefix_len {
+        return None;
+    }
+    if curr_input[..prev_input.len()] != prev_input[..] {
+        return None;
+    }
+    if curr_input[prev_input.len()..prefix_len] != prev_output[..] {
+        return None;
+    }
+    let delta = &curr_input[prefix_len..];
+    if delta.is_empty()
+        || delta
+            .iter()
+            .any(|m| m.get("role").and_then(Value::as_str) != Some("tool"))
+    {
+        return None;
+    }
+    Some(
+        delta
+            .iter()
+            .map(|message| stringify_tool_result(message.get("content")))
+            .collect(),
+    )
+}
+
+fn stringify_tool_result(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+fn placeholder_tool_results(
+    spans: &[Map<String, Value>],
+    call: &Map<String, Value>,
+    cfg: &OtelTraceArgs,
+    origin: f64,
+) -> (Vec<String>, f64) {
+    let call_ts = span_time(call, &cfg.span_timestamp_field).unwrap_or(origin);
+    let matched = execute_tool_spans_for_call(spans, call, call_ts, cfg);
+    let mut results = Vec::new();
+    let mut earliest: Option<f64> = None;
+    for (timestamp, span) in matched {
+        let Some(text) = execute_tool_result_text(span) else {
+            continue;
+        };
+        results.push(text);
+        earliest = Some(earliest.map(|t| t.min(timestamp)).unwrap_or(timestamp));
+    }
+    if !results.is_empty() {
+        let ts = earliest.unwrap_or(call_ts) - origin;
+        return (results, ts);
+    }
+    (
+        vec![guidellm_schemas::DEFAULT_SYNTHETIC_TOOL_RESPONSE.to_string()],
+        call_ts - origin,
+    )
+}
+
+fn execute_tool_result_text(span: &Map<String, Value>) -> Option<String> {
+    let attrs = span_attributes(span);
+    let result = attrs.get("gen_ai.tool.call.result")?;
+    if result.as_str() == Some("") || result.is_null() {
+        return None;
+    }
+    Some(stringify_tool_result(Some(result)))
+}
+
+fn execute_tool_spans_for_call<'a>(
+    spans: &'a [Map<String, Value>],
+    llm_span: &Map<String, Value>,
+    llm_start: f64,
+    cfg: &OtelTraceArgs,
+) -> Vec<(f64, &'a Map<String, Value>)> {
+    let timed: Vec<(f64, &Map<String, Value>)> = spans
+        .iter()
+        .filter(|span| {
+            span_attributes(span)
+                .get("gen_ai.operation.name")
+                .and_then(Value::as_str)
+                == Some("execute_tool")
+        })
+        .filter_map(|span| {
+            span_time(span, &cfg.span_timestamp_field).map(|timestamp| (timestamp, span))
+        })
+        .collect();
+    let parent_of = span_parent_map(spans);
+    if let Some(llm_id) = span_id(llm_span) {
+        let mut descendants: Vec<_> = timed
+            .iter()
+            .filter(|(_, span)| is_descendant(span, &llm_id, &parent_of))
+            .copied()
+            .collect();
+        descendants.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if !descendants.is_empty() {
+            return descendants;
+        }
+    }
+    let Some(llm_parent) = span_parent_id(llm_span) else {
+        return Vec::new();
+    };
+    let end_ts = spans
+        .iter()
+        .filter(|span| is_llm_span(span, cfg) && span_parent_id(span) == Some(llm_parent.clone()))
+        .filter_map(|span| span_time(span, &cfg.span_timestamp_field))
+        .filter(|timestamp| *timestamp > llm_start)
+        .reduce(f64::min)
+        .unwrap_or(f64::INFINITY);
+    let mut siblings: Vec<_> = timed
+        .into_iter()
+        .filter(|(timestamp, span)| {
+            span_parent_id(span) == Some(llm_parent.clone())
+                && llm_start < *timestamp
+                && *timestamp < end_ts
+        })
+        .collect();
+    siblings.sort_by(|a, b| a.0.total_cmp(&b.0));
+    siblings
+}
+
+fn span_id(span: &Map<String, Value>) -> Option<String> {
+    span.get("span_id")
+        .and_then(|value| {
+            value
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| Some(value.to_string()))
+        })
+        .filter(|value| !value.is_empty() && value != "null")
+}
+
+fn span_parent_id(span: &Map<String, Value>) -> Option<String> {
+    span.get("parent_span_id")
+        .filter(|value| !value.is_null())
+        .and_then(|value| {
+            value
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| Some(value.to_string()))
+        })
+        .filter(|value| !value.is_empty() && value != "null")
+}
+
+fn span_parent_map(spans: &[Map<String, Value>]) -> std::collections::HashMap<String, String> {
+    let mut mapping = std::collections::HashMap::new();
+    for span in spans {
+        if let (Some(id), Some(parent)) = (span_id(span), span_parent_id(span)) {
+            mapping.insert(id, parent);
+        }
+    }
+    mapping
+}
+
+fn is_descendant(
+    span: &Map<String, Value>,
+    ancestor_id: &str,
+    parent_of: &std::collections::HashMap<String, String>,
+) -> bool {
+    let mut current = span_parent_id(span);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = current {
+        if id == ancestor_id {
+            return true;
+        }
+        if !seen.insert(id.clone()) {
+            return false;
+        }
+        current = parent_of.get(&id).cloned();
+    }
+    false
 }
 
 fn finish_is_tool(attrs: &Map<String, Value>) -> bool {

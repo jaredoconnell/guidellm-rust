@@ -37,6 +37,13 @@ pub struct OpenaiHttpBackendArgs {
     pub stream: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
+    /// What to do when a client tool-call turn returns no tool calls.
+    /// `error_stop` (default), `ignore_continue`, or `ignore_stop`.
+    #[serde(
+        default = "default_tool_call_missing",
+        skip_serializing_if = "is_default_tool_call_missing"
+    )]
+    pub tool_call_missing_behavior: String,
 }
 
 /// OpenAI-compatible paths this port implements.
@@ -73,6 +80,12 @@ fn default_timeout_connect() -> Option<f64> {
 fn default_true() -> bool {
     true
 }
+fn default_tool_call_missing() -> String {
+    "error_stop".into()
+}
+fn is_default_tool_call_missing(value: &str) -> bool {
+    value == "error_stop"
+}
 
 impl Default for OpenaiHttpBackendArgs {
     fn default() -> Self {
@@ -89,6 +102,7 @@ impl Default for OpenaiHttpBackendArgs {
             validate_backend: true,
             stream: true,
             max_tokens: None,
+            tool_call_missing_behavior: default_tool_call_missing(),
         }
     }
 }
@@ -911,6 +925,12 @@ pub struct WekaTraceArgs {
     pub tools: Option<Value>,
     #[serde(default)]
     pub tool_response_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_response_tokens_stdev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_response_tokens_min: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_response_tokens_max: Option<u64>,
 }
 
 fn default_weka_block() -> u64 {
@@ -1015,19 +1035,135 @@ pub struct SyntheticTextDataArgs {
     pub turns: usize,
     #[serde(default)]
     pub branches: Vec<BranchSpec>,
-    /// Reserved for later tool-call DAG expansion (ignored in v1).
-    #[serde(default, skip_serializing)]
+    /// Main-chain turns that request a client tool call. An int `N` is the
+    /// first `N` turns, `-1` is every turn, and a list is explicit indices.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tool_turns",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub tool_call_turns: Vec<i64>,
-    #[serde(default, skip_serializing)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tool_turns",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub server_tool_call_turns: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_response_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_response_tokens_stdev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_response_tokens_min: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_response_tokens_max: Option<u64>,
+}
+
+fn deserialize_tool_turns<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    coerce_tool_turns(value).map_err(serde::de::Error::custom)
+}
+
+/// Expand `tool_call_turns` the way Python does: a positive int is a prefix
+/// length, `-1` is stored until `turns` is known, and a list is indices.
+pub fn coerce_tool_turns(value: Value) -> Result<Vec<i64>, String> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Number(n) => {
+            let n = n
+                .as_i64()
+                .ok_or_else(|| "tool turns must be integers".to_string())?;
+            if n == -1 {
+                Ok(vec![-1])
+            } else if n < 0 {
+                Err(format!("tool turn count must be >= -1, got {n}"))
+            } else {
+                Ok((0..n).collect())
+            }
+        }
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                let n = item
+                    .as_i64()
+                    .ok_or_else(|| "tool turn indices must be integers".to_string())?;
+                out.push(n);
+            }
+            Ok(out)
+        }
+        Value::String(text) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                coerce_tool_turns(parsed)
+            } else {
+                let n: i64 = text
+                    .parse()
+                    .map_err(|_| format!("invalid tool turns value {text}"))?;
+                coerce_tool_turns(Value::Number(n.into()))
+            }
+        }
+        _ => Err("tool turns must be an int, -1, or a list of indices".into()),
+    }
 }
 
 fn default_turns() -> usize {
     1
 }
 
+fn expand_tool_indices(raw: &[i64], turns: usize, name: &str) -> Result<Vec<usize>, String> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.contains(&-1) {
+        if raw.len() != 1 {
+            return Err(format!("{name}=-1 cannot be combined with other indices"));
+        }
+        return Ok((0..turns).collect());
+    }
+    let mut indices = Vec::new();
+    for value in raw {
+        if *value < 0 {
+            return Err(format!("{name} index {value} is out of range"));
+        }
+        let index = *value as usize;
+        if index >= turns {
+            return Err(format!(
+                "{name} index {index} is out of range for turns={turns}"
+            ));
+        }
+        if !indices.contains(&index) {
+            indices.push(index);
+        }
+    }
+    indices.sort_unstable();
+    Ok(indices)
+}
+
 impl SyntheticTextDataArgs {
+    /// Resolve client and server tool-turn indices against `turns`.
+    pub fn resolved_tool_turns(&self) -> Result<(Vec<usize>, Vec<usize>), String> {
+        let client = expand_tool_indices(&self.tool_call_turns, self.turns, "tool_call_turns")?;
+        let server = expand_tool_indices(
+            &self.server_tool_call_turns,
+            self.turns,
+            "server_tool_call_turns",
+        )?;
+        for index in &client {
+            if server.contains(index) {
+                return Err(format!(
+                    "turn {index} is in both tool_call_turns and server_tool_call_turns"
+                ));
+            }
+        }
+        Ok((client, server))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        self.resolved_tool_turns()?;
         for (i, branch) in self.branches.iter().enumerate() {
             let merge_turn = branch.at_turn + branch.merge_after;
             if merge_turn >= self.turns {

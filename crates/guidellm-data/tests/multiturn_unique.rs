@@ -46,6 +46,11 @@ async fn multiturn_prompts_are_not_identical() {
         branches: vec![],
         tool_call_turns: vec![],
         server_tool_call_turns: vec![],
+        tools: None,
+        tool_response_tokens: None,
+        tool_response_tokens_stdev: None,
+        tool_response_tokens_min: None,
+        tool_response_tokens_max: None,
     };
 
     let mut gen = SyntheticTextGenerator::new(cfg, Arc::new(tokenizer), 42).unwrap();

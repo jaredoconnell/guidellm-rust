@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{GenerationRequest, RequestInfo, UsageMetrics};
+use crate::{GenerationRequest, RequestInfo, ToolCall, ToolResultMessage, UsageMetrics};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GenerationResponse {
@@ -18,6 +18,13 @@ pub struct GenerationResponse {
     /// Backend `metrics` object, passed through when the server sends one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_metrics: Option<serde_json::Value>,
+    /// Parsed assistant tool calls. Omitted from JSON when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    /// Tool-role messages this turn sent, so later history can replay them.
+    /// Not part of the report schema.
+    #[serde(default, skip_serializing)]
+    pub injected_tool_messages: Vec<ToolResultMessage>,
 }
 
 impl GenerationResponse {

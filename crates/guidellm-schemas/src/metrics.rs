@@ -180,6 +180,50 @@ pub struct GenerativeMetrics {
     /// Objective-conforming requests per second over the measurement window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_goodput: Option<f64>,
+    /// Tool-call distributions. Empty when the run did not produce tool calls.
+    #[serde(default, skip_serializing_if = "ToolCallMetrics::is_empty")]
+    pub tool_call: ToolCallMetrics,
+}
+
+/// Completed-request tool-call distributions.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ToolCallMetrics {
+    #[serde(default)]
+    pub tokens: DistributionStats,
+    #[serde(default)]
+    pub mixed_tokens: DistributionStats,
+    #[serde(default)]
+    pub count: DistributionStats,
+}
+
+impl ToolCallMetrics {
+    pub fn is_empty(&self) -> bool {
+        self.tokens.count == 0 && self.mixed_tokens.count == 0 && self.count.count == 0
+    }
+
+    fn from_successful(stats: &[GenerativeRequestStats]) -> Self {
+        let tokens = stats
+            .iter()
+            .filter_map(|item| item.output_metrics.tool_call_tokens.map(|n| n as f64))
+            .collect();
+        let mixed = stats
+            .iter()
+            .filter_map(|item| {
+                item.output_metrics
+                    .mixed_content_tool_tokens
+                    .map(|n| n as f64)
+            })
+            .collect();
+        let count = stats
+            .iter()
+            .filter_map(|item| item.output_metrics.tool_call_count.map(|n| n as f64))
+            .collect();
+        Self {
+            tokens: DistributionStats::from_samples(tokens),
+            mixed_tokens: DistributionStats::from_samples(mixed),
+            count: DistributionStats::from_samples(count),
+        }
+    }
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -747,6 +791,7 @@ impl MetricsAccumulator {
             slo_attainment,
             slo_determined_requests,
             request_goodput,
+            tool_call: ToolCallMetrics::from_successful(&successful),
         };
         if self.defines_arrival_schedule {
             metrics.request_dispatch_delay =

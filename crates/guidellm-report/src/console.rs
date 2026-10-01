@@ -53,6 +53,14 @@ fn render_console_report(
     print_latency(out, report, color)?;
     writeln!(out)?;
     print_throughput(out, report, color)?;
+    if report
+        .benchmarks
+        .iter()
+        .any(|bench| !bench.metrics.tool_call.is_empty())
+    {
+        writeln!(out)?;
+        print_tool_call_metrics(out, report, color)?;
+    }
     writeln!(out)?;
     Ok(())
 }
@@ -507,6 +515,45 @@ fn print_text_metrics(
     print_table(
         out,
         "Text Metrics Statistics (Completed Requests)",
+        &headers,
+        &rows,
+        color,
+    )
+}
+
+fn print_tool_call_metrics(
+    out: &mut impl Write,
+    report: &GenerativeBenchmarksReport,
+    color: bool,
+) -> io::Result<()> {
+    let headers = vec![
+        vec!["Benchmark", "Strategy", ""],
+        vec!["Tokens", "Per Request", "Mdn"],
+        vec!["", "", "p95"],
+        vec!["Mixed Tokens", "Per Request", "Mdn"],
+        vec!["", "", "p95"],
+        vec!["Count", "Per Request", "Mdn"],
+        vec!["", "", "p95"],
+    ];
+    let mut rows = Vec::new();
+    for bench in &report.benchmarks {
+        let tool = &bench.metrics.tool_call;
+        let (tok_mdn, tok_p95) = dist_mdn_p95(&tool.tokens);
+        let (mix_mdn, mix_p95) = dist_mdn_p95(&tool.mixed_tokens);
+        let (cnt_mdn, cnt_p95) = dist_mdn_p95(&tool.count);
+        rows.push(vec![
+            strategy_label(bench),
+            fmt_num(tok_mdn, 1),
+            fmt_num(tok_p95, 1),
+            fmt_num(mix_mdn, 1),
+            fmt_num(mix_p95, 1),
+            fmt_num(cnt_mdn, 1),
+            fmt_num(cnt_p95, 1),
+        ]);
+    }
+    print_table(
+        out,
+        "Tool Call Metrics Statistics (Completed Requests)",
         &headers,
         &rows,
         color,

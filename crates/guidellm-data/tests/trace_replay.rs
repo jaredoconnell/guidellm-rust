@@ -205,4 +205,95 @@ async fn otel_filters_and_history_trace() {
         .values()
         .any(|n| n.request.messages.is_some()));
     assert!(graphs[0].nodes.values().all(|n| n.agent_id == "default"));
+    assert!(graphs[0]
+        .nodes
+        .values()
+        .all(|n| n.request.turn_type == guidellm_schemas::TurnType::Standard));
+}
+
+/// Weka tool rows get synthetic schemas and results, and a chained tool_use keeps tools.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn weka_synthetic_tools_and_chained_injection() {
+    let path = write_jsonl(
+        "weka-tools.jsonl",
+        r#"{"id":"c1","requests":[{"t":1,"in":2,"out":1,"hash_ids":[1],"stop":"tool_use"},{"t":2,"in":2,"out":1,"hash_ids":[2],"input_types":["tool_result"],"stop":"tool_use"},{"t":3,"in":2,"out":1,"hash_ids":[3],"input_types":["text"]}]}"#,
+    );
+    let raw = format!(
+        r#"{{"kind":"weka","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_graphs(&data, &WordTokenizer, 1).await.unwrap();
+    let nodes: Vec<_> = graphs[0].nodes.values().collect();
+    let call = nodes
+        .iter()
+        .find(|n| n.request.turn_type == guidellm_schemas::TurnType::ClientToolCall)
+        .unwrap();
+    assert_eq!(
+        call.request.tools.as_ref().unwrap()[0]["function"]["name"],
+        "get_data"
+    );
+    let injection = nodes
+        .iter()
+        .find(|n| n.request.turn_type == guidellm_schemas::TurnType::ToolResponseInjection)
+        .unwrap();
+    assert_eq!(
+        injection.request.tool_responses,
+        vec!["{\"status\": \"ok\"}".to_string()]
+    );
+    assert!(injection.request.tools.is_some());
+    assert!(!injection.request.skip_backend);
+}
+
+/// OTEL uses recorded tool definitions and results, and ignores input-history tool calls.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn otel_tool_definitions_results_and_plain_history() {
+    let path = write_jsonl(
+        "otel-tools.json",
+        r#"[{"trace_id":"tools","attributes":{"gen_ai.operation.name":"chat","gen_ai.usage.input_tokens":2,"gen_ai.usage.output_tokens":1,"gen_ai.input.messages":[{"role":"user","content":"hi"}],"gen_ai.output.messages":[{"role":"assistant","tool_calls":[{"id":"old","type":"function","function":{"name":"lookup","arguments":"{}"}}]}],"gen_ai.tool.definitions":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"gen_ai.response.finish_reasons":["tool_calls"]},"span_id":"llm1","start_time":"2020-01-01T00:00:00Z"},{"trace_id":"tools","attributes":{"gen_ai.operation.name":"execute_tool","gen_ai.tool.call.result":"from-trace"},"parent_span_id":"llm1","start_time":"2020-01-01T00:00:01Z"},{"trace_id":"plain","attributes":{"gen_ai.operation.name":"chat","gen_ai.usage.input_tokens":2,"gen_ai.usage.output_tokens":1,"gen_ai.input.messages":[{"role":"assistant","tool_calls":[{"id":"old","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"user","content":"next"}],"gen_ai.response.finish_reasons":["stop"]},"start_time":"2020-01-01T00:00:02Z"}]"#,
+    );
+    let raw = format!(
+        r#"{{"kind":"otel","source":{{"kind":"json_file","path":"{}"}},"history":"trace"}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_graphs(&data, &WordTokenizer, 1).await.unwrap();
+    assert_eq!(graphs.len(), 2);
+    let tool_graph = graphs
+        .iter()
+        .find(|g| {
+            g.nodes
+                .values()
+                .any(|n| n.request.turn_type == guidellm_schemas::TurnType::ClientToolCall)
+        })
+        .unwrap();
+    let call = tool_graph
+        .nodes
+        .values()
+        .find(|n| n.request.turn_type == guidellm_schemas::TurnType::ClientToolCall)
+        .unwrap();
+    assert_eq!(
+        call.request.tools.as_ref().unwrap()[0]["function"]["name"],
+        "lookup"
+    );
+    assert!(call.request.output_metrics.text_tokens.is_none());
+    let injection = tool_graph
+        .nodes
+        .values()
+        .find(|n| n.request.turn_type == guidellm_schemas::TurnType::ToolResponseInjection)
+        .unwrap();
+    assert_eq!(
+        injection.request.tool_responses,
+        vec!["from-trace".to_string()]
+    );
+    assert!(!injection.request.skip_backend);
+    let plain = graphs.iter().find(|g| g.nodes.len() == 1).unwrap();
+    assert_eq!(
+        plain.nodes.values().next().unwrap().request.turn_type,
+        guidellm_schemas::TurnType::Standard
+    );
 }

@@ -928,6 +928,7 @@ dependencies = [
  "guidellm-backend",
  "guidellm-config",
  "guidellm-data",
+ "guidellm-mock-server",
  "guidellm-report",
  "guidellm-scheduler",
  "guidellm-schemas",

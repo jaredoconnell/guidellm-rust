@@ -621,7 +621,10 @@ async fn execute_graph(
                     record_trace_completion(&arrival, &completions_c, &info);
                     {
                         let mut guard = state_c.lock();
-                        if info.status == RequestStatus::Errored {
+                        if info.status == RequestStatus::Errored
+                            || info.error.as_deref()
+                                == Some(guidellm_schemas::TOOL_CALL_MISSING_STOP)
+                        {
                             guard.abort();
                         }
                         guard.mark_completed(&node_id, request.clone(), Some(response.clone()));

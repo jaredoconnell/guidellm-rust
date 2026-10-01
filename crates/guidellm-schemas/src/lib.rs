@@ -10,7 +10,7 @@ mod window;
 pub use conversation::*;
 pub use metrics::{
     DistributionStats, GenerativeMetrics, GoodputSlo, MetricsAccumulator, ProgressSnapshot,
-    PyDistribution, StatusMetrics,
+    PyDistribution, StatusMetrics, ToolCallMetrics,
 };
 pub use request::*;
 pub use request_stats::{BenchmarkRequests, GenerativeRequestStats};

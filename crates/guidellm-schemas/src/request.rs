@@ -40,6 +40,70 @@ pub struct UsageMetrics {
     pub total_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
+    /// Output tokens on a tool-only completion (no assistant text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_tokens: Option<u64>,
+    /// Output tokens when the completion has both text and tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mixed_content_tool_tokens: Option<u64>,
+    /// Tool calls in the completion, whether or not text is also present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_count: Option<u64>,
+}
+
+/// Placeholder tool result when a dataset does not supply one.
+pub const DEFAULT_SYNTHETIC_TOOL_RESPONSE: &str = "{\"status\": \"ok\"}";
+
+/// `ignore_stop` sets this on [`RequestInfo::error`] so the scheduler aborts
+/// without marking the request errored.
+pub const TOOL_CALL_MISSING_STOP: &str = "tool_call_missing_stop";
+
+fn default_tool_type() -> String {
+    "function".into()
+}
+
+/// OpenAI function payload inside a tool call. `arguments` is a JSON string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallFunction {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub arguments: String,
+}
+
+/// One assistant tool call, matching the chat-completions wire shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "type", default = "default_tool_type")]
+    pub type_: String,
+    pub function: ToolCallFunction,
+}
+
+/// Tool-role message sent on an injection turn, kept for later history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResultMessage {
+    pub tool_call_id: String,
+    pub content: String,
+}
+
+/// Placeholder schema used when a tool turn has no recorded definitions.
+pub fn default_synthetic_tools() -> Vec<Value> {
+    vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "get_data",
+            "description": "Retrieve data from the system",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The query"}
+                },
+                "required": ["query"]
+            }
+        }
+    })]
 }
 
 impl UsageMetrics {
@@ -66,6 +130,15 @@ impl UsageMetrics {
         }
         if other.cached_tokens.is_some() {
             self.cached_tokens = other.cached_tokens;
+        }
+        if other.tool_call_tokens.is_some() {
+            self.tool_call_tokens = other.tool_call_tokens;
+        }
+        if other.mixed_content_tool_tokens.is_some() {
+            self.mixed_content_tool_tokens = other.mixed_content_tool_tokens;
+        }
+        if other.tool_call_count.is_some() {
+            self.tool_call_count = other.tool_call_count;
         }
         if self.total_tokens.is_none() {
             self.total_tokens = self.text_tokens;
@@ -109,9 +182,18 @@ pub struct GenerationRequest {
     /// synthesizing a single user turn from `text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<Value>>,
-    /// Local DAG step (tool injection pacing). Not sent to the backend.
+    /// Local DAG step. Not sent to the backend.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_backend: bool,
+    /// Chat-completions tool definitions for this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Value>>,
+    /// `"required"` or `"auto"` when this turn should emit tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<String>,
+    /// Mock tool results for an injection turn, one string per expected call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_responses: Vec<String>,
 }
 
 fn new_request_id() -> String {
@@ -132,6 +214,9 @@ impl GenerationRequest {
             prefix: None,
             messages: None,
             skip_backend: false,
+            tools: None,
+            tool_choice: None,
+            tool_responses: Vec::new(),
         }
     }
 }

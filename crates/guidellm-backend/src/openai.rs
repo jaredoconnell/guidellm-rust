@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use guidellm_config::{OpenaiHttpBackendArgs, RequestFormat};
 use guidellm_schemas::{
-    GenerationRequest, GenerationResponse, RequestInfo, RequestStatus, UsageMetrics,
+    GenerationRequest, GenerationResponse, RequestInfo, RequestStatus, ToolCall, ToolCallFunction,
+    ToolResultMessage, TurnType, UsageMetrics, DEFAULT_SYNTHETIC_TOOL_RESPONSE,
+    TOOL_CALL_MISSING_STOP,
 };
 use reqwest::Client;
 use serde_json::{json, Map, Value};
@@ -48,7 +50,17 @@ impl OpenaiHttpBackend {
     ) -> Result<Value, BackendError> {
         match self.args.request_format {
             RequestFormat::ChatCompletions => Ok(build_chat_body(&self.args, request, history)),
-            RequestFormat::Completions => Ok(build_completions_body(&self.args, request, history)),
+            RequestFormat::Completions => {
+                if matches!(
+                    request.turn_type,
+                    TurnType::ClientToolCall | TurnType::ToolResponseInjection
+                ) {
+                    return Err(BackendError::UnsupportedFormat(
+                        "tool turns require request_format=/v1/chat/completions".into(),
+                    ));
+                }
+                Ok(build_completions_body(&self.args, request, history))
+            }
         }
     }
 }
@@ -111,47 +123,91 @@ fn encode_request_args(body: &Value, stream: bool) -> String {
     .unwrap_or_else(|_| "{}".into())
 }
 
+fn history_message_json(message: &HistoryMessage) -> Value {
+    if message.role == "tool" {
+        return json!({
+            "role": "tool",
+            "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
+            "content": message.content,
+        });
+    }
+    if message.role == "assistant" {
+        if let Some(calls) = &message.tool_calls {
+            let content = if message.content.is_empty() {
+                Value::Null
+            } else {
+                text_content_parts(&message.content)
+            };
+            return json!({
+                "role": "assistant",
+                "content": content,
+                "tool_calls": calls,
+            });
+        }
+    }
+    json!({"role": message.role, "content": text_content_parts(&message.content)})
+}
+
+/// Live tool-call ids from the previous assistant turn, not ids stored in a trace.
+fn pending_tool_calls(history: &[HistoryMessage]) -> Vec<ToolCall> {
+    history
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant")
+        .and_then(|message| message.tool_calls.clone())
+        .unwrap_or_default()
+}
+
+fn injection_tool_messages(
+    request: &GenerationRequest,
+    history: &[HistoryMessage],
+) -> Vec<ToolResultMessage> {
+    if request.turn_type != TurnType::ToolResponseInjection {
+        return Vec::new();
+    }
+    pending_tool_calls(history)
+        .into_iter()
+        .enumerate()
+        .map(|(index, call)| ToolResultMessage {
+            tool_call_id: call.id,
+            content: request
+                .tool_responses
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_SYNTHETIC_TOOL_RESPONSE.to_string()),
+        })
+        .collect()
+}
+
 fn build_chat_body(
     args: &OpenaiHttpBackendArgs,
     request: &GenerationRequest,
     history: &[HistoryMessage],
 ) -> Value {
-    if let Some(recorded) = &request.messages {
-        let mut body = Map::new();
-        if !args.model.is_empty() {
-            body.insert("model".into(), json!(args.model));
+    let injected = injection_tool_messages(request, history);
+    let mut messages = if let Some(recorded) = &request.messages {
+        recorded.clone()
+    } else {
+        let mut messages = Vec::new();
+        if let Some(prefix) = &request.prefix {
+            if history.is_empty() {
+                messages.push(json!({"role": "system", "content": text_content_parts(prefix)}));
+            }
         }
-        body.insert("messages".into(), Value::Array(recorded.clone()));
-        body.insert("stream".into(), json!(args.stream));
-        if args.stream {
-            body.insert(
-                "stream_options".into(),
-                json!({
-                    "include_usage": true,
-                    "continuous_usage_stats": true,
-                }),
-            );
+        for message in history {
+            messages.push(history_message_json(message));
         }
-        if let Some(max) = request.output_metrics.text_tokens.or(args.max_tokens) {
-            body.insert("max_completion_tokens".into(), json!(max));
-            body.insert("max_tokens".into(), json!(max));
-            body.insert("ignore_eos".into(), json!(true));
-            body.insert("stop".into(), Value::Null);
+        if let Some(text) = &request.text {
+            messages.push(json!({"role": "user", "content": text_content_parts(text)}));
         }
-        return Value::Object(body);
-    }
-
-    let mut messages = Vec::new();
-    if let Some(prefix) = &request.prefix {
-        if history.is_empty() {
-            messages.push(json!({"role": "system", "content": text_content_parts(prefix)}));
-        }
-    }
-    for h in history {
-        messages.push(json!({"role": h.role, "content": text_content_parts(&h.content)}));
-    }
-    if let Some(text) = &request.text {
-        messages.push(json!({"role": "user", "content": text_content_parts(text)}));
+        messages
+    };
+    for injected in &injected {
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": injected.tool_call_id,
+            "content": injected.content,
+        }));
     }
 
     let mut body = Map::new();
@@ -169,14 +225,39 @@ fn build_chat_body(
             }),
         );
     }
-    if let Some(max) = request.output_metrics.text_tokens.or(args.max_tokens) {
-        body.insert("max_completion_tokens".into(), json!(max));
-        body.insert("max_tokens".into(), json!(max));
-        // Match Python synthetic fixed-output behavior on vLLM.
-        body.insert("ignore_eos".into(), json!(true));
-        body.insert("stop".into(), Value::Null);
+    let chained = request.tools.is_some() && request.turn_type == TurnType::ToolResponseInjection;
+    let constrain = request.turn_type == TurnType::ClientToolCall || chained;
+    if !constrain {
+        if let Some(max) = request.output_metrics.text_tokens.or(args.max_tokens) {
+            body.insert("max_completion_tokens".into(), json!(max));
+            body.insert("max_tokens".into(), json!(max));
+            // Match Python synthetic fixed-output behavior on vLLM.
+            body.insert("ignore_eos".into(), json!(true));
+            body.insert("stop".into(), Value::Null);
+        }
     }
+    apply_tool_fields(&mut body, request);
     Value::Object(body)
+}
+
+fn apply_tool_fields(body: &mut Map<String, Value>, request: &GenerationRequest) {
+    let Some(tools) = &request.tools else {
+        body.remove("tool_choice");
+        return;
+    };
+    // Server-side tools are configured on the server, not this request.
+    if request.turn_type == TurnType::ServerToolCall {
+        return;
+    }
+    body.insert("tools".into(), Value::Array(tools.clone()));
+    let requests_tools = request.turn_type == TurnType::ClientToolCall
+        || request.turn_type == TurnType::ToolResponseInjection;
+    let choice = if requests_tools {
+        request.tool_choice.as_deref().unwrap_or("required")
+    } else {
+        "none"
+    };
+    body.insert("tool_choice".into(), json!(choice));
 }
 
 fn build_completions_body(
@@ -230,6 +311,8 @@ struct StreamState {
     first_output_token_at: Option<f64>,
     last_token_at: Option<f64>,
     request_start: Option<f64>,
+    /// Partial tool calls keyed by stream index.
+    tool_calls: Vec<ToolCall>,
 }
 
 impl StreamState {
@@ -274,30 +357,157 @@ impl StreamState {
         };
         if let Some(content) = content {
             if !content.is_empty() {
-                let t = now();
-                if self.first_token_at.is_none() {
-                    self.first_token_at = Some(t);
-                }
-                if self.first_output_token_at.is_none() {
-                    self.first_output_token_at = Some(t);
-                }
-                self.last_token_at = Some(t);
-                self.token_iterations += 1;
+                self.note_token();
                 self.text.push_str(&content);
+            }
+        }
+        if is_chat {
+            if let Some(deltas) = chunk
+                .pointer("/choices/0/delta/tool_calls")
+                .and_then(|v| v.as_array())
+            {
+                if !deltas.is_empty() {
+                    self.note_token();
+                }
+                for delta in deltas {
+                    self.merge_tool_delta(delta);
+                }
             }
         }
         false
     }
 
-    fn compile(&self, request: &GenerationRequest) -> GenerationResponse {
-        let (input, output) = extract_metrics(self.usage.as_ref(), &self.text);
-        GenerationResponse {
-            request_id: Some(request.request_id.clone()),
-            response_id: self.response_id.clone(),
-            text: Some(self.text.clone()),
-            input_metrics: input,
-            output_metrics: output,
-            response_metrics: self.response_metrics.clone(),
+    fn note_token(&mut self) {
+        let t = now();
+        if self.first_token_at.is_none() {
+            self.first_token_at = Some(t);
+        }
+        if self.first_output_token_at.is_none() {
+            self.first_output_token_at = Some(t);
+        }
+        self.last_token_at = Some(t);
+        self.token_iterations += 1;
+    }
+
+    fn merge_tool_delta(&mut self, delta: &Value) {
+        let index = delta.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        if self.tool_calls.len() <= index {
+            self.tool_calls.resize(
+                index + 1,
+                ToolCall {
+                    id: String::new(),
+                    type_: "function".into(),
+                    function: ToolCallFunction {
+                        name: String::new(),
+                        arguments: String::new(),
+                    },
+                },
+            );
+        }
+        let call = &mut self.tool_calls[index];
+        if let Some(id) = delta.get("id").and_then(|v| v.as_str()) {
+            if !id.is_empty() {
+                call.id = id.to_string();
+            }
+        }
+        if let Some(kind) = delta.get("type").and_then(|v| v.as_str()) {
+            call.type_ = kind.to_string();
+        }
+        if let Some(function) = delta.get("function") {
+            if let Some(name) = function.get("name").and_then(|v| v.as_str()) {
+                call.function.name.push_str(name);
+            }
+            if let Some(arguments) = function.get("arguments").and_then(|v| v.as_str()) {
+                call.function.arguments.push_str(arguments);
+            }
+        }
+    }
+
+    fn compile(
+        &self,
+        request: &GenerationRequest,
+        history: &[HistoryMessage],
+    ) -> GenerationResponse {
+        let text = if self.text.is_empty() {
+            None
+        } else {
+            Some(self.text.clone())
+        };
+        let tool_calls = if self.tool_calls.is_empty() {
+            None
+        } else {
+            Some(self.tool_calls.clone())
+        };
+        finish_response(
+            request,
+            history,
+            self.response_id.clone(),
+            text,
+            tool_calls,
+            self.usage.as_ref(),
+            self.response_metrics.clone(),
+        )
+    }
+}
+
+fn parse_tool_calls(value: Option<&Value>) -> Option<Vec<ToolCall>> {
+    let calls = serde_json::from_value::<Vec<ToolCall>>(value?.clone()).ok()?;
+    if calls.is_empty() {
+        None
+    } else {
+        Some(calls)
+    }
+}
+
+fn finish_response(
+    request: &GenerationRequest,
+    history: &[HistoryMessage],
+    response_id: Option<String>,
+    text: Option<String>,
+    tool_calls: Option<Vec<ToolCall>>,
+    usage: Option<&Value>,
+    response_metrics: Option<Value>,
+) -> GenerationResponse {
+    let text_for_metrics = text.as_deref().unwrap_or("");
+    let (input, mut output) = extract_metrics(usage, text_for_metrics);
+    if let Some(calls) = &tool_calls {
+        output.tool_call_count = Some(calls.len() as u64);
+        if text.is_none() {
+            output.tool_call_tokens = output.text_tokens;
+        } else {
+            output.mixed_content_tool_tokens = output.text_tokens;
+        }
+    }
+    GenerationResponse {
+        request_id: Some(request.request_id.clone()),
+        response_id,
+        text,
+        input_metrics: input,
+        output_metrics: output,
+        response_metrics,
+        tool_calls,
+        injected_tool_messages: injection_tool_messages(request, history),
+    }
+}
+
+fn apply_missing_tool_call(
+    info: &mut RequestInfo,
+    request: &GenerationRequest,
+    response: &GenerationResponse,
+    behavior: &str,
+) {
+    if request.turn_type != TurnType::ClientToolCall || response.tool_calls.is_some() {
+        return;
+    }
+    match behavior {
+        "ignore_continue" => {}
+        "ignore_stop" => {
+            info.status = RequestStatus::Cancelled;
+            info.error = Some(TOOL_CALL_MISSING_STOP.to_string());
+        }
+        _ => {
+            info.status = RequestStatus::Errored;
+            info.error = Some("expected a tool call but the model returned none".into());
         }
     }
 }
@@ -468,29 +678,37 @@ impl Backend for OpenaiHttpBackend {
                     request_args: request_args.clone(),
                 });
             }
-            let text = if is_chat {
+            let raw_text = if is_chat {
                 data.pointer("/choices/0/message/content")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string()
             } else {
-                data.pointer("/choices/0/text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string()
+                data.pointer("/choices/0/text").and_then(|v| v.as_str())
+            };
+            let text = raw_text.filter(|text| !text.is_empty()).map(str::to_string);
+            let tool_calls = if is_chat {
+                parse_tool_calls(data.pointer("/choices/0/message/tool_calls"))
+            } else {
+                None
             };
             let response_id = data.get("id").and_then(|v| v.as_str()).map(str::to_string);
-            let (input, output) = extract_metrics(data.get("usage"), &text);
             info.status = RequestStatus::Completed;
+            let response = finish_response(
+                request,
+                history,
+                response_id,
+                text,
+                tool_calls,
+                data.get("usage"),
+                data.get("metrics").filter(|v| !v.is_null()).cloned(),
+            );
+            apply_missing_tool_call(
+                &mut info,
+                request,
+                &response,
+                &self.args.tool_call_missing_behavior,
+            );
             return Ok(ResolveOutcome {
-                response: GenerationResponse {
-                    request_id: Some(request.request_id.clone()),
-                    response_id,
-                    text: Some(text),
-                    input_metrics: input,
-                    output_metrics: output,
-                    response_metrics: data.get("metrics").filter(|v| !v.is_null()).cloned(),
-                },
+                response,
                 info,
                 request_args: request_args.clone(),
             });
@@ -558,8 +776,15 @@ impl Backend for OpenaiHttpBackend {
                                     apply_stream_timings(&mut info, &state);
                                     info.status = RequestStatus::Completed;
                                     info.timings.resolve_end = Some(now());
+                                    let response = state.compile(request, history);
+                                    apply_missing_tool_call(
+                                        &mut info,
+                                        request,
+                                        &response,
+                                        &self.args.tool_call_missing_behavior,
+                                    );
                                     return Ok(ResolveOutcome {
-                                        response: state.compile(request),
+                                        response,
                                         info,
                                         request_args: request_args.clone(),
                                     });
@@ -578,7 +803,7 @@ impl Backend for OpenaiHttpBackend {
                             info.timings.resolve_end = Some(now());
                             apply_stream_timings(&mut info, &state);
                             return Ok(ResolveOutcome {
-                                response: state.compile(request),
+                                response: state.compile(request, history),
                                 info,
                                 request_args: request_args.clone(),
                             });
@@ -599,7 +824,7 @@ impl Backend for OpenaiHttpBackend {
         info.timings.resolve_end = Some(now());
 
         // Critical: compile partial usage before surfacing cancel.
-        let response = state.compile(request);
+        let response = state.compile(request, history);
         if cancelled || cancel.is_cancelled() {
             debug!(
                 tokens = ?response.output_metrics.text_tokens,
@@ -608,6 +833,12 @@ impl Backend for OpenaiHttpBackend {
             info.status = RequestStatus::Cancelled;
         } else {
             info.status = RequestStatus::Completed;
+            apply_missing_tool_call(
+                &mut info,
+                request,
+                &response,
+                &self.args.tool_call_missing_behavior,
+            );
         }
         Ok(ResolveOutcome {
             response,
@@ -648,6 +879,7 @@ mod body_tests {
         let history = [HistoryMessage {
             role: "user".into(),
             content: "prev".into(),
+            ..Default::default()
         }];
         let body = build_chat_body(&args, &request, &history);
         assert_eq!(body["model"], "m");
@@ -656,5 +888,94 @@ mod body_tests {
         assert_eq!(body["max_tokens"], 5);
         assert_eq!(body["messages"][0]["content"][0]["text"], "prev");
         assert_eq!(body["messages"][1]["content"][0]["text"], "next");
+    }
+
+    /// Client tool turns send tools, omit length caps, and injection rebinds live ids.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn tool_call_body_and_live_id_rebinding() {
+        let args = OpenaiHttpBackendArgs {
+            model: "m".into(),
+            stream: false,
+            max_tokens: Some(9),
+            ..Default::default()
+        };
+        let mut call = GenerationRequest::new("ask", 2, Some(8));
+        call.turn_type = TurnType::ClientToolCall;
+        call.tools = Some(guidellm_schemas::default_synthetic_tools());
+        call.tool_choice = Some("required".into());
+        let body = build_chat_body(&args, &call, &[]);
+        assert_eq!(body["tool_choice"], "required");
+        assert_eq!(body["tools"][0]["function"]["name"], "get_data");
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("ignore_eos").is_none());
+
+        let mut standard = GenerationRequest::new("later", 2, Some(3));
+        standard.tools = Some(guidellm_schemas::default_synthetic_tools());
+        let plain = build_chat_body(&args, &standard, &[]);
+        assert_eq!(plain["tool_choice"], "none");
+        assert_eq!(plain["max_tokens"], 3);
+
+        let mut injection = GenerationRequest::new("", 0, Some(4));
+        injection.turn_type = TurnType::ToolResponseInjection;
+        injection.text = None;
+        injection.tool_responses = vec!["{\"status\": \"ok\"}".into()];
+        let history = [HistoryMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: Some(vec![ToolCall {
+                id: "call_live".into(),
+                type_: "function".into(),
+                function: ToolCallFunction {
+                    name: "get_data".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+            tool_call_id: None,
+        }];
+        let injected = build_chat_body(&args, &injection, &history);
+        assert_eq!(injected["messages"][1]["role"], "tool");
+        assert_eq!(injected["messages"][1]["tool_call_id"], "call_live");
+        assert_eq!(injected["messages"][1]["content"], "{\"status\": \"ok\"}");
+    }
+
+    /// Streamed tool-call fragments assemble into one call, and a miss can fail the turn.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn stream_tool_calls_and_missing_behavior() {
+        let mut state = StreamState::default();
+        assert!(!state.add_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_data","arguments":""}}]}}]}"#,
+            true,
+        ));
+        assert!(!state.add_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#,
+            true,
+        ));
+        let request = GenerationRequest::new("ask", 1, None);
+        let response = state.compile(&request, &[]);
+        let calls = response.tool_calls.unwrap();
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "get_data");
+        assert_eq!(calls[0].function.arguments, "{}");
+
+        let mut info = RequestInfo {
+            status: RequestStatus::Completed,
+            ..Default::default()
+        };
+        let mut missing = GenerationRequest::new("ask", 1, None);
+        missing.turn_type = TurnType::ClientToolCall;
+        let empty = GenerationResponse::default();
+        apply_missing_tool_call(&mut info, &missing, &empty, "error_stop");
+        assert_eq!(info.status, RequestStatus::Errored);
+        apply_missing_tool_call(&mut info, &missing, &empty, "ignore_stop");
+        assert_eq!(info.status, RequestStatus::Cancelled);
+        assert_eq!(info.error.as_deref(), Some(TOOL_CALL_MISSING_STOP));
+        info.status = RequestStatus::Completed;
+        info.error = None;
+        apply_missing_tool_call(&mut info, &missing, &empty, "ignore_continue");
+        assert_eq!(info.status, RequestStatus::Completed);
     }
 }
