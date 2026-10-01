@@ -47,8 +47,8 @@ async fn max_requests_exact_count() {
     let strategy = StrategyConfig {
         streams: 1,
         strategy_index: 0,
-        warmup: None,
-        cooldown: None,
+        warmup: Default::default(),
+        cooldown: Default::default(),
         arrival: ArrivalPlan::ClosedLoop,
     };
     let scheduler = Scheduler::new(backend, &constraints, &strategy, CancellationToken::new());
@@ -88,8 +88,8 @@ async fn scope_all_stop_reason() {
     let strategy = StrategyConfig {
         streams: 1,
         strategy_index: 0,
-        warmup: None,
-        cooldown: None,
+        warmup: Default::default(),
+        cooldown: Default::default(),
         arrival: ArrivalPlan::ClosedLoop,
     };
     let scheduler = Scheduler::new(backend, &constraints, &strategy, CancellationToken::new());
@@ -98,8 +98,8 @@ async fn scope_all_stop_reason() {
     assert_eq!(reason, StrategyStopReason::ConstraintAll);
     assert!(rx.try_recv().is_ok());
     let _ = ProfileArgs::Synchronous {
-        warmup: None,
-        cooldown: None,
+        warmup: Default::default(),
+        cooldown: Default::default(),
         rampup_duration: None,
     };
 }

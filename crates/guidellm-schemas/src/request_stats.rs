@@ -24,6 +24,9 @@ pub struct GenerativeRequestStats {
     pub info: RequestInfo,
     pub input_metrics: UsageMetrics,
     pub output_metrics: UsageMetrics,
+    /// Backend-reported per-request metrics, unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_metrics: Option<serde_json::Value>,
     // Computed fields (Python @computed_field) — stored so JSON matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_start_time: Option<f64>,
@@ -217,6 +220,10 @@ impl GenerativeRequestStats {
             info,
             input_metrics: input,
             output_metrics: output,
+            response_metrics: result
+                .response
+                .as_ref()
+                .and_then(|response| response.response_metrics.clone()),
             request_start_time,
             request_end_time,
             request_latency,

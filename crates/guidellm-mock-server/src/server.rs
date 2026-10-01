@@ -418,8 +418,14 @@ impl State {
         include_usage: bool,
     ) -> RespBody {
         let chunk = frames.chunk_owned(&self.templates);
-        let tail =
-            body::stream_tail(&self.pool, &self.templates, frames, tokens, include_usage, usage);
+        let tail = body::stream_tail(
+            &self.pool,
+            &self.templates,
+            frames,
+            tokens,
+            include_usage,
+            usage,
+        );
         let mode = self.delay;
         let ttft_ms = self.config.ttft_ms;
         let ttft_std = self.config.ttft_ms_std;

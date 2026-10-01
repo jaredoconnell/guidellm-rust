@@ -15,6 +15,9 @@ pub struct GenerationResponse {
     pub input_metrics: UsageMetrics,
     #[serde(default)]
     pub output_metrics: UsageMetrics,
+    /// Backend `metrics` object, passed through when the server sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_metrics: Option<serde_json::Value>,
 }
 
 impl GenerationResponse {

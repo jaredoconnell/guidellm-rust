@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BenchmarkRequests, GenerativeRequestStats, RequestResult, RequestStatus, UsageMetrics,
+    event_overlaps, BenchmarkRequests, GenerativeRequestStats, MeasurementWindow, RequestResult,
+    RequestSpan, RequestStatus, UsageMetrics,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -20,17 +21,25 @@ pub struct DistributionStats {
     pub max: Option<f64>,
     #[serde(default)]
     pub percentiles: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_ci: Option<ConfidenceInterval>,
 }
 
 impl DistributionStats {
-    pub fn from_samples(mut samples: Vec<f64>) -> Self {
+    pub fn from_samples(samples: Vec<f64>) -> Self {
+        Self::from_samples_ci(samples, None)
+    }
+
+    /// Once-per-request samples. `confidence` adds a mean interval when at least two samples exist.
+    pub fn from_samples_ci(mut samples: Vec<f64>, confidence: Option<f64>) -> Self {
         if samples.is_empty() {
             return Self::default();
         }
         samples.sort_unstable_by(f64::total_cmp);
         let count = samples.len() as u64;
         let sum: f64 = samples.iter().sum();
-        let mean = Some(sum / count as f64);
+        let mean_v = sum / count as f64;
+        let mean = Some(mean_v);
         let median = Some(percentile_sorted(&samples, 50.0));
         let min = samples.first().copied();
         let max = samples.last().copied();
@@ -41,6 +50,13 @@ impl DistributionStats {
                 serde_json::json!(percentile_sorted(&samples, p)),
             );
         }
+        let mean_ci = confidence.and_then(|level| {
+            if count < 2 {
+                return None;
+            }
+            let variance = samples.iter().map(|v| (v - mean_v).powi(2)).sum::<f64>() / count as f64;
+            mean_confidence_interval(count, mean_v, variance.sqrt(), level)
+        });
         Self {
             count,
             mean,
@@ -48,6 +64,7 @@ impl DistributionStats {
             min,
             max,
             percentiles,
+            mean_ci,
         }
     }
 
@@ -151,6 +168,64 @@ pub struct GenerativeMetrics {
     /// Null when every request is turn 0.
     #[serde(default)]
     pub turns: Option<Vec<TurnMetrics>>,
+    /// Counts of requests whose lifetime overlaps the measurement window.
+    #[serde(default)]
+    pub request_totals: TurnTotals,
+    /// Fraction of evaluable requests meeting every configured objective.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slo_attainment: Option<f64>,
+    /// Requests attainment is averaged over. Zero when no objectives are set.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub slo_determined_requests: u64,
+    /// Objective-conforming requests per second over the measurement window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_goodput: Option<f64>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Per-request latency objectives. Unset objectives are ignored.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GoodputSlo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpot_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2el_ms: Option<f64>,
+}
+
+impl GoodputSlo {
+    pub fn is_active(&self) -> bool {
+        self.ttft_ms.is_some() || self.tpot_ms.is_some() || self.e2el_ms.is_some()
+    }
+
+    /// `Some(true)` conforming, `Some(false)` violating, `None` undetermined.
+    pub fn is_conforming(
+        &self,
+        ttft_ms: Option<f64>,
+        tpot_ms: Option<f64>,
+        e2el_ms: Option<f64>,
+    ) -> Option<bool> {
+        let pairs = [
+            (ttft_ms, self.ttft_ms),
+            (tpot_ms, self.tpot_ms),
+            (e2el_ms, self.e2el_ms),
+        ];
+        let mut conforming = true;
+        for (value, objective) in pairs {
+            let Some(objective) = objective else {
+                continue;
+            };
+            let value = value?;
+            if value > objective {
+                conforming = false;
+            }
+        }
+        Some(conforming)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -241,16 +316,25 @@ impl BucketAcc {
         }
     }
 
-    fn into_metrics(self) -> StatusMetrics {
+    fn into_metrics(self, confidence: Option<f64>) -> StatusMetrics {
         StatusMetrics {
             request_count: self.request_count,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
-            input_tokens_per_request: DistributionStats::from_samples(self.input_token_samples),
-            output_tokens_per_request: DistributionStats::from_samples(self.output_token_samples),
-            total_tokens_per_request: DistributionStats::from_samples(self.total_token_samples),
-            request_latency_ms: DistributionStats::from_samples(self.latencies_ms),
-            time_to_first_token_ms: DistributionStats::from_samples(self.ttft_ms),
+            input_tokens_per_request: DistributionStats::from_samples_ci(
+                self.input_token_samples,
+                confidence,
+            ),
+            output_tokens_per_request: DistributionStats::from_samples_ci(
+                self.output_token_samples,
+                confidence,
+            ),
+            total_tokens_per_request: DistributionStats::from_samples_ci(
+                self.total_token_samples,
+                confidence,
+            ),
+            request_latency_ms: DistributionStats::from_samples_ci(self.latencies_ms, confidence),
+            time_to_first_token_ms: DistributionStats::from_samples_ci(self.ttft_ms, confidence),
             time_to_first_output_token_ms: DistributionStats::from_samples(self.ttfo_ms),
             time_per_output_token_ms: DistributionStats::from_samples(self.tpot_ms),
             inter_token_latency_ms: DistributionStats::from_samples(self.itl_ms),
@@ -290,7 +374,8 @@ pub struct MetricsAccumulator {
     sample_size: Option<usize>,
     defines_arrival_schedule: bool,
     confidence: Option<f64>,
-    schedule_samples: Vec<ScheduleSample>,
+    /// Every terminal request, in completion order. Compile filters this list.
+    terminal: Vec<GenerativeRequestStats>,
     successful: BucketAcc,
     incomplete: BucketAcc,
     errored: BucketAcc,
@@ -425,21 +510,7 @@ impl MetricsAccumulator {
         }
 
         let stats = GenerativeRequestStats::from_result(result, self.prefer_response_metrics);
-        self.schedule_samples.push(ScheduleSample {
-            successful: result.info.status == RequestStatus::Completed,
-            errored: result.info.status == RequestStatus::Errored,
-            incomplete: result.info.status == RequestStatus::Cancelled
-                && result.info.timings.resolve_start.is_some(),
-            dispatch: stats.request_dispatch_delay,
-            scheduled: stats.request_scheduled_latency,
-            predecessor: stats.turn_predecessor_delay,
-            scheduling: stats.turn_scheduling_delay,
-            turn_index: result.info.turn_index,
-            latency_ms: stats.request_latency.map(|s| s * 1000.0),
-            prompt_tokens: stats.prompt_tokens.map(|n| n as f64),
-            ttft_ms: stats.time_to_first_token_ms,
-            itl_ms: stats.inter_token_latency_ms,
-        });
+        self.terminal.push(stats.clone());
         match result.info.status {
             RequestStatus::Completed => {
                 self.successful.update(&input, &output, &result.info);
@@ -457,43 +528,210 @@ impl MetricsAccumulator {
         }
     }
 
+    pub fn spans(&self) -> Vec<RequestSpan> {
+        self.terminal
+            .iter()
+            .map(|stats| RequestSpan {
+                start: stats.request_start_time,
+                end: stats.request_end_time,
+            })
+            .collect()
+    }
+
     pub fn compile(self) -> (GenerativeMetrics, BenchmarkRequests) {
-        let successful = self.successful.into_metrics();
-        let incomplete = self.incomplete.into_metrics();
-        let errored = self.errored.into_metrics();
-        let duration = match (self.start, self.end) {
-            (Some(s), Some(e)) => (e - s).max(0.0),
-            _ => 0.0,
+        let spans = self.spans();
+        let window = MeasurementWindow::enclosing(self.start.unwrap_or(0.0), &spans);
+        self.compile_window(&window, None)
+    }
+
+    /// Compile using a measurement window. `slo` enables attainment and goodput.
+    pub fn compile_window(
+        self,
+        window: &MeasurementWindow,
+        slo: Option<&GoodputSlo>,
+    ) -> (GenerativeMetrics, BenchmarkRequests) {
+        let in_request = |stats: &&GenerativeRequestStats| {
+            event_overlaps(
+                stats.request_start_time,
+                stats.request_end_time,
+                window.measure_start,
+                window.measure_end,
+            )
         };
+        let successful: Vec<_> = self
+            .terminal
+            .iter()
+            .filter(|s| s.info.status == RequestStatus::Completed)
+            .filter(in_request)
+            .cloned()
+            .collect();
+        let incomplete: Vec<_> = self
+            .terminal
+            .iter()
+            .filter(|s| {
+                s.info.status == RequestStatus::Cancelled && s.info.timings.resolve_start.is_some()
+            })
+            .filter(in_request)
+            .cloned()
+            .collect();
+        let errored: Vec<_> = self
+            .terminal
+            .iter()
+            .filter(|s| s.info.status == RequestStatus::Errored)
+            .filter(in_request)
+            .cloned()
+            .collect();
+
+        let ttft = |stats: &GenerativeRequestStats| {
+            event_overlaps(
+                stats.request_start_time,
+                stats.info.timings.first_token_iteration,
+                window.measure_start,
+                window.measure_end,
+            )
+        };
+        let ttfot = |stats: &GenerativeRequestStats| {
+            event_overlaps(
+                stats.request_start_time,
+                stats
+                    .info
+                    .timings
+                    .first_output_token_iteration
+                    .or(stats.info.timings.first_token_iteration),
+                window.measure_start,
+                window.measure_end,
+            )
+        };
+        let itl = |stats: &GenerativeRequestStats| {
+            event_overlaps(
+                stats.info.timings.first_token_iteration,
+                stats.request_end_time,
+                window.measure_start,
+                window.measure_end,
+            )
+        };
+
+        let confidence = self.confidence;
+        let successful_m = bucket_from(
+            &successful,
+            &successful
+                .iter()
+                .filter(|s| ttft(s))
+                .cloned()
+                .collect::<Vec<_>>(),
+            &successful
+                .iter()
+                .filter(|s| ttfot(s))
+                .cloned()
+                .collect::<Vec<_>>(),
+            &successful
+                .iter()
+                .filter(|s| itl(s))
+                .cloned()
+                .collect::<Vec<_>>(),
+            confidence,
+        );
+        let incomplete_m = bucket_from(
+            &incomplete,
+            &incomplete
+                .iter()
+                .filter(|s| ttft(s))
+                .cloned()
+                .collect::<Vec<_>>(),
+            &incomplete
+                .iter()
+                .filter(|s| ttfot(s))
+                .cloned()
+                .collect::<Vec<_>>(),
+            &incomplete
+                .iter()
+                .filter(|s| itl(s))
+                .cloned()
+                .collect::<Vec<_>>(),
+            confidence,
+        );
+        let errored_m = bucket_from(
+            &errored,
+            &errored
+                .iter()
+                .filter(|s| ttft(s))
+                .cloned()
+                .collect::<Vec<_>>(),
+            &errored
+                .iter()
+                .filter(|s| ttfot(s))
+                .cloned()
+                .collect::<Vec<_>>(),
+            &errored
+                .iter()
+                .filter(|s| itl(s))
+                .cloned()
+                .collect::<Vec<_>>(),
+            confidence,
+        );
+
+        let duration = window.measure_duration();
+        let denom = if duration > 0.0 { duration } else { 1.0 };
+        let prompt_tokens = token_weight_in_window(
+            successful
+                .iter()
+                .chain(incomplete.iter())
+                .chain(errored.iter()),
+            window,
+            true,
+        );
+        let output_tokens = token_weight_in_window(
+            successful
+                .iter()
+                .chain(incomplete.iter())
+                .chain(errored.iter()),
+            window,
+            false,
+        );
+        let request_ends = successful
+            .iter()
+            .chain(incomplete.iter())
+            .chain(errored.iter())
+            .filter(|stats| {
+                stats
+                    .request_end_time
+                    .is_some_and(|end| end >= window.measure_start && end <= window.measure_end)
+            })
+            .count();
+        let rps = request_ends as f64 / denom;
+        let itps = prompt_tokens / denom;
+        let otps = output_tokens / denom;
+
+        let request_totals = TurnTotals {
+            successful: successful.len() as u64,
+            incomplete: incomplete.len() as u64,
+            errored: errored.len() as u64,
+            total: (successful.len() + incomplete.len() + errored.len()) as u64,
+        };
+        let (slo_attainment, slo_determined_requests, request_goodput) =
+            compile_goodput(slo, &successful, &errored, duration);
+
+        let overlapped: Vec<GenerativeRequestStats> = successful
+            .iter()
+            .cloned()
+            .chain(incomplete.iter().cloned())
+            .chain(errored.iter().cloned())
+            .collect();
+        let samples = schedule_samples(&overlapped);
         let total = StatusMetrics {
-            request_count: successful.request_count
-                + incomplete.request_count
-                + errored.request_count,
-            input_tokens: successful.input_tokens + incomplete.input_tokens + errored.input_tokens,
-            output_tokens: successful.output_tokens
-                + incomplete.output_tokens
-                + errored.output_tokens,
+            request_count: request_totals.total,
+            input_tokens: successful_m.input_tokens
+                + incomplete_m.input_tokens
+                + errored_m.input_tokens,
+            output_tokens: successful_m.output_tokens
+                + incomplete_m.output_tokens
+                + errored_m.output_tokens,
             ..Default::default()
         };
-        let rps = if duration > 0.0 {
-            total.request_count as f64 / duration
-        } else {
-            0.0
-        };
-        let otps = if duration > 0.0 {
-            total.output_tokens as f64 / duration
-        } else {
-            0.0
-        };
-        let itps = if duration > 0.0 {
-            total.input_tokens as f64 / duration
-        } else {
-            0.0
-        };
-        let metrics = GenerativeMetrics {
-            successful,
-            incomplete,
-            errored,
+        let mut metrics = GenerativeMetrics {
+            successful: successful_m,
+            incomplete: incomplete_m,
+            errored: errored_m,
             total,
             requests_per_second: rps,
             output_tokens_per_second: otps,
@@ -504,34 +742,22 @@ impl MetricsAccumulator {
             request_scheduled_latency: None,
             turn_predecessor_delay: None,
             turn_scheduling_delay: None,
-            turns: compile_turns(&self.schedule_samples),
+            turns: compile_turns(&samples),
+            request_totals,
+            slo_attainment,
+            slo_determined_requests,
+            request_goodput,
         };
-        let metrics = if self.defines_arrival_schedule {
-            let confidence = self.confidence;
-            GenerativeMetrics {
-                request_dispatch_delay: Some(status_dist(
-                    &self.schedule_samples,
-                    confidence,
-                    |s| s.dispatch,
-                )),
-                request_scheduled_latency: Some(status_dist(
-                    &self.schedule_samples,
-                    confidence,
-                    |s| s.scheduled,
-                )),
-                turn_predecessor_delay: Some(status_dist(
-                    &self.schedule_samples,
-                    confidence,
-                    |s| s.predecessor,
-                )),
-                turn_scheduling_delay: Some(status_dist(&self.schedule_samples, confidence, |s| {
-                    s.scheduling
-                })),
-                ..metrics
-            }
-        } else {
-            metrics
-        };
+        if self.defines_arrival_schedule {
+            metrics.request_dispatch_delay =
+                Some(status_dist(&samples, confidence, |s| s.dispatch));
+            metrics.request_scheduled_latency =
+                Some(status_dist(&samples, confidence, |s| s.scheduled));
+            metrics.turn_predecessor_delay =
+                Some(status_dist(&samples, confidence, |s| s.predecessor));
+            metrics.turn_scheduling_delay =
+                Some(status_dist(&samples, confidence, |s| s.scheduling));
+        }
         let requests = BenchmarkRequests {
             successful: self.successful_requests,
             errored: self.errored_requests,
@@ -540,6 +766,169 @@ impl MetricsAccumulator {
         };
         (metrics, requests)
     }
+}
+
+fn bucket_from(
+    requests: &[GenerativeRequestStats],
+    ttft: &[GenerativeRequestStats],
+    ttfot: &[GenerativeRequestStats],
+    itl: &[GenerativeRequestStats],
+    confidence: Option<f64>,
+) -> StatusMetrics {
+    let mut bucket = BucketAcc::default();
+    for stats in requests {
+        bucket.update(&stats.input_metrics, &stats.output_metrics, &stats.info);
+    }
+    bucket.ttft_ms.clear();
+    bucket.ttft_sum_ms = 0.0;
+    bucket.ttft_n = 0;
+    bucket.ttfo_ms.clear();
+    bucket.itl_ms.clear();
+    bucket.itl_sum_ms = 0.0;
+    bucket.itl_n = 0;
+    bucket.tpot_ms.clear();
+    for stats in ttft {
+        if let Some(ms) = stats.time_to_first_token_ms {
+            bucket.ttft_ms.push(ms);
+            bucket.ttft_sum_ms += ms;
+            bucket.ttft_n += 1;
+        }
+    }
+    for stats in ttfot {
+        if let Some(ms) = stats.time_to_first_output_token_ms {
+            bucket.ttfo_ms.push(ms);
+        }
+    }
+    for stats in itl {
+        if let Some(ms) = stats.inter_token_latency_ms {
+            bucket.itl_ms.push(ms);
+            bucket.itl_sum_ms += ms;
+            bucket.itl_n += 1;
+            // Python's console TPOT column for this port follows inter-token latency.
+            bucket.tpot_ms.push(ms);
+        }
+    }
+    bucket.into_metrics(confidence)
+}
+
+fn token_weight_in_window<'a>(
+    stats: impl Iterator<Item = &'a GenerativeRequestStats>,
+    window: &MeasurementWindow,
+    prompt: bool,
+) -> f64 {
+    let mut total = 0.0;
+    for stats in stats {
+        if prompt {
+            let at = stats
+                .info
+                .timings
+                .first_token_iteration
+                .or(stats.request_end_time);
+            if at.is_some_and(|t| t >= window.measure_start && t <= window.measure_end) {
+                total += stats.prompt_tokens.unwrap_or(0) as f64;
+            }
+        } else {
+            total += output_tokens_inside(stats, window);
+        }
+    }
+    total
+}
+
+fn output_tokens_inside(stats: &GenerativeRequestStats, window: &MeasurementWindow) -> f64 {
+    let tokens = stats.output_tokens.unwrap_or(0) as f64;
+    let first = stats.info.timings.first_token_iteration;
+    let last = stats
+        .info
+        .timings
+        .last_token_iteration
+        .or(stats.request_end_time);
+    let iters = stats.info.timings.token_iterations;
+    let Some(last) = last else {
+        return 0.0;
+    };
+    let inside = |t: f64| t >= window.measure_start && t <= window.measure_end;
+    if first.is_none() || iters <= 1 {
+        return if inside(last) { tokens } else { 0.0 };
+    }
+    let first = first.unwrap();
+    if iters == 1 {
+        return if inside(first) { tokens } else { 0.0 };
+    }
+    // Evenly space iterations from first to last, matching Python linspace.
+    let mut sum = 0.0;
+    let per = if tokens > 1.0 {
+        (tokens - 1.0) / (iters - 1) as f64
+    } else {
+        0.0
+    };
+    if inside(first) && tokens > 0.0 {
+        sum += 1.0;
+    }
+    for i in 1..iters {
+        let t = first + (last - first) * (i as f64) / (iters - 1) as f64;
+        if inside(t) {
+            sum += per;
+        }
+    }
+    sum
+}
+
+fn compile_goodput(
+    slo: Option<&GoodputSlo>,
+    successful: &[GenerativeRequestStats],
+    errored: &[GenerativeRequestStats],
+    duration: f64,
+) -> (Option<f64>, u64, Option<f64>) {
+    let Some(slo) = slo.filter(|slo| slo.is_active()) else {
+        return (None, 0, None);
+    };
+    let mut conforming = 0u64;
+    let mut determined = 0u64;
+    for stats in successful {
+        match slo.is_conforming(
+            stats.time_to_first_token_ms,
+            stats.inter_token_latency_ms,
+            stats.request_latency.map(|secs| secs * 1000.0),
+        ) {
+            None => {}
+            Some(true) => {
+                determined += 1;
+                conforming += 1;
+            }
+            Some(false) => determined += 1,
+        }
+    }
+    determined += errored.len() as u64;
+    if determined == 0 {
+        return (None, 0, None);
+    }
+    let attainment = conforming as f64 / determined as f64;
+    let goodput = if duration > 0.0 {
+        Some(conforming as f64 / duration)
+    } else {
+        None
+    };
+    (Some(attainment), determined, goodput)
+}
+
+fn schedule_samples(stats: &[GenerativeRequestStats]) -> Vec<ScheduleSample> {
+    stats
+        .iter()
+        .map(|stats| ScheduleSample {
+            successful: stats.info.status == RequestStatus::Completed,
+            errored: stats.info.status == RequestStatus::Errored,
+            incomplete: stats.info.status == RequestStatus::Cancelled,
+            dispatch: stats.request_dispatch_delay,
+            scheduled: stats.request_scheduled_latency,
+            predecessor: stats.turn_predecessor_delay,
+            scheduling: stats.turn_scheduling_delay,
+            turn_index: stats.info.turn_index,
+            latency_ms: stats.request_latency.map(|secs| secs * 1000.0),
+            prompt_tokens: stats.prompt_tokens.map(|n| n as f64),
+            ttft_ms: stats.time_to_first_token_ms,
+            itl_ms: stats.inter_token_latency_ms,
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]

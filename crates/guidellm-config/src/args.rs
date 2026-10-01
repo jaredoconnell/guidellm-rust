@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use guidellm_schemas::{GoodputSlo, TransientPhaseConfig};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BackendArgs {
@@ -125,10 +127,18 @@ impl Default for TokenizerArgs {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProfileArgs {
     Synchronous {
-        #[serde(default)]
-        warmup: Option<f64>,
-        #[serde(default)]
-        cooldown: Option<f64>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        warmup: TransientPhaseConfig,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        cooldown: TransientPhaseConfig,
         #[serde(default)]
         rampup_duration: Option<f64>,
     },
@@ -136,10 +146,18 @@ pub enum ProfileArgs {
         /// May be filled via `--override profile.streams ...`.
         #[serde(default, deserialize_with = "deserialize_streams")]
         streams: Vec<u64>,
-        #[serde(default)]
-        warmup: Option<f64>,
-        #[serde(default)]
-        cooldown: Option<f64>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        warmup: TransientPhaseConfig,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_phase",
+            serialize_with = "serialize_phase"
+        )]
+        cooldown: TransientPhaseConfig,
         #[serde(default)]
         rampup_duration: Option<f64>,
     },
@@ -165,6 +183,25 @@ pub enum ScheduleTurn {
 
 fn default_time_scale() -> f64 {
     1.0
+}
+
+fn deserialize_phase<'de, D>(deserializer: D) -> Result<TransientPhaseConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    TransientPhaseConfig::from_json_value(&value).map_err(serde::de::Error::custom)
+}
+
+fn serialize_phase<S>(phase: &TransientPhaseConfig, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if phase.is_active() {
+        phase.serialize(serializer)
+    } else {
+        serializer.serialize_none()
+    }
 }
 
 fn deserialize_streams<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
@@ -210,17 +247,19 @@ impl ProfileArgs {
         }
     }
 
-    pub fn warmup(&self) -> Option<f64> {
+    pub fn warmup(&self) -> TransientPhaseConfig {
         match self {
-            Self::Synchronous { warmup, .. } | Self::Concurrent { warmup, .. } => *warmup,
-            Self::Replay { .. } => None,
+            Self::Synchronous { warmup, .. } | Self::Concurrent { warmup, .. } => warmup.clone(),
+            Self::Replay { .. } => TransientPhaseConfig::default(),
         }
     }
 
-    pub fn cooldown(&self) -> Option<f64> {
+    pub fn cooldown(&self) -> TransientPhaseConfig {
         match self {
-            Self::Synchronous { cooldown, .. } | Self::Concurrent { cooldown, .. } => *cooldown,
-            Self::Replay { .. } => None,
+            Self::Synchronous { cooldown, .. } | Self::Concurrent { cooldown, .. } => {
+                cooldown.clone()
+            }
+            Self::Replay { .. } => TransientPhaseConfig::default(),
         }
     }
 
@@ -718,6 +757,9 @@ pub struct GenerativeMetricsArgs {
     pub sample_size: Option<usize>,
     #[serde(default = "default_true")]
     pub prefer_response_metrics: bool,
+    /// Latency objectives. None skips goodput fields on the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slo: Option<GoodputSlo>,
     /// Two-sided confidence for schedule-metric intervals. `null` disables them.
     #[serde(
         default = "default_confidence",
@@ -744,6 +786,7 @@ impl Default for GenerativeMetricsArgs {
             kind: default_generative_kind(),
             sample_size: None,
             prefer_response_metrics: true,
+            slo: None,
             confidence: Some(0.95),
         }
     }

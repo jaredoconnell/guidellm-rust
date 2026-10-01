@@ -57,8 +57,8 @@ impl ArrivalPlan {
 pub struct StrategyConfig {
     pub streams: u64,
     pub strategy_index: usize,
-    pub warmup: Option<f64>,
-    pub cooldown: Option<f64>,
+    pub warmup: guidellm_config::TransientPhaseConfig,
+    pub cooldown: guidellm_config::TransientPhaseConfig,
     pub arrival: ArrivalPlan,
 }
 

@@ -85,6 +85,14 @@ pub struct GenerativeBenchmark {
 pub struct SchedulerMetrics {
     #[serde(default)]
     pub generation_delay: guidellm_schemas::PyDistribution,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_start_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure_start_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure_end_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_end_time: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

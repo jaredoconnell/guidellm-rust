@@ -205,11 +205,6 @@ pub async fn benchmark_with_deps(
             "starting strategy"
         );
 
-        if let Some(warmup) = strategy.warmup {
-            info!(warmup, "warmup sleep");
-            tokio::time::sleep(std::time::Duration::from_secs_f64(warmup)).await;
-        }
-
         let data = scenario
             .spec
             .data
@@ -297,6 +292,10 @@ pub async fn benchmark_with_deps(
                 }
             }
         };
+        let run_start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
         let stop_reason = scheduler.run(next_graph, tx).await;
         let generation_delay = guidellm_schemas::PyDistribution::from_samples(
             &scheduler.generation_delays(),
@@ -306,12 +305,17 @@ pub async fn benchmark_with_deps(
         let strategy_metrics = consumer
             .await
             .map_err(|e| BenchmarkError::Message(e.to_string()))?;
-        let metrics = strategy_metrics.metrics;
-
-        if let Some(cooldown) = strategy.cooldown {
-            info!(cooldown, "cooldown sleep");
-            tokio::time::sleep(std::time::Duration::from_secs_f64(cooldown)).await;
-        }
+        let window = guidellm_schemas::resolve_measurement_window(
+            run_start,
+            &strategy.warmup,
+            &strategy.cooldown,
+            max_requests,
+            max_seconds,
+            &strategy_metrics.accumulator.spans(),
+        );
+        let (metrics, requests) = strategy_metrics
+            .accumulator
+            .compile_window(&window, scenario.spec.metrics.slo.as_ref());
 
         info!(
             strategy = %strategy_label,
@@ -341,12 +345,18 @@ pub async fn benchmark_with_deps(
             }),
             start_time: strategy_metrics.start_time,
             end_time: strategy_metrics.end_time,
-            duration: Some(metrics.duration_seconds),
-            warmup_duration: strategy.warmup.or(Some(0.0)),
-            cooldown_duration: strategy.cooldown.or(Some(0.0)),
+            duration: Some(window.run_duration()),
+            warmup_duration: Some(window.warmup_duration()),
+            cooldown_duration: Some(window.cooldown_duration()),
             metrics,
-            requests: strategy_metrics.requests,
-            scheduler_metrics: guidellm_report::SchedulerMetrics { generation_delay },
+            requests,
+            scheduler_metrics: guidellm_report::SchedulerMetrics {
+                generation_delay,
+                request_start_time: Some(window.request_start),
+                measure_start_time: Some(window.measure_start),
+                measure_end_time: Some(window.measure_end),
+                request_end_time: Some(window.request_end),
+            },
         });
 
         if parent_cancel.is_cancelled() || stop_reason == StrategyStopReason::Cancelled {

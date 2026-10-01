@@ -3,8 +3,8 @@
 use guidellm_schemas::{
     ConversationEdge, ConversationGraph, ConversationNode, ConversationParentRef,
     ConversationTurnData, GenerationRequest, GenerationResponse, GenerativeRequestStats,
-    HistoryContext, MetricsAccumulator, RequestInfo, RequestResult, RequestStatus, RequestTimings,
-    UsageMetrics,
+    HistoryContext, MeasurementWindow, MetricsAccumulator, RequestInfo, RequestResult,
+    RequestStatus, RequestTimings, UsageMetrics,
 };
 use indexmap::IndexMap;
 
@@ -200,4 +200,39 @@ fn schedule_delays_partition_dispatch() {
     let delay = metrics.request_dispatch_delay.unwrap();
     assert!((delay.successful.unwrap().mean - 3.0).abs() < 1e-9);
     assert!(metrics.turns.is_none());
+}
+
+/// Requests that overlap the window are counted. TTFT uses the first-token
+/// instant; ITL uses the span from the first token through completion.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn warmup_window_splits_request_and_token_events() {
+    let mut before_token = completed(4, 4, RequestStatus::Completed);
+    before_token.info.timings.request_start = Some(10.0);
+    before_token.info.timings.first_token_iteration = Some(20.0);
+    before_token.info.timings.last_token_iteration = Some(50.0);
+    before_token.info.timings.request_end = Some(50.0);
+
+    let mut after_token = completed(4, 4, RequestStatus::Completed);
+    after_token.info.timings.request_start = Some(10.0);
+    after_token.info.timings.first_token_iteration = Some(40.0);
+    after_token.info.timings.last_token_iteration = Some(50.0);
+    after_token.info.timings.request_end = Some(50.0);
+
+    let mut acc = MetricsAccumulator::new(true);
+    acc.update(&before_token);
+    acc.update(&after_token);
+    let window = MeasurementWindow {
+        request_start: 10.0,
+        request_end: 50.0,
+        measure_start: 30.0,
+        measure_end: 80.0,
+    };
+    let (metrics, _) = acc.compile_window(&window, None);
+    assert_eq!(metrics.request_totals.successful, 2);
+    assert_eq!(metrics.successful.time_to_first_token_ms.count, 1);
+    assert_eq!(metrics.successful.inter_token_latency_ms.count, 2);
+    assert!((window.warmup_duration() - 20.0).abs() < 1e-9);
+    assert_eq!(window.cooldown_duration(), 0.0);
 }

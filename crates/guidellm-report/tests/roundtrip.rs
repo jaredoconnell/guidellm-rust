@@ -15,8 +15,8 @@ fn sample_scenario() -> BenchmarkScenario {
             ..Default::default()
         }),
         profile: ProfileArgs::Synchronous {
-            warmup: None,
-            cooldown: None,
+            warmup: Default::default(),
+            cooldown: Default::default(),
             rampup_duration: None,
         },
         constraints: vec![],

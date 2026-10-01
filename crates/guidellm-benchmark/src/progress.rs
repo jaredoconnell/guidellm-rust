@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use guidellm_schemas::{BenchmarkRequests, MetricsAccumulator, ProgressSnapshot, RequestResult};
+use guidellm_schemas::{MetricsAccumulator, ProgressSnapshot, RequestResult};
 use indicatif::ProgressBar;
 use tokio::sync::mpsc;
 use tracing::info;
@@ -115,10 +115,10 @@ fn now_unix() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Final metrics plus wall-clock bounds for console Run Summary timestamps.
+/// Accumulated requests plus wall-clock bounds. The report compile applies the
+/// measurement window after the run, so this stays unfiltered.
 pub struct StrategyMetrics {
-    pub metrics: guidellm_schemas::GenerativeMetrics,
-    pub requests: BenchmarkRequests,
+    pub accumulator: MetricsAccumulator,
     pub start_time: Option<f64>,
     pub end_time: Option<f64>,
 }
@@ -251,10 +251,8 @@ pub async fn consume_with_progress(
     }
 
     let (start_time, end_time) = accumulator.start_end();
-    let (metrics, requests) = accumulator.compile();
     StrategyMetrics {
-        metrics,
-        requests,
+        accumulator,
         start_time,
         end_time,
     }

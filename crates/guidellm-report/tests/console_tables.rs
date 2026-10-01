@@ -17,8 +17,8 @@ fn sample_report() -> GenerativeBenchmarksReport {
         }),
         profile: ProfileArgs::Concurrent {
             streams: vec![1, 5],
-            warmup: None,
-            cooldown: None,
+            warmup: Default::default(),
+            cooldown: Default::default(),
             rampup_duration: None,
         },
         constraints: vec![],
@@ -65,6 +65,7 @@ fn sample_report() -> GenerativeBenchmarksReport {
         min: Some(10.0),
         max: Some(50.0),
         percentiles,
+        mean_ci: None,
     };
 
     report.benchmarks.push(GenerativeBenchmark {

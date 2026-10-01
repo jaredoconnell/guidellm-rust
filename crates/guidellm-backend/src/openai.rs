@@ -223,6 +223,7 @@ fn build_completions_body(
 struct StreamState {
     text: String,
     usage: Option<Value>,
+    response_metrics: Option<Value>,
     response_id: Option<String>,
     token_iterations: u64,
     first_token_at: Option<f64>,
@@ -253,6 +254,11 @@ impl StreamState {
         if let Some(usage) = chunk.get("usage") {
             if !usage.is_null() {
                 self.usage = Some(usage.clone());
+            }
+        }
+        if let Some(metrics) = chunk.get("metrics") {
+            if !metrics.is_null() {
+                self.response_metrics = Some(metrics.clone());
             }
         }
         let content = if is_chat {
@@ -291,6 +297,7 @@ impl StreamState {
             text: Some(self.text.clone()),
             input_metrics: input,
             output_metrics: output,
+            response_metrics: self.response_metrics.clone(),
         }
     }
 }
@@ -482,6 +489,7 @@ impl Backend for OpenaiHttpBackend {
                     text: Some(text),
                     input_metrics: input,
                     output_metrics: output,
+                    response_metrics: data.get("metrics").filter(|v| !v.is_null()).cloned(),
                 },
                 info,
                 request_args: request_args.clone(),

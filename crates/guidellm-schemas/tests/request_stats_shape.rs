@@ -51,6 +51,7 @@ fn generative_request_stats_has_extractor_fields() {
             text: Some("world".into()),
             input_metrics: UsageMetrics::from_text_tokens(8),
             output_metrics: UsageMetrics::from_text_tokens(4),
+            ..Default::default()
         }),
         info,
         request_args: Some(request_args.to_string()),
