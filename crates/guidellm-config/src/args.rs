@@ -2,7 +2,7 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use guidellm_schemas::{GoodputSlo, TransientPhaseConfig};
 
@@ -1173,6 +1173,56 @@ impl TraceDataArgs {
     }
     pub fn duration_column(&self) -> String {
         self.duration_column.as_deref().unwrap_or("duration").into()
+    }
+
+    /// Merge trace-level `load_kwargs` into the nested `source`, matching Python
+    /// `TraceDataArgs.merge_kwargs` (`deep_update(source.load_kwargs, self.load_kwargs)`).
+    pub fn merge_load_kwargs_into_source(&mut self) {
+        if self.load_kwargs.is_empty() {
+            return;
+        }
+        if let Some(target) = data_args_load_kwargs_mut(&mut self.source) {
+            deep_merge_json_maps(target, &self.load_kwargs);
+        }
+    }
+
+    /// Clone `source` with trace `load_kwargs` merged in (for loaders that must not mutate config).
+    pub fn load_source_args(&self) -> DataArgs {
+        let mut source = (*self.source).clone();
+        if self.load_kwargs.is_empty() {
+            return source;
+        }
+        if let Some(target) = data_args_load_kwargs_mut(&mut source) {
+            deep_merge_json_maps(target, &self.load_kwargs);
+        }
+        source
+    }
+}
+
+fn data_args_load_kwargs_mut(data: &mut DataArgs) -> Option<&mut Map<String, Value>> {
+    match data {
+        DataArgs::JsonFile(file)
+        | DataArgs::ParquetFile(file)
+        | DataArgs::TextFile(file)
+        | DataArgs::CsvFile(file)
+        | DataArgs::ArrowFile(file)
+        | DataArgs::TarFile(file) => Some(&mut file.load_kwargs),
+        DataArgs::DbFile(file) => Some(&mut file.load_kwargs),
+        DataArgs::HuggingFace { load_kwargs, .. } => Some(load_kwargs),
+        _ => None,
+    }
+}
+
+/// Overlay wins on conflicts; nested objects are merged recursively.
+fn deep_merge_json_maps(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
+    for (key, val) in overlay {
+        if let Value::Object(overlay_map) = val {
+            if let Some(Value::Object(base_map)) = base.get_mut(key) {
+                deep_merge_json_maps(base_map, overlay_map);
+                continue;
+            }
+        }
+        base.insert(key.clone(), val.clone());
     }
 }
 

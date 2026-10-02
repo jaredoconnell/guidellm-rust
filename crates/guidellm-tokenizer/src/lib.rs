@@ -27,6 +27,20 @@ pub trait Tokenizer: Send + Sync {
         unique: &str,
         fill: &str,
     ) -> Result<String, TokenizerError>;
+
+    /// Token ids for hash-id blocks and other fixed-width synthetic spans.
+    ///
+    /// Default uses [`make_text_with_token_count`] then encodes; [`HfTokenizer`]
+    /// overrides with a fast path (one prefix encode + pad token repeat).
+    fn make_ids_with_token_count(
+        &self,
+        target_tokens: usize,
+        unique: &str,
+        fill: &str,
+    ) -> Result<Vec<u32>, TokenizerError> {
+        let text = self.make_text_with_token_count(target_tokens, unique, fill)?;
+        self.encode_ids(&text)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -156,6 +170,35 @@ impl HfTokenizer {
         }
         self.trim_to_token_count(&text, target_tokens)
     }
+
+    /// Build exactly `target_tokens` ids with one prefix encode and pad repeats.
+    pub fn make_ids_with_token_count(
+        &self,
+        target_tokens: usize,
+        unique: &str,
+        fill: &str,
+    ) -> Result<Vec<u32>, TokenizerError> {
+        if target_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        let mut ids = if unique.is_empty() {
+            Vec::new()
+        } else {
+            self.encode_ids(unique)?
+        };
+        let pad_id = self
+            .encode_ids(fill)
+            .ok()
+            .and_then(|tokens| tokens.first().copied())
+            .or_else(|| ids.last().copied())
+            .unwrap_or(0);
+        if ids.len() > target_tokens {
+            ids.truncate(target_tokens);
+            return Ok(ids);
+        }
+        ids.resize(target_tokens, pad_id);
+        Ok(ids)
+    }
 }
 
 impl Tokenizer for HfTokenizer {
@@ -190,5 +233,14 @@ impl Tokenizer for HfTokenizer {
         fill: &str,
     ) -> Result<String, TokenizerError> {
         HfTokenizer::make_text_with_token_count(self, target_tokens, unique, fill)
+    }
+
+    fn make_ids_with_token_count(
+        &self,
+        target_tokens: usize,
+        unique: &str,
+        fill: &str,
+    ) -> Result<Vec<u32>, TokenizerError> {
+        HfTokenizer::make_ids_with_token_count(self, target_tokens, unique, fill)
     }
 }

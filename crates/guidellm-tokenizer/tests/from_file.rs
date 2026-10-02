@@ -12,4 +12,6 @@ fn from_file_exact_token_count() {
     assert_eq!(Tokenizer::model(&tok), "fixture");
     let text = Tokenizer::make_text_with_token_count(&tok, 4, "hello ", "token").unwrap();
     assert_eq!(Tokenizer::encode_len(&tok, &text).unwrap(), 4);
+    let ids = Tokenizer::make_ids_with_token_count(&tok, 8, "uniq", " tok").unwrap();
+    assert_eq!(ids.len(), 8);
 }

@@ -6,7 +6,7 @@ mod profiles;
 mod progress;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use guidellm_backend::{Backend, OpenaiHttpBackend};
 use guidellm_config::{BackendArgs, BenchmarkScenario, DataArgs, TokenizerArgs};
@@ -215,25 +215,27 @@ pub async fn benchmark_with_deps(
         .data
         .first()
         .ok_or_else(|| BenchmarkError::Message("no data configured".into()))?;
-    let cached_finite: Option<Vec<ConversationGraph>> = if matches!(
-        scenario.spec.data_column_mapper.as_deref(),
-        Some(guidellm_config::DataColumnMapperArgs::PoolingColumnMapper)
-    ) {
-        Some(
-            load_pooling_graphs(data)
-                .await
-                .map_err(|e| BenchmarkError::Message(e.to_string()))?,
-        )
-    } else if data.is_trace() {
-        Some(
-            load_trace_graphs(data, tokenizer.as_ref(), scenario.spec.seed)
-                .await
-                .map_err(|e| BenchmarkError::Message(e.to_string()))?,
-        )
-    } else if data.is_synthetic() {
+    let cached_finite: Option<Vec<ConversationGraph>> = if data.is_synthetic() {
         None
     } else {
-        Some(
+        let data_kind = _data_kind(data);
+        if let Some(ui) = live.as_mut() {
+            ui.overall().set_message("Loading dataset");
+        }
+        info!(data_kind, "loading dataset");
+        let load_started = Instant::now();
+        let graphs = if matches!(
+            scenario.spec.data_column_mapper.as_deref(),
+            Some(guidellm_config::DataColumnMapperArgs::PoolingColumnMapper)
+        ) {
+            load_pooling_graphs(data)
+                .await
+                .map_err(|e| BenchmarkError::Message(e.to_string()))?
+        } else if data.is_trace() {
+            load_trace_graphs(data, tokenizer.as_ref(), scenario.spec.seed)
+                .await
+                .map_err(|e| BenchmarkError::Message(e.to_string()))?
+        } else {
             load_finite_dataset(
                 &scenario.spec.data,
                 scenario.spec.data_column_mapper.as_deref(),
@@ -241,8 +243,16 @@ pub async fn benchmark_with_deps(
             )
             .await
             .map_err(|e| BenchmarkError::Message(e.to_string()))?
-            .into_graphs(),
-        )
+            .into_graphs()
+        };
+        let elapsed_s = load_started.elapsed().as_secs_f64();
+        info!(
+            data_kind,
+            graphs = graphs.len(),
+            elapsed_s,
+            "dataset loaded"
+        );
+        Some(graphs)
     };
 
     let mut strategy_index = 0usize;

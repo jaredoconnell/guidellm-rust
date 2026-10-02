@@ -1,12 +1,13 @@
 //! Load a trace `--data` value into runtime conversation graphs.
 
 use std::path::Path;
+use std::time::Instant;
 
 use guidellm_config::{DataArgs, TraceDataArgs};
 use guidellm_schemas::{ConversationGraph, ConversationTurnData, GenerationRequest};
 use guidellm_tokenizer::Tokenizer;
 use serde_json::{Map, Value};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::trace::formats::{self, BuiltGraph};
 use crate::trace::session::{
@@ -21,36 +22,45 @@ pub async fn load_trace_graphs(
     tokenizer: &dyn Tokenizer,
     seed: u64,
 ) -> Result<Vec<ConversationGraph>, DataError> {
-    let rows_and = match data {
+    let data_kind = trace_data_kind(data);
+    info!(data_kind, "loading trace graphs");
+    let load_started = Instant::now();
+    let graphs = match data {
         DataArgs::TraceSynthetic(cfg) => {
-            let rows = load_source(&cfg.source).await?;
+            let source = cfg.load_source_args();
+            let rows = load_trace_source_rows(data_kind, &source).await?;
             warn_missing_duration(&rows, &cfg.duration_column());
-            replay(cfg, seed, |copy_salt| {
+            replay(cfg, seed, data_kind, |copy_salt| {
                 formats::trace_synthetic(&rows, cfg, tokenizer, copy_salt)
             })?
         }
         DataArgs::Mooncake(cfg) => {
-            let rows = load_source(&cfg.trace.source).await?;
+            let source = cfg.trace.load_source_args();
+            let rows = load_trace_source_rows(data_kind, &source).await?;
             warn_missing_duration(&rows, &cfg.trace.duration_column());
             let mut builder = formats::mooncake_builder(cfg, seed);
-            replay(&cfg.trace, seed, |copy_salt| {
+            replay(&cfg.trace, seed, data_kind, |copy_salt| {
                 builder.reset(copy_salt);
                 formats::mooncake(&rows, cfg, tokenizer, &mut builder)
             })?
         }
         DataArgs::Weka(cfg) => {
-            let rows = load_source(&cfg.trace.source).await?;
+            let source = cfg.trace.load_source_args();
+            let rows = load_trace_source_rows(data_kind, &source).await?;
             warn_missing_duration(&rows, &cfg.trace.duration_column());
             let mut builder = formats::weka_builder(cfg, seed);
-            replay(&cfg.trace, seed, |copy_salt| {
+            replay(&cfg.trace, seed, data_kind, |copy_salt| {
                 builder.reset(copy_salt);
                 formats::weka(&rows, cfg, tokenizer, copy_salt, &mut builder)
             })?
         }
         DataArgs::Otel(cfg) => {
-            let rows = load_source(&cfg.trace.source).await?;
+            let source = cfg.trace.load_source_args();
+            let rows = load_trace_source_rows(data_kind, &source).await?;
             warn_missing_duration(&rows, &cfg.trace.duration_column());
-            replay(&cfg.trace, seed, |_salt| formats::otel(&rows, cfg))?
+            replay(&cfg.trace, seed, data_kind, |_salt| {
+                formats::otel(&rows, cfg)
+            })?
         }
         other => {
             return Err(DataError::Message(format!(
@@ -58,7 +68,52 @@ pub async fn load_trace_graphs(
             )));
         }
     };
-    Ok(rows_and)
+    let elapsed_s = load_started.elapsed().as_secs_f64();
+    info!(
+        data_kind,
+        graphs = graphs.len(),
+        elapsed_s,
+        "trace graphs ready"
+    );
+    Ok(graphs)
+}
+
+fn trace_data_kind(data: &DataArgs) -> &'static str {
+    match data {
+        DataArgs::TraceSynthetic(_) => "trace_synthetic",
+        DataArgs::Mooncake(_) => "mooncake",
+        DataArgs::Weka(_) => "weka",
+        DataArgs::Otel(_) => "otel",
+        _ => "trace",
+    }
+}
+
+fn trace_source_label(source: &DataArgs) -> String {
+    match source {
+        DataArgs::JsonFile(file) => format!("json_file:{}", file.path),
+        DataArgs::ParquetFile(file) => format!("parquet_file:{}", file.path),
+        DataArgs::HuggingFace { source, .. } => format!("huggingface:{source}"),
+        other => format!("{other:?}"),
+    }
+}
+
+async fn load_trace_source_rows(
+    data_kind: &str,
+    source: &DataArgs,
+) -> Result<Vec<Map<String, Value>>, DataError> {
+    let source_label = trace_source_label(source);
+    info!(data_kind, source = %source_label, "loading trace source rows");
+    let started = Instant::now();
+    let rows = load_source(source).await?;
+    let elapsed_s = started.elapsed().as_secs_f64();
+    info!(
+        data_kind,
+        source = %source_label,
+        rows = rows.len(),
+        elapsed_s,
+        "loaded trace source rows"
+    );
+    Ok(rows)
 }
 
 /// Emit a warning once per trace load if the configured duration column is
@@ -89,16 +144,27 @@ fn warn_missing_duration(rows: &[Map<String, Value>], column: &str) {
 fn replay<F>(
     cfg: &TraceDataArgs,
     seed: u64,
+    format: &str,
     mut build: F,
 ) -> Result<Vec<ConversationGraph>, DataError>
 where
     F: FnMut(u64) -> Result<Vec<BuiltGraph>, DataError>,
 {
+    info!(format, copies = cfg.copies, "building trace graphs");
+    let build_started = Instant::now();
     let mut pass_offset = 0.0;
     let mut packer = SessionTiming::pack_only(cfg.min_concurrent_sessions);
     let scaler = SessionTiming::scale_only(cfg.time_scale);
     let mut graphs = Vec::new();
     for copy_index in 0..cfg.copies {
+        if cfg.copies > 1 {
+            info!(
+                format,
+                copy_index,
+                copies = cfg.copies,
+                "building trace graph copy"
+            );
+        }
         let copy_salt = seed.wrapping_add(copy_index as u64 * 1_000_003);
         let built = build(copy_salt)?;
         let mut wait = SessionTiming::wait_only(cfg.max_wait, cfg.max_session_wait);
@@ -124,6 +190,13 @@ where
             pass_offset = copy_min + cfg.copy_offset * (copy_max - copy_min);
         }
     }
+    let elapsed_s = build_started.elapsed().as_secs_f64();
+    info!(
+        format,
+        graphs = graphs.len(),
+        elapsed_s,
+        "built trace graphs"
+    );
     Ok(graphs)
 }
 
@@ -243,6 +316,7 @@ pub(crate) async fn load_hf_rows(
         .build()
         .map_err(|e| DataError::Message(e.to_string()))?;
     let dataset = api.dataset(repo.to_string());
+    info!(repo, "fetching huggingface dataset metadata");
     let info = dataset
         .info()
         .await
@@ -250,16 +324,33 @@ pub(crate) async fn load_hf_rows(
     let files: Vec<String> = info.siblings.into_iter().map(|s| s.rfilename).collect();
     let selected = select_snapshot_files(&files, name)
         .map_err(|msg| DataError::Message(format!("huggingface dataset '{repo}': {msg}")))?;
+    info!(
+        repo,
+        config_name = name,
+        files = selected.len(),
+        "selected huggingface trace snapshot files"
+    );
     let mut rows = Vec::new();
     for file in selected {
+        info!(repo, file = %file, "downloading huggingface trace file");
         let path = dataset.get(&file).await.map_err(|e| {
             DataError::Message(format!("huggingface dataset '{repo}' file '{file}': {e}"))
         })?;
+        let before = rows.len();
         if file.ends_with(".parquet") {
             rows.extend(read_parquet_rows(&path)?);
         } else {
             rows.extend(read_json_rows(&path)?);
         }
+        let rows_added = rows.len() - before;
+        let total_rows = rows.len();
+        info!(
+            repo,
+            file = %file,
+            rows_added,
+            total_rows,
+            "parsed huggingface trace file"
+        );
     }
     Ok(rows)
 }

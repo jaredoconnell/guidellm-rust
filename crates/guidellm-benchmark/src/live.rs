@@ -106,7 +106,7 @@ impl LiveConsole {
         .progress_chars("=>-");
         let overall = multi.add(ProgressBar::new(1000));
         overall.set_style(overall_style);
-        overall.set_message("Generating");
+        overall.set_message("Preparing");
 
         if draw {
             hide_terminal_cursor();
@@ -188,6 +188,11 @@ impl Drop for LiveConsole {
     }
 }
 
+/// Keep one log line above the live bars (indicatif stores it across redraws).
+pub fn print_above_bars(multi: &MultiProgress, line: &str) {
+    let _ = multi.println(line);
+}
+
 /// Buffers tracing output and prints each finished line above the bars.
 pub struct AboveBarsWriter {
     multi: MultiProgress,
@@ -206,15 +211,23 @@ impl AboveBarsWriter {
 impl Write for AboveBarsWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         self.buf.extend_from_slice(data);
+        if data.contains(&b'\n') {
+            self.flush()?;
+        }
         Ok(data.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         for line in drain_log_lines(&mut self.buf) {
-            // println suspends the bars, writes the line above them, then redraws.
-            let _ = self.multi.println(line);
+            print_above_bars(&self.multi, &line);
         }
         Ok(())
+    }
+}
+
+impl Drop for AboveBarsWriter {
+    fn drop(&mut self) {
+        let _ = Write::flush(self);
     }
 }
 

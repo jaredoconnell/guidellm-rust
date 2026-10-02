@@ -9,9 +9,11 @@ use guidellm_schemas::{
     HistoryContext, RequestSettings, TurnType,
 };
 use guidellm_tokenizer::Tokenizer;
+use std::time::{Duration, Instant};
+
 use rand::SeedableRng;
 use serde_json::{Map, Value};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::trace::prompt::{BlockTail, HashPromptBuilder};
 use crate::DataError;
@@ -137,12 +139,24 @@ where
         .collect::<Result<_, DataError>>()?;
     indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
     let origin = indexed.first().map(|p| p.0).unwrap_or(0.0);
+    let total = indexed.len();
+    let loop_started = Instant::now();
+    let mut last_progress_log = loop_started;
     let mut out = Vec::new();
     for (order, (timestamp, index)) in indexed.into_iter().enumerate() {
         let row = &rows[index];
         let n_in = u64_col(row, prompt_col)?;
         let n_out = u64_col(row, output_col)?;
         let text = prompt_for(row, order, n_in)?;
+        let processed = order + 1;
+        if should_log_single_turn_progress(processed, total, last_progress_log, Instant::now()) {
+            let elapsed_s = loop_started.elapsed().as_secs_f64();
+            info!(
+                processed,
+                total, elapsed_s, "building single-turn trace graphs"
+            );
+            last_progress_log = Instant::now();
+        }
         let node = format!("t{order}");
         let data = ConversationGraphData {
             graph_id: Some(format!("row-{index}")),
@@ -161,6 +175,24 @@ where
         });
     }
     Ok(out)
+}
+
+const SINGLE_TURN_PROGRESS_MIN_ROWS: usize = 1000;
+const SINGLE_TURN_PROGRESS_ROW_INTERVAL: usize = 5000;
+const SINGLE_TURN_PROGRESS_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Whether to emit a progress log for the single-turn build loop.
+fn should_log_single_turn_progress(
+    processed: usize,
+    total: usize,
+    last_log: Instant,
+    now: Instant,
+) -> bool {
+    if total <= SINGLE_TURN_PROGRESS_MIN_ROWS {
+        return false;
+    }
+    processed.is_multiple_of(SINGLE_TURN_PROGRESS_ROW_INTERVAL)
+        || now.duration_since(last_log) >= SINGLE_TURN_PROGRESS_MIN_INTERVAL
 }
 
 fn hash_ids(row: &Map<String, Value>, column: &str) -> Result<Vec<i64>, DataError> {
@@ -1137,4 +1169,32 @@ fn finish_is_tool(attrs: &Map<String, Value>) -> bool {
             )
         })
     })
+}
+
+#[cfg(test)]
+mod single_turn_progress_tests {
+    use super::*;
+
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn progress_logging_skips_small_traces() {
+        let t0 = Instant::now();
+        assert!(!should_log_single_turn_progress(5000, 1000, t0, t0));
+    }
+
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn progress_logging_on_row_interval() {
+        let t0 = Instant::now();
+        assert!(should_log_single_turn_progress(5000, 10_000, t0, t0));
+        assert!(!should_log_single_turn_progress(4999, 10_000, t0, t0));
+    }
+
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn progress_logging_on_time_interval() {
+        let t0 = Instant::now();
+        let later = t0 + SINGLE_TURN_PROGRESS_MIN_INTERVAL;
+        assert!(should_log_single_turn_progress(1, 10_000, t0, later));
+    }
 }

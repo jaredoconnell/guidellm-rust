@@ -59,9 +59,10 @@ impl HashPromptBuilder {
         input_tokens: u64,
     ) -> Result<String, DataError> {
         if hash_ids.is_empty() || input_tokens == 0 {
-            return tokenizer
-                .make_text_with_token_count(input_tokens as usize, "", &format!("s{}", self.salt))
-                .map_err(Into::into);
+            let ids = tokenizer
+                .make_ids_with_token_count(input_tokens as usize, "", &format!("s{}", self.salt))
+                .map_err(DataError::from)?;
+            return tokenizer.decode(&ids).map_err(DataError::from);
         }
         let mut ids = Vec::new();
         let mut prev: Option<i64> = None;
@@ -131,13 +132,7 @@ impl HashPromptBuilder {
                 attempt,
                 prev.unwrap_or(-1)
             );
-            let text = tokenizer.make_text_with_token_count(size as usize, &unique, " tok")?;
-            let ids = tokenizer.encode_ids(&text)?;
-            let block = if ids.len() >= size as usize {
-                ids[..size as usize].to_vec()
-            } else {
-                ids
-            };
+            let block = tokenizer.make_ids_with_token_count(size as usize, &unique, " tok")?;
             if block.len() as u64 != size {
                 continue;
             }

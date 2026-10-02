@@ -448,3 +448,44 @@ fn replay_profile_and_trace_data_parse() {
         other => panic!("expected trace_synthetic, got {other:?}"),
     }
 }
+
+/// Top-level trace `load_kwargs` merge into a nested Hugging Face `source`.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn mooncake_trace_merges_load_kwargs_into_hf_source() {
+    let mut fields = Map::new();
+    let (k, v) = cli_field("backend", "kind=openai_http,target=http://localhost:8000").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field("profile", "kind=concurrent,streams=5").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list(
+        "data",
+        &[r#"kind=mooncake,source.kind=huggingface,source.source=valeriol29/mooncake-traces,load_kwargs.name=mooncake"#.into()],
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list("constraints", &["kind=max_requests,count=1".into()]).unwrap();
+    fields.insert(k, v);
+    let scenario = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap();
+    scenario.spec.validate().unwrap();
+    match &scenario.spec.data[0] {
+        guidellm_config::DataArgs::Mooncake(mooncake) => {
+            assert_eq!(
+                mooncake.trace.load_kwargs.get("name"),
+                Some(&Value::String("mooncake".into()))
+            );
+            let merged = mooncake.trace.load_source_args();
+            match merged {
+                guidellm_config::DataArgs::HuggingFace { load_kwargs, .. } => {
+                    assert_eq!(
+                        load_kwargs.get("name"),
+                        Some(&Value::String("mooncake".into()))
+                    );
+                }
+                other => panic!("expected huggingface source, got {other:?}"),
+            }
+        }
+        other => panic!("expected mooncake data, got {other:?}"),
+    }
+}
