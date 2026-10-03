@@ -111,6 +111,9 @@ impl SessionTiming {
                 if let Some(duration) = settings.trace_duration {
                     settings.trace_duration = Some(duration * self.time_scale);
                 }
+                if let Some(think) = settings.think_time {
+                    settings.think_time = Some(think * self.time_scale);
+                }
             }
         }
     }

@@ -259,6 +259,8 @@ async fn samples_cycles_and_rejects_a_short_table() {
         shuffle: false,
         num_workers: 1,
         prefetch_factor: 4096,
+        min_prefetch: 0,
+        buffer_turns: 1024,
     };
     let mut sequence = load_finite_dataset(
         &[DataArgs::CsvFile(file_args(path.clone()))],
@@ -298,6 +300,8 @@ async fn samples_cycles_and_rejects_a_short_table() {
         shuffle: false,
         num_workers: 1,
         prefetch_factor: 4096,
+        min_prefetch: 0,
+        buffer_turns: 1024,
     };
     let err = load_finite_dataset(&[DataArgs::CsvFile(file_args(path))], None, Some(&short))
         .await

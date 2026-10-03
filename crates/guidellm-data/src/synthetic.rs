@@ -130,6 +130,7 @@ impl SyntheticTextGenerator {
             requeue_delay: Some(d),
             relative_timestamp: None,
             trace_duration: None,
+            think_time: None,
         });
 
         // One RNG per conversation (like Python's Faker.seed_instance), advanced

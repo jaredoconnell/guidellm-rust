@@ -6,7 +6,8 @@
 //! sequence to the controlling terminal as well as stderr.
 
 use std::io::{IsTerminal, Write};
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
@@ -83,7 +84,10 @@ pub struct LiveConsole {
     bars: Vec<(ProgressBar, ProgressBar)>,
     overall: ProgressBar,
     style: ProgressStyle,
-    closed: bool,
+    /// False once [`LiveConsole::clear`] has erased the bars. Log lines after
+    /// that go to stderr so indicatif cannot redraw the rows under the report.
+    drawing: Arc<AtomicBool>,
+    cleared: bool,
 }
 
 impl LiveConsole {
@@ -118,8 +122,14 @@ impl LiveConsole {
             bars: Vec::new(),
             overall,
             style,
-            closed: false,
+            drawing: Arc::new(AtomicBool::new(draw)),
+            cleared: false,
         }
+    }
+
+    /// Shared with the tracing writer. True while bars are on screen.
+    pub fn drawing(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.drawing)
     }
 
     /// Insert a strategy row above the overall bar.
@@ -156,6 +166,11 @@ impl LiveConsole {
         self.overall.clone()
     }
 
+    /// Overall-bar message during dataset/tokenizer preload (before strategies run).
+    pub fn set_overall_message(&mut self, message: impl Into<String>) {
+        self.overall.set_message(message.into());
+    }
+
     pub fn bar(&self, index: usize) -> Option<ProgressBar> {
         self.bars.get(index).map(|(req, _)| req.clone())
     }
@@ -164,19 +179,21 @@ impl LiveConsole {
         self.bars.get(index).map(|(_, tok)| tok.clone())
     }
 
-    /// Stop redrawing and leave every strategy row and the logs above them in place.
+    /// Erase the bars before the summary tables. Later logs must not go through
+    /// `MultiProgress::println`, which would redraw the rows under the report.
     pub fn clear(&mut self) {
-        if self.closed {
+        if self.cleared {
             return;
         }
-        self.closed = true;
+        self.cleared = true;
+        // Flip before erasing so a log line cannot println the bars back.
+        self.drawing.store(false, Ordering::SeqCst);
         for (req, tok) in &self.bars {
-            req.finish();
-            tok.finish();
+            req.finish_and_clear();
+            tok.finish_and_clear();
         }
-        self.overall.finish();
-        // Cursor sits under the finished rows so the summary tables append after them.
-        let _ = self.multi.println("");
+        self.overall.finish_and_clear();
+        let _ = self.multi.clear();
         show_terminal_cursor();
     }
 }
@@ -197,13 +214,16 @@ pub fn print_above_bars(multi: &MultiProgress, line: &str) {
 pub struct AboveBarsWriter {
     multi: MultiProgress,
     buf: Vec<u8>,
+    /// When false, lines go to stderr. See [`LiveConsole::drawing`].
+    drawing: Arc<AtomicBool>,
 }
 
 impl AboveBarsWriter {
-    pub fn new(multi: MultiProgress) -> Self {
+    pub fn new(multi: MultiProgress, drawing: Arc<AtomicBool>) -> Self {
         Self {
             multi,
             buf: Vec::new(),
+            drawing,
         }
     }
 }
@@ -218,7 +238,15 @@ impl Write for AboveBarsWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        for line in drain_log_lines(&mut self.buf) {
+        let lines = drain_log_lines(&mut self.buf);
+        if !self.drawing.load(Ordering::SeqCst) {
+            let mut err = std::io::stderr().lock();
+            for line in lines {
+                writeln!(err, "{line}")?;
+            }
+            return Ok(());
+        }
+        for line in lines {
             print_above_bars(&self.multi, &line);
         }
         Ok(())

@@ -239,6 +239,10 @@ pub struct RequestSettings {
     /// `relative_timestamp`. Missing means idle-gap treats the request as instantaneous.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_duration: Option<f64>,
+    /// Idle time after the predecessor finished, from the trace (`think_time`).
+    /// When set, idle-gap uses this instead of `relative_timestamp` minus duration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think_time: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

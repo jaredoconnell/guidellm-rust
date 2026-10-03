@@ -94,6 +94,7 @@ fn sample_report() -> GenerativeBenchmarksReport {
         duration: 2.8,
         warmup_duration: 0.0,
         cooldown_duration: 0.0,
+        warnings: Vec::new(),
     });
     report
 }

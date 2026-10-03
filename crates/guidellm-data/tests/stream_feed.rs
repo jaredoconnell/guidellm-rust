@@ -1,0 +1,407 @@
+//! Turn-buffer feed: preload, streaming WEKA parity, and starvation warnings.
+//!
+//! ## WRITTEN BY AI ##
+
+use std::sync::atomic::AtomicU64;
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use guidellm_config::DataArgs;
+use guidellm_data::{open_graph_source, GraphFeed, GraphSource};
+use guidellm_schemas::{ConversationGraph, ConversationTurnData, GenerationRequest};
+use guidellm_tokenizer::Tokenizer;
+
+fn idle_progress() -> Arc<AtomicU64> {
+    Arc::new(AtomicU64::new(0))
+}
+
+fn one_turn(id: &str) -> ConversationGraph {
+    ConversationGraph::from_turns(
+        Some(id.into()),
+        vec![(
+            ConversationTurnData {
+                node_id: id.into(),
+                agent_id: "default".into(),
+                parents: Vec::new(),
+                columns: Default::default(),
+                settings: None,
+            },
+            GenerationRequest::new(id, 1, None),
+        )],
+    )
+    .unwrap()
+}
+
+struct Gated {
+    left: Vec<ConversationGraph>,
+    /// After yielding `pause_after` graphs, wait until `release` is set.
+    pause_after: usize,
+    yielded: usize,
+    release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl GraphSource for Gated {
+    fn next_graph(&mut self) -> Result<Option<ConversationGraph>, guidellm_data::DataError> {
+        if self.yielded == self.pause_after {
+            let (lock, cv) = &*self.release;
+            let mut ready = lock.lock().unwrap();
+            while !*ready {
+                ready = cv.wait(ready).unwrap();
+            }
+        }
+        self.yielded += 1;
+        Ok(self.left.pop())
+    }
+}
+
+/// `min_prefetch=-1` does not become ready until the producer finishes.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn min_prefetch_all_waits_for_the_full_dataset() {
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let source = Gated {
+        left: vec![one_turn("b"), one_turn("a")],
+        pause_after: 1,
+        yielded: 0,
+        release: Arc::clone(&release),
+    };
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let feed = GraphFeed::spawn(-1, 4096, false, Box::new(source), idle_progress());
+        feed.wait_ready().unwrap();
+        tx.send(feed.produced()).unwrap();
+    });
+    thread::sleep(Duration::from_millis(150));
+    assert!(rx.try_recv().is_err());
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+}
+
+/// An empty queue while the producer is still running counts as starvation.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn starvation_warns_when_the_buffer_is_empty() {
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let source = Gated {
+        left: vec![one_turn("b"), one_turn("a")],
+        pause_after: 1,
+        yielded: 0,
+        release: Arc::clone(&release),
+    };
+    let feed = GraphFeed::spawn(0, 1, false, Box::new(source), idle_progress());
+    feed.wait_ready().unwrap();
+    let mut cursor = feed.cursor();
+    assert!(cursor.next_graph().is_some());
+    let cursor = Arc::new(Mutex::new(cursor));
+    let reader = Arc::clone(&cursor);
+    let handle = thread::spawn(move || reader.lock().unwrap().next_graph());
+    let start = std::time::Instant::now();
+    while feed.starvation_events() == 0 && start.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(feed.starvation_events() >= 1);
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert!(handle.join().unwrap().is_some());
+}
+
+struct WordTokenizer;
+
+impl Tokenizer for WordTokenizer {
+    fn model(&self) -> &str {
+        "word"
+    }
+    fn encode_len(&self, text: &str) -> Result<usize, guidellm_tokenizer::TokenizerError> {
+        Ok(self.encode_ids(text)?.len())
+    }
+    fn encode_ids(&self, text: &str) -> Result<Vec<u32>, guidellm_tokenizer::TokenizerError> {
+        Ok(text
+            .split_whitespace()
+            .map(|word| {
+                word.bytes()
+                    .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32))
+            })
+            .collect())
+    }
+    fn decode(&self, ids: &[u32]) -> Result<String, guidellm_tokenizer::TokenizerError> {
+        Ok(ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+    fn trim_to_token_count(
+        &self,
+        text: &str,
+        target_tokens: usize,
+    ) -> Result<String, guidellm_tokenizer::TokenizerError> {
+        let ids = self.encode_ids(text)?;
+        self.decode(&ids[..target_tokens.min(ids.len())])
+    }
+    fn make_text_with_token_count(
+        &self,
+        target_tokens: usize,
+        unique: &str,
+        fill: &str,
+    ) -> Result<String, guidellm_tokenizer::TokenizerError> {
+        if target_tokens == 0 {
+            return Ok(String::new());
+        }
+        let mut words = vec![unique.to_string()];
+        while words.len() < target_tokens {
+            words.push(format!("{fill}-{}", words.len()));
+        }
+        Ok(words[..target_tokens].join(" "))
+    }
+}
+
+/// Streamed WEKA JSONL prompts match the batch loader.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn streamed_weka_matches_batch_prompts() {
+    let path =
+        std::env::temp_dir().join(format!("guidellm-weka-stream-{}.jsonl", std::process::id()));
+    std::fs::write(
+        &path,
+        "{\"id\":\"c1\",\"requests\":[{\"t\":1,\"in\":2,\"out\":1,\"hash_ids\":[1]},{\"t\":2,\"in\":4,\"out\":1,\"hash_ids\":[1,2]}]}\n\
+{\"id\":\"c2\",\"requests\":[{\"t\":3,\"in\":2,\"out\":1,\"hash_ids\":[1]}]}\n",
+    )
+    .unwrap();
+    let raw = format!(
+        r#"{{"kind":"weka","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let mut status = None;
+    let batch = guidellm_data::load_trace_graphs(&data, &WordTokenizer, 3, &mut status)
+        .await
+        .unwrap();
+    let opened = open_graph_source(
+        std::slice::from_ref(&data),
+        None,
+        None,
+        Arc::new(WordTokenizer),
+        3,
+        false,
+        &mut status,
+    )
+    .await
+    .unwrap();
+    let mut feed = GraphFeed::spawn(-1, 4096, opened.cycle, opened.source, opened.in_progress);
+    feed.wait_ready().unwrap();
+    let mut cursor = feed.cursor();
+    let mut streamed = Vec::new();
+    while let Some(graph) = cursor.next_graph() {
+        streamed.push(graph);
+    }
+    drop(cursor);
+    feed.join();
+    let texts = |graphs: &[ConversationGraph]| {
+        graphs
+            .iter()
+            .flat_map(|g| g.nodes.values().map(|n| n.request.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&streamed), texts(&batch));
+    let _ = std::fs::remove_file(path);
+}
+
+fn n_turns(id: &str, n: usize) -> ConversationGraph {
+    let turns = (0..n)
+        .map(|i| {
+            let node = format!("{id}-{i}");
+            (
+                ConversationTurnData {
+                    node_id: node.clone(),
+                    agent_id: "default".into(),
+                    parents: Vec::new(),
+                    columns: Default::default(),
+                    settings: None,
+                },
+                GenerationRequest::new(node, 1, None),
+            )
+        })
+        .collect();
+    ConversationGraph::from_turns(Some(id.into()), turns).unwrap()
+}
+
+struct List {
+    graphs: std::vec::IntoIter<ConversationGraph>,
+}
+
+impl GraphSource for List {
+    fn next_graph(&mut self) -> Result<Option<ConversationGraph>, guidellm_data::DataError> {
+        Ok(self.graphs.next())
+    }
+}
+
+/// A graph larger than the space left in the buffer must still be queued,
+/// or wait_ready never starts and the producer sleeps forever.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn oversized_graph_does_not_deadlock_the_buffer() {
+    let source = List {
+        graphs: vec![n_turns("small", 3), n_turns("large", 5)].into_iter(),
+    };
+    let feed = GraphFeed::spawn(-1, 1, false, Box::new(source), idle_progress());
+    feed.wait_ready().unwrap();
+    let mut cursor = feed.cursor();
+    let first = cursor.next_graph().expect("first graph");
+    let second = cursor.next_graph().expect("second graph");
+    assert_eq!(first.nodes.len(), 3);
+    assert_eq!(second.nodes.len(), 5);
+    assert!(cursor.next_graph().is_none());
+}
+
+/// Dropping the feed must not join a producer blocked inside `next_graph`.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn drop_does_not_wait_for_a_blocked_producer() {
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let source = Gated {
+        left: vec![one_turn("a")],
+        pause_after: 0,
+        yielded: 0,
+        release: Arc::clone(&release),
+    };
+    let feed = GraphFeed::spawn(0, 1, false, Box::new(source), idle_progress());
+    let started = std::time::Instant::now();
+    drop(feed);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    let (lock, cv) = &*release;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+}
+
+/// `stop` wakes a cursor blocked on an empty feed instead of waiting for the source.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn stop_unblocks_a_waiting_cursor() {
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let source = Gated {
+        left: vec![one_turn("a")],
+        pause_after: 0,
+        yielded: 0,
+        release: Arc::clone(&release),
+    };
+    let feed = GraphFeed::spawn(0, 1, false, Box::new(source), idle_progress());
+    let mut cursor = feed.cursor();
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || tx.send(cursor.next_graph()).unwrap());
+    thread::sleep(Duration::from_millis(100));
+    feed.stop();
+    assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_none());
+    reader.join().unwrap();
+    let (lock, cv) = &*release;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+}
+
+/// A stopped feed does not replay its cache when cycling is enabled.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn stop_does_not_cycle() {
+    let source = List {
+        graphs: vec![one_turn("a")].into_iter(),
+    };
+    let mut feed = GraphFeed::spawn(-1, 4096, true, Box::new(source), idle_progress());
+    feed.wait_ready().unwrap();
+    feed.join();
+    let mut cursor = feed.cursor();
+    assert!(cursor.next_graph().is_some());
+    feed.stop();
+    assert!(cursor.next_graph().is_none());
+}
+
+/// `min_prefetch=0` is ready before the producer finishes.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn min_prefetch_zero_does_not_wait() {
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let source = Gated {
+        left: vec![one_turn("a")],
+        pause_after: 0,
+        yielded: 0,
+        release: Arc::clone(&release),
+    };
+    let feed = GraphFeed::spawn(0, 1, false, Box::new(source), idle_progress());
+    let started = std::time::Instant::now();
+    feed.wait_ready().unwrap();
+    assert!(started.elapsed() < Duration::from_millis(400));
+    assert_eq!(feed.produced(), 0);
+    let (lock, cv) = &*release;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+}
+
+/// A positive `min_prefetch` waits for that many graphs, then returns.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn min_prefetch_waits_for_count() {
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let source = Gated {
+        left: vec![one_turn("b"), one_turn("a")],
+        pause_after: 1,
+        yielded: 0,
+        release: Arc::clone(&release),
+    };
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let feed = GraphFeed::spawn(2, 1, false, Box::new(source), idle_progress());
+        feed.wait_ready().unwrap();
+        tx.send(feed.produced()).unwrap();
+    });
+    thread::sleep(Duration::from_millis(150));
+    assert!(rx.try_recv().is_err());
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+}
+
+/// `prefetch_factor` stops the producer from running ahead, and does not
+/// by itself make the feed ready.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn prefetch_factor_caps_ahead_without_gating_ready() {
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let source = Gated {
+        left: vec![one_turn("b"), one_turn("a")],
+        pause_after: 1,
+        yielded: 0,
+        release: Arc::clone(&release),
+    };
+    let feed = GraphFeed::spawn(0, 1, false, Box::new(source), idle_progress());
+    feed.wait_ready().unwrap();
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(feed.produced(), 1);
+    let mut cursor = feed.cursor();
+    assert!(cursor.next_graph().is_some());
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert!(cursor.next_graph().is_some());
+}

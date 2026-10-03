@@ -258,6 +258,10 @@ pub struct Scheduler {
     arrival: ArrivalPlan,
     cancel: CancellationToken,
     generation_delays: Arc<Mutex<Vec<f64>>>,
+    /// Unix time when the scheduler stopped taking new conversations.
+    end_queuing_time: Mutex<Option<f64>>,
+    /// Unix time captured at the start of [`Scheduler::run`].
+    run_start: Mutex<f64>,
 }
 
 impl Scheduler {
@@ -277,12 +281,19 @@ impl Scheduler {
             arrival: strategy.arrival,
             cancel: parent_cancel,
             generation_delays: Arc::new(Mutex::new(Vec::new())),
+            end_queuing_time: Mutex::new(None),
+            run_start: Mutex::new(0.0),
         }
     }
 
     /// One sample per conversation: time to materialize the next graph.
     pub fn generation_delays(&self) -> Vec<f64> {
         self.generation_delays.lock().clone()
+    }
+
+    /// Clock start and the time queuing stopped, both unix seconds.
+    pub fn queuing_window(&self) -> (f64, Option<f64>) {
+        (*self.run_start.lock(), *self.end_queuing_time.lock())
     }
 
     pub fn constraints_saturation(&self) -> Option<crate::SaturationSnapshot> {
@@ -316,6 +327,8 @@ impl Scheduler {
         let completions: Arc<Mutex<HashMap<(String, String), TraceCompletion>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let bench_start = now();
+        *self.run_start.lock() = bench_start;
+        let open_clock = OpenLoopClock::from_arrival(self.arrival, bench_start);
         let next_graph = Arc::new(Mutex::new(next_graph));
 
         // Periodic time-constraint checker.
@@ -374,8 +387,22 @@ impl Scheduler {
                 .lock()
                 .push(gen_started.elapsed().as_secs_f64());
 
-            let index = request_index.fetch_add(1, Ordering::SeqCst) + 1;
-            let planned = planned_start(self.arrival, bench_start, index, &poisson);
+            // Open-loop rates advance once per request node inside the graph.
+            // Replay does not sleep here. A later root in file order must not
+            // block a following conversation that is already due. Each node
+            // waits for its own send time inside the graph task.
+            let scheduled = matches!(self.arrival, ArrivalPlan::Scheduled { .. });
+            let planned = if scheduled {
+                now()
+            } else {
+                match self.arrival {
+                    ArrivalPlan::OpenLoop { .. } => now(),
+                    _ => {
+                        let index = request_index.fetch_add(1, Ordering::SeqCst) + 1;
+                        planned_start(self.arrival, bench_start, index, &poisson)
+                    }
+                }
+            };
             let wait = planned - now();
             if wait > 0.0 {
                 tokio::select! {
@@ -406,6 +433,7 @@ impl Scheduler {
             let processing = Arc::clone(&processing_requests);
             let arrival = self.arrival;
             let completions = Arc::clone(&completions);
+            let open_clock = open_clock.clone();
 
             join_set.spawn(async move {
                 let _permit = permit;
@@ -423,6 +451,7 @@ impl Scheduler {
                     bench_start,
                     planned,
                     completions,
+                    open_clock,
                 )
                 .await;
             });
@@ -430,6 +459,14 @@ impl Scheduler {
             if stop_all.load(Ordering::SeqCst) {
                 break;
             }
+            // Let a root that is already due send before the next graph is cloned.
+            if scheduled {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        if self.end_queuing_time.lock().is_none() {
+            *self.end_queuing_time.lock() = Some(now());
         }
 
         info!("waiting for in-flight conversation graphs to finish or cancel");
@@ -489,6 +526,7 @@ async fn execute_graph(
     bench_start: f64,
     planned_start: f64,
     completions: Arc<Mutex<HashMap<(String, String), TraceCompletion>>>,
+    open_clock: Option<Arc<OpenLoopClock>>,
 ) {
     let state = Arc::new(Mutex::new(DAGExecutionState::new(graph)));
     // Local concurrency for independent branches within one graph.
@@ -573,6 +611,9 @@ async fn execute_graph(
         let stop_queuing_c = Arc::clone(&stop_queuing);
         let processing_c = Arc::clone(&processing_requests);
         let completions_c = Arc::clone(&completions);
+        // Take the open-loop slot when the node is claimed, not when the
+        // graph was admitted, so later turns cannot share the first request's time.
+        let open_target = open_clock.as_ref().map(|clock| clock.next_target());
 
         tasks.spawn(async move {
             let _permit = permit;
@@ -593,6 +634,7 @@ async fn execute_graph(
                     .get(&node_id)
                     .cloned()
                     .unwrap_or_else(|| guidellm_schemas::RequestInfo::new_for_node(&node_id));
+                fill_trace_settings(&mut info.settings, &node.settings);
                 info.conversation_id = Some(guard.graph().graph_id.clone());
                 info.node_id = Some(node_id.clone());
                 info.agent_id = Some(node.agent_id.clone());
@@ -602,10 +644,16 @@ async fn execute_graph(
                 (request, history, info)
             };
             let dequeued_at = now();
-            info.timings.queued = Some(dequeued_at);
+            // `queued` is when the loader accepted the graph. A missing stamp
+            // means this graph did not come from the feed.
+            if info.timings.queued.is_none() {
+                info.timings.queued = Some(dequeued_at);
+            }
             info.timings.dequeued = Some(dequeued_at);
             info.timings.scheduled_at = Some(dequeued_at);
-            let target = if matches!(arrival, ArrivalPlan::Scheduled { .. }) {
+            let target = if let Some(target) = open_target {
+                target
+            } else if matches!(arrival, ArrivalPlan::Scheduled { .. }) {
                 scheduled_target(&arrival, bench_start, &info, &completions_c)
             } else {
                 planned_start
@@ -735,6 +783,75 @@ impl PoissonClock {
     }
 }
 
+/// Copy trace scheduling fields from the node when the request info omitted them.
+fn fill_trace_settings(
+    info: &mut guidellm_schemas::RequestSettings,
+    node: &guidellm_schemas::RequestSettings,
+) {
+    if info.relative_timestamp.is_none() {
+        info.relative_timestamp = node.relative_timestamp;
+    }
+    if info.trace_duration.is_none() {
+        info.trace_duration = node.trace_duration;
+    }
+    if info.think_time.is_none() {
+        info.think_time = node.think_time;
+    }
+    if info.requeue_delay.is_none() {
+        info.requeue_delay = node.requeue_delay;
+    }
+}
+
+/// Shared open-loop clock so every request node, not every conversation, takes a slot.
+struct OpenLoopClock {
+    arrival: ArrivalPlan,
+    bench_start: f64,
+    index: AtomicU64,
+    poisson: Mutex<PoissonClock>,
+}
+
+impl OpenLoopClock {
+    fn from_arrival(arrival: ArrivalPlan, bench_start: f64) -> Option<Arc<Self>> {
+        let seed = match arrival {
+            ArrivalPlan::OpenLoop {
+                poisson: true,
+                seed,
+                ..
+            } => seed,
+            ArrivalPlan::OpenLoop { .. } => 0,
+            _ => return None,
+        };
+        Some(Arc::new(Self {
+            arrival,
+            bench_start,
+            index: AtomicU64::new(0),
+            poisson: Mutex::new(PoissonClock::new(seed)),
+        }))
+    }
+
+    /// Next absolute send time. Constant rate uses a 1-based index; Poisson
+    /// advances its own clock.
+    fn next_target(&self) -> f64 {
+        match self.arrival {
+            ArrivalPlan::OpenLoop {
+                rate,
+                poisson: false,
+                rampup_duration,
+                ..
+            } => {
+                let index = self.index.fetch_add(1, Ordering::SeqCst) + 1;
+                self.bench_start + constant_offset(index, rate, rampup_duration)
+            }
+            ArrivalPlan::OpenLoop {
+                rate,
+                poisson: true,
+                ..
+            } => self.poisson.lock().next_arrival(self.bench_start, rate),
+            _ => now(),
+        }
+    }
+}
+
 /// Target absolute start time for the `index`-th new conversation (per the
 /// strategy's arrival plan); scheduled-replay graphs resolve per-node instead
 /// (see [`scheduled_target`]), so this just returns `now()` for them.
@@ -804,16 +921,20 @@ fn scheduled_target(
             targets.push(absolute);
             continue;
         };
-        let Some(child_ts) = info.settings.relative_timestamp else {
-            targets.push(absolute);
-            continue;
+        let idle = if let Some(think) = info.settings.think_time {
+            think.max(0.0)
+        } else {
+            let Some(child_ts) = info.settings.relative_timestamp else {
+                targets.push(absolute);
+                continue;
+            };
+            let Some(parent_ts) = parent.relative_timestamp else {
+                targets.push(absolute);
+                continue;
+            };
+            (child_ts - parent_ts - parent.duration).max(0.0)
         };
-        let Some(parent_ts) = parent.relative_timestamp else {
-            targets.push(absolute);
-            continue;
-        };
-        let gap = child_ts - parent_ts - parent.duration;
-        targets.push(parent.actual_end + time_scale * gap.max(0.0));
+        targets.push(parent.actual_end + time_scale * idle);
     }
     targets.into_iter().reduce(f64::max).unwrap_or(absolute)
 }
@@ -907,5 +1028,31 @@ mod arrival_tests {
         let completions = Mutex::new(HashMap::new());
         let target = scheduled_target(&plan, 50.0, &info, &completions);
         assert!((target - 70.0).abs() < 1e-9);
+    }
+
+    /// think_time is the idle gap, even when the timestamp delta is larger.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn idle_gap_prefers_think_time() {
+        let plan = ArrivalPlan::Scheduled {
+            time_scale: 1.0,
+            schedule_turn: ScheduleTurn::IdleGap,
+        };
+        let mut info = RequestInfo::new_for_node("child");
+        info.conversation_id = Some("c".into());
+        info.parent_node_ids = vec!["parent".into()];
+        info.settings.relative_timestamp = Some(10.0);
+        info.settings.think_time = Some(0.25);
+        let completions = Mutex::new(HashMap::from([(
+            ("c".into(), "parent".into()),
+            TraceCompletion {
+                relative_timestamp: Some(4.0),
+                duration: 1.0,
+                actual_end: 100.0,
+            },
+        )]));
+        let target = scheduled_target(&plan, 50.0, &info, &completions);
+        assert!((target - 100.25).abs() < 1e-9);
     }
 }

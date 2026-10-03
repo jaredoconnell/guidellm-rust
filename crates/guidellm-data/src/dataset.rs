@@ -22,12 +22,11 @@ pub async fn load_finite_dataset(
     if let Some(DataLoaderArgs::Pytorch {
         shuffle,
         num_workers,
-        prefetch_factor,
         ..
     }) = loader
     {
-        if *shuffle || *num_workers != 1 || *prefetch_factor != 4096 {
-            debug!("data_loader shuffle, num_workers, and prefetch_factor are ignored");
+        if *shuffle || *num_workers != 1 {
+            debug!("data_loader shuffle and num_workers are ignored");
         }
     }
     let samples = match loader {
@@ -78,7 +77,7 @@ pub async fn load_finite_dataset(
 
 /// Build a single-turn request from a plain-text tar sample, with input
 /// metrics derived from the text itself (no token count is known).
-fn text_request(prompt: String) -> GenerationRequest {
+pub(crate) fn text_request(prompt: String) -> GenerationRequest {
     // Compute metrics from `prompt` before moving it into the request, instead
     // of cloning it back out of `request.text` afterward.
     let input = guidellm_schemas::UsageMetrics {

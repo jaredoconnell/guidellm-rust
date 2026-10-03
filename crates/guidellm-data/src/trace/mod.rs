@@ -4,5 +4,9 @@ mod formats;
 pub(crate) mod load;
 mod prompt;
 mod session;
+pub(crate) mod weka_stream;
 
-pub use load::{load_pooling_graphs, load_trace_graphs};
+pub use load::{
+    build_trace_graphs_from_rows, load_pooling_graphs, load_trace_graphs, load_trace_raw_rows,
+    load_trace_raw_rows_with_limit,
+};

@@ -4,21 +4,21 @@ mod knee;
 mod live;
 mod profiles;
 mod progress;
+mod trace_warnings;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use guidellm_backend::{Backend, OpenaiHttpBackend};
 use guidellm_config::{BackendArgs, BenchmarkScenario, DataArgs, TokenizerArgs};
 use guidellm_data::{
-    load_finite_dataset, load_pooling_graphs, load_trace_graphs, GraphSequence,
-    SyntheticTextGenerator,
+    open_graph_source, FeedControl, GraphFeed, LoadStatus, SyntheticTextGenerator,
 };
 use guidellm_report::{
     load_report_for_export, write_outputs, GenerativeBenchmark, GenerativeBenchmarksReport,
 };
 use guidellm_scheduler::{ArrivalPlan, Scheduler, StrategyConfig, StrategyStopReason};
-use guidellm_schemas::{ConversationGraph, MetricsAccumulator};
+use guidellm_schemas::MetricsAccumulator;
 use guidellm_tokenizer::{HfTokenizer, Tokenizer};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -28,8 +28,15 @@ use uuid::Uuid;
 
 use crate::live::LiveConsole;
 use crate::progress::{consume_with_progress, LiveTick};
+use crate::trace_warnings::trace_replay_warnings;
 
 pub use crate::live::{AboveBarsWriter, LiveConsole as InteractiveConsole};
+
+impl LoadStatus for LiveConsole {
+    fn set_message(&mut self, message: &str) {
+        self.set_overall_message(message);
+    }
+}
 
 /// Whether `run` draws the live console and the final tables.
 #[derive(Debug, Clone)]
@@ -82,7 +89,7 @@ pub struct BenchmarkDeps {
 pub async fn benchmark_generative_text(
     scenario: BenchmarkScenario,
     console: ConsoleOptions,
-    live: Option<&mut LiveConsole>,
+    mut live: Option<&mut LiveConsole>,
 ) -> Result<GenerativeBenchmarksReport, BenchmarkError> {
     scenario.spec.validate().map_err(BenchmarkError::Message)?;
 
@@ -130,6 +137,9 @@ pub async fn benchmark_generative_text(
         backend = rebuilt;
     }
 
+    if let Some(ui) = live.as_mut() {
+        ui.set_overall_message("Loading tokenizer");
+    }
     let tokenizer =
         Arc::new(HfTokenizer::from_pretrained(&tokenizer_model).await?) as Arc<dyn Tokenizer>;
     info!(model = %tokenizer.model(), "tokenizer ready");
@@ -162,13 +172,15 @@ pub async fn benchmark_with_deps(
 
     let backend = deps.backend;
     let tokenizer = deps.tokenizer;
-    info!(model = %tokenizer.model(), "tokenizer ready");
 
     let run_id = Uuid::new_v4().to_string();
     let mut report = GenerativeBenchmarksReport::new(scenario.clone());
 
     let planned = scenario.spec.profile.planned_strategy_count();
     let parent_cancel = CancellationToken::new();
+    // Filled once the finite dataset feed exists. Ctrl-C stops it so a cursor
+    // blocked on the next conversation wakes up.
+    let feed_stop: Arc<Mutex<Option<FeedControl>>> = Arc::new(Mutex::new(None));
     let mut driver = profiles::ProfileDriver::new(&scenario.spec.profile, scenario.spec.seed);
 
     info!(
@@ -191,10 +203,30 @@ pub async fn benchmark_with_deps(
 
     if deps.install_ctrl_c {
         let cancel = parent_cancel.clone();
+        let feed_stop = Arc::clone(&feed_stop);
         tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            warn!("ctrl-c received; cancelling in-flight requests");
-            cancel.cancel();
+            // tokio's handler consumes SIGINT, so a second press would otherwise
+            // do nothing while a tokenization is still inside `next_graph`.
+            let mut presses = 0u8;
+            loop {
+                if tokio::signal::ctrl_c().await.is_err() {
+                    break;
+                }
+                presses += 1;
+                if presses == 1 {
+                    warn!("ctrl-c received; cancelling in-flight requests");
+                    cancel.cancel();
+                    if let Ok(slot) = feed_stop.lock() {
+                        if let Some(stop) = slot.as_ref() {
+                            stop.stop();
+                        }
+                    }
+                } else {
+                    warn!("ctrl-c received again; exiting");
+                    crate::live::show_terminal_cursor();
+                    std::process::exit(130);
+                }
+            }
         });
     }
 
@@ -206,57 +238,96 @@ pub async fn benchmark_with_deps(
         }
     }
 
-    // Finite (non-synthetic) datasets are the same across every strategy in a
-    // sweep, so load/tokenize them once here instead of per-strategy below.
-    // Each strategy still gets its own fresh `GraphSequence` cursor (via
-    // `GraphSequence::once`) over a clone of the cached graphs.
+    // Finite datasets stream through one producer. `min_prefetch` holds the
+    // clock (`0` starts immediately, `-1` builds every conversation first).
+    // Later strategies read the same cache from the start.
     let data = scenario
         .spec
         .data
         .first()
         .ok_or_else(|| BenchmarkError::Message("no data configured".into()))?;
-    let cached_finite: Option<Vec<ConversationGraph>> = if data.is_synthetic() {
+    let mut replay_offsets: Vec<f64> = Vec::new();
+    let finite_feed: Option<GraphFeed> = if data.is_synthetic() {
         None
     } else {
         let data_kind = _data_kind(data);
         if let Some(ui) = live.as_mut() {
-            ui.overall().set_message("Loading dataset");
+            ui.set_overall_message("Loading dataset");
         }
-        info!(data_kind, "loading dataset");
+        info!(
+            data_kind,
+            min_prefetch = scenario.spec.min_prefetch(),
+            prefetch_factor = scenario.spec.prefetch_factor(),
+            "loading dataset"
+        );
         let load_started = Instant::now();
-        let graphs = if matches!(
+        let mut load_status: Option<&mut dyn LoadStatus> = None;
+        if let Some(ui) = live.as_deref_mut() {
+            load_status = Some(ui as &mut dyn LoadStatus);
+        }
+        let pooling = matches!(
             scenario.spec.data_column_mapper.as_deref(),
             Some(guidellm_config::DataColumnMapperArgs::PoolingColumnMapper)
-        ) {
-            load_pooling_graphs(data)
-                .await
-                .map_err(|e| BenchmarkError::Message(e.to_string()))?
-        } else if data.is_trace() {
-            load_trace_graphs(data, tokenizer.as_ref(), scenario.spec.seed)
-                .await
-                .map_err(|e| BenchmarkError::Message(e.to_string()))?
-        } else {
-            load_finite_dataset(
-                &scenario.spec.data,
-                scenario.spec.data_column_mapper.as_deref(),
-                scenario.spec.data_loader.as_deref(),
-            )
-            .await
-            .map_err(|e| BenchmarkError::Message(e.to_string()))?
-            .into_graphs()
-        };
+        );
+        let opened = open_graph_source(
+            &scenario.spec.data,
+            scenario.spec.data_column_mapper.as_deref(),
+            scenario.spec.data_loader.as_deref(),
+            Arc::clone(&tokenizer),
+            scenario.spec.seed,
+            pooling,
+            &mut load_status,
+        )
+        .await
+        .map_err(|e| BenchmarkError::Message(e.to_string()))?;
+        replay_offsets = opened.start_offsets;
+        let min_prefetch = scenario.spec.min_prefetch();
+        let feed = GraphFeed::spawn(
+            min_prefetch,
+            scenario.spec.prefetch_factor(),
+            opened.cycle,
+            opened.source,
+            opened.in_progress,
+        );
+        if let Ok(mut slot) = feed_stop.lock() {
+            *slot = Some(feed.control());
+        }
+        if let Some(ui) = live.as_mut() {
+            ui.set_overall_message(prefetch_status(min_prefetch, 0));
+        }
+        feed.wait_ready_with(|graphs| {
+            if let Some(ui) = live.as_mut() {
+                ui.set_overall_message(prefetch_status(min_prefetch, graphs));
+            }
+        })
+        .map_err(|e| BenchmarkError::Message(e.to_string()))?;
+        // Ctrl-C during preload stops the feed with an empty cache. That is a
+        // cancelled run, not a dataset that failed to produce requests.
+        // `min_prefetch=0` returns before the first graph is built, so an empty
+        // queue there is streaming, not an empty dataset.
+        if !parent_cancel.is_cancelled()
+            && feed.produced() == 0
+            && (min_prefetch != 0 || feed.is_finished())
+        {
+            return Err(BenchmarkError::Message(
+                "dataset produced no requests".into(),
+            ));
+        }
         let elapsed_s = load_started.elapsed().as_secs_f64();
         info!(
             data_kind,
-            graphs = graphs.len(),
+            graphs = feed.produced(),
             elapsed_s,
-            "dataset loaded"
+            "dataset ready"
         );
-        Some(graphs)
+        Some(feed)
     };
 
     let mut strategy_index = 0usize;
-    while let Some(strategy) = driver.next_strategy(strategy_index) {
+    while !parent_cancel.is_cancelled() {
+        let Some(strategy) = driver.next_strategy(strategy_index) else {
+            break;
+        };
         let strategy_label = strategy.label();
 
         info!(
@@ -269,7 +340,7 @@ pub async fn benchmark_with_deps(
             "starting strategy"
         );
 
-        let finite = cached_finite.clone().map(GraphSequence::once);
+        let finite = finite_feed.as_ref().map(|feed| feed.cursor());
         let mut generator = if finite.is_none() {
             Some(SyntheticTextGenerator::from_data_args(
                 data,
@@ -329,18 +400,18 @@ pub async fn benchmark_with_deps(
         });
 
         // Infinite synthetic supply until constraints stop the run.
-        // Tokenizer encode loops are CPU-heavy; block_in_place keeps the
-        // multi-threaded runtime responsive for HTTP streams.
+        // Tokenizer encode loops and feed condvar waits are blocking;
+        // block_in_place keeps the multi-threaded runtime responsive.
         let next_graph = {
             let mut finite = finite;
             move || {
-                if let Some(sequence) = finite.as_mut() {
-                    sequence.next_graph()
-                } else {
-                    tokio::task::block_in_place(|| {
+                tokio::task::block_in_place(|| {
+                    if let Some(sequence) = finite.as_mut() {
+                        sequence.next_graph()
+                    } else {
                         generator.as_mut().and_then(|gen| gen.next_graph().ok())
-                    })
-                }
+                    }
+                })
             }
         };
         let run_start = std::time::SystemTime::now()
@@ -399,6 +470,22 @@ pub async fn benchmark_with_deps(
                 schedule: None,
             });
         let end_time = strategy_metrics.end_time.unwrap_or(window.request_end);
+        let warnings = match strategy.arrival {
+            ArrivalPlan::Scheduled { time_scale, .. }
+                if scenario.spec.data.len() == 1 && data.is_trace() =>
+            {
+                let (queue_start, end_queuing) = scheduler.queuing_window();
+                trace_replay_warnings(
+                    time_scale,
+                    queue_start,
+                    end_queuing,
+                    &replay_offsets,
+                    &trace_warnings::replay_root_queues(&requests),
+                    scenario.spec.data_samples(),
+                )
+            }
+            _ => Vec::new(),
+        };
         report.benchmarks.push(GenerativeBenchmark {
             type_: "generative_benchmark".into(),
             config: guidellm_report::BenchmarkConfig {
@@ -452,6 +539,7 @@ pub async fn benchmark_with_deps(
             duration: window.run_duration(),
             warmup_duration: window.warmup_duration(),
             cooldown_duration: window.cooldown_duration(),
+            warnings,
         });
 
         let saturation = scheduler.constraints_saturation().map(|snap| {
@@ -474,6 +562,10 @@ pub async fn benchmark_with_deps(
             break;
         }
         strategy_index += 1;
+    }
+
+    if let Some(feed) = finite_feed.as_ref() {
+        feed.stop();
     }
 
     if let Some(conclusion) = driver.conclusion() {
@@ -518,6 +610,16 @@ pub async fn export_report(
 
 /// Pre-run label for a strategy row's live-console placeholder, before its
 /// actual rate/concurrency is known (adaptive profiles fill that in later).
+fn prefetch_status(min_prefetch: i64, graphs: usize) -> String {
+    if min_prefetch < 0 {
+        format!("Buffering full dataset ({graphs} conversations)")
+    } else if min_prefetch == 0 {
+        "Loading dataset".into()
+    } else {
+        format!("Buffering dataset ({graphs}/{min_prefetch} conversations)")
+    }
+}
+
 fn strategy_label(profile: &guidellm_config::ProfileArgs, index: usize, _seed: u64) -> String {
     profile
         .strategy_types()

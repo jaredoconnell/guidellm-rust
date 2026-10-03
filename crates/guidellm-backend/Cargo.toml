@@ -11,6 +11,7 @@ bytes = { workspace = true }
 futures = { workspace = true }
 guidellm-config = { workspace = true }
 guidellm-schemas = { workspace = true }
+libc = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

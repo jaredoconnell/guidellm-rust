@@ -9,13 +9,19 @@ description = "GuideLLM Rust CLI (guidellm run / export)"
 name = "guidellm"
 path = "src/main.rs"
 
+[[bin]]
+name = "trace-load-timing"
+path = "src/bin/trace_load_timing.rs"
+
 [dependencies]
 clap = { workspace = true }
 guidellm-benchmark = { workspace = true }
 guidellm-config = { workspace = true }
+guidellm-data = { workspace = true }
+guidellm-tokenizer = { workspace = true }
+serde_json = { workspace = true }
 guidellm-mock-server = { workspace = true }
 guidellm-report = { workspace = true }
-serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

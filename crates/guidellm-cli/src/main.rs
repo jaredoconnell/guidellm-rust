@@ -3,6 +3,8 @@
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -115,14 +117,18 @@ struct RunArgs {
 }
 
 /// Sends each tracing event to `MultiProgress::println` so it stays above the bars.
+/// After the bars are cleared, the same flag sends lines to stderr instead.
 #[derive(Clone)]
-struct AboveBarsMakeWriter(MultiProgress);
+struct AboveBarsMakeWriter {
+    multi: MultiProgress,
+    drawing: Arc<AtomicBool>,
+}
 
 impl<'a> MakeWriter<'a> for AboveBarsMakeWriter {
     type Writer = AboveBarsWriter;
 
     fn make_writer(&'a self) -> Self::Writer {
-        AboveBarsWriter::new(self.0.clone())
+        AboveBarsWriter::new(self.multi.clone(), Arc::clone(&self.drawing))
     }
 }
 
@@ -400,7 +406,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     .with_env_filter(env_filter())
                     .with_target(false)
                     .with_ansi(true)
-                    .with_writer(AboveBarsMakeWriter(ui.multi()))
+                    .with_writer(AboveBarsMakeWriter {
+                        multi: ui.multi(),
+                        drawing: ui.drawing(),
+                    })
                     .set_default()
             } else {
                 tracing_subscriber::fmt()

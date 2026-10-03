@@ -1,9 +1,14 @@
 //! Hugging Face `huggingface_auto` tokenizer via `hf-hub` + `tokenizers`.
 
-use std::path::{Path, PathBuf};
+mod hub;
+
+use std::path::Path;
 use std::sync::Arc;
 
 use hf_hub::api::tokio::ApiBuilder;
+use hf_hub::Cache;
+
+pub use hub::{fetch_hub_file, should_log_download_progress, TracingDownloadProgress};
 use thiserror::Error;
 use tokenizers::Tokenizer as HfModel;
 use tracing::info;
@@ -41,6 +46,12 @@ pub trait Tokenizer: Send + Sync {
         let text = self.make_text_with_token_count(target_tokens, unique, fill)?;
         self.encode_ids(&text)
     }
+
+    /// When true, concatenating `decode` output per contiguous id span matches
+    /// `decode` on the concatenated ids (used by hash-id prompt assembly).
+    fn decode_joins_across_boundaries(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Error)]
@@ -57,6 +68,8 @@ pub enum TokenizerError {
 pub struct HfTokenizer {
     inner: Arc<HfModel>,
     model: String,
+    /// Whether hash-id prompts can be built by joining per-block decodes.
+    piecewise_decode: bool,
 }
 
 impl HfTokenizer {
@@ -71,16 +84,27 @@ impl HfTokenizer {
             .with_progress(false)
             .build()
             .map_err(|e| TokenizerError::Hub(e.to_string()))?;
-        let repo = api.model(model.to_string());
-        let path: PathBuf = repo
-            .get("tokenizer.json")
+        let cache = Cache::default();
+        let cache_repo = cache.model(model.to_string());
+        let api_repo = api.model(model.to_string());
+        let progress = TracingDownloadProgress::new(
+            "huggingface tokenizer",
+            model,
+            "tokenizer.json",
+            None,
+            None,
+        );
+        let path = fetch_hub_file(&api_repo, &cache_repo, "tokenizer.json", progress)
             .await
             .map_err(|e| TokenizerError::Hub(e.to_string()))?;
         let tokenizer =
             HfModel::from_file(&path).map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
+        let inner = Arc::new(tokenizer);
+        let piecewise_decode = detect_piecewise_decode(&inner)?;
         Ok(Self {
-            inner: Arc::new(tokenizer),
+            inner,
             model: model.to_string(),
+            piecewise_decode,
         })
     }
 
@@ -88,9 +112,12 @@ impl HfTokenizer {
     pub fn from_file(path: impl AsRef<Path>, model: &str) -> Result<Self, TokenizerError> {
         let tokenizer = HfModel::from_file(path.as_ref())
             .map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
+        let inner = Arc::new(tokenizer);
+        let piecewise_decode = detect_piecewise_decode(&inner)?;
         Ok(Self {
-            inner: Arc::new(tokenizer),
+            inner,
             model: model.to_string(),
+            piecewise_decode,
         })
     }
 
@@ -243,4 +270,56 @@ impl Tokenizer for HfTokenizer {
     ) -> Result<Vec<u32>, TokenizerError> {
         HfTokenizer::make_ids_with_token_count(self, target_tokens, unique, fill)
     }
+
+    fn decode_joins_across_boundaries(&self) -> bool {
+        self.piecewise_decode
+    }
+}
+
+/// Probe whether concatenating per-span decodes matches one-shot decode for
+/// synthetic hash-id blocks (`make_ids_with_token_count` pad pattern).
+fn detect_piecewise_decode(inner: &HfModel) -> Result<bool, TokenizerError> {
+    let a = make_ids_with_token_count_inner(inner, 4, "probe-piece-a", " tok")?;
+    let b = make_ids_with_token_count_inner(inner, 4, "probe-piece-b", " tok")?;
+    let mut both = a.clone();
+    both.extend(&b);
+    let joined = format!("{}{}", decode_inner(inner, &a)?, decode_inner(inner, &b)?);
+    Ok(decode_inner(inner, &both)? == joined)
+}
+
+fn decode_inner(inner: &HfModel, ids: &[u32]) -> Result<String, TokenizerError> {
+    inner
+        .decode(ids, true)
+        .map_err(|e| TokenizerError::Tokenizer(e.to_string()))
+}
+
+fn make_ids_with_token_count_inner(
+    inner: &HfModel,
+    target_tokens: usize,
+    unique: &str,
+    fill: &str,
+) -> Result<Vec<u32>, TokenizerError> {
+    if target_tokens == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ids = if unique.is_empty() {
+        Vec::new()
+    } else {
+        let encoding = inner
+            .encode(unique, false)
+            .map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
+        encoding.get_ids().to_vec()
+    };
+    let pad_id = inner
+        .encode(fill, false)
+        .ok()
+        .and_then(|encoding| encoding.get_ids().first().copied())
+        .or_else(|| ids.last().copied())
+        .unwrap_or(0);
+    if ids.len() > target_tokens {
+        ids.truncate(target_tokens);
+        return Ok(ids);
+    }
+    ids.resize(target_tokens, pad_id);
+    Ok(ids)
 }

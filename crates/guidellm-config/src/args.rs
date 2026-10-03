@@ -1751,6 +1751,14 @@ pub enum DataLoaderArgs {
         num_workers: u32,
         #[serde(default = "default_prefetch")]
         prefetch_factor: u32,
+        /// Conversations to build before the replay clock starts.
+        /// `0` (the default) starts immediately. `-1` builds every conversation
+        /// first. A positive count waits for that many, or until the dataset ends.
+        #[serde(default)]
+        min_prefetch: i64,
+        /// Ignored. Kept so existing loader strings still parse. Use `min_prefetch`.
+        #[serde(default = "default_buffer_turns")]
+        buffer_turns: u64,
     },
 }
 
@@ -1761,6 +1769,8 @@ impl Default for DataLoaderArgs {
             shuffle: false,
             num_workers: default_num_workers(),
             prefetch_factor: default_prefetch(),
+            min_prefetch: 0,
+            buffer_turns: default_buffer_turns(),
         }
     }
 }
@@ -1774,6 +1784,9 @@ fn default_num_workers() -> u32 {
 fn default_prefetch() -> u32 {
     4096
 }
+fn default_buffer_turns() -> u64 {
+    1024
+}
 
 impl BenchmarkArgs {
     /// `samples` from `--data-loader`, or `-1` when the loader is omitted.
@@ -1781,6 +1794,24 @@ impl BenchmarkArgs {
         match self.data_loader.as_deref() {
             Some(DataLoaderArgs::Pytorch { samples, .. }) => *samples,
             _ => -1,
+        }
+    }
+
+    /// Conversations to build before the clock starts. Omitted loader uses `0`.
+    pub fn min_prefetch(&self) -> i64 {
+        match self.data_loader.as_deref() {
+            Some(DataLoaderArgs::Pytorch { min_prefetch, .. }) => *min_prefetch,
+            _ => 0,
+        }
+    }
+
+    /// Graphs the producer may queue ahead of the cursor. Omitted loader uses 4096.
+    pub fn prefetch_factor(&self) -> u32 {
+        match self.data_loader.as_deref() {
+            Some(DataLoaderArgs::Pytorch {
+                prefetch_factor, ..
+            }) => *prefetch_factor,
+            _ => default_prefetch(),
         }
     }
 

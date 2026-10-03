@@ -27,6 +27,8 @@ const RESET: &str = "\x1b[0m";
 const SUCCESS: &str = "\x1b[1;38;2;127;255;0m";
 /// Rich `StatusStyles["debug"]`.
 const DIM: &str = "\x1b[2m";
+/// Rich `Colors.warning` (`#FDB516`) in bold, matching `StatusStyles["warning"]`.
+const WARNING: &str = "\x1b[1;38;2;253;181;22m";
 
 /// One finalized output, shown after the console tables.
 ///
@@ -141,11 +143,40 @@ fn render_console_from_json(out: &mut impl Write, root: &Value, color: bool) -> 
     // Older Rust files used a flat StatusMetrics tree. New files and Python
     // files share the metric-first tree.
     if benches.iter().all(is_rust_shaped_benchmark) {
+        print_trace_warnings(out, &benches, color)?;
         let flat = flat_benches(&benches);
         return render_flat_console(out, &flat, color);
     }
 
     render_python_console(out, root, color)
+}
+
+fn print_trace_warnings(
+    out: &mut impl Write,
+    benches: &[Value],
+    color: bool,
+) -> io::Result<()> {
+    let mut any = false;
+    for bench in benches {
+        let Some(list) = bench.get("warnings").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for warning in list {
+            let Some(text) = warning.as_str().filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            if color {
+                writeln!(out, "{WARNING}⚠ {text}{RESET}")?;
+            } else {
+                writeln!(out, "⚠ {text}")?;
+            }
+            any = true;
+        }
+    }
+    if any {
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io::Result<()> {
@@ -160,6 +191,7 @@ fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io:
         return Ok(());
     }
     writeln!(out)?;
+    print_trace_warnings(out, benches, color)?;
     print_python_run_summary(out, benches, color)?;
     writeln!(out)?;
     print_python_text_metrics(out, benches, color)?;

@@ -80,6 +80,9 @@ pub struct GenerativeBenchmark {
     pub warmup_duration: f64,
     #[serde(default)]
     pub cooldown_duration: f64,
+    /// Post-run warnings. Empty when nothing was flagged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 fn generative_benchmark_type() -> String {

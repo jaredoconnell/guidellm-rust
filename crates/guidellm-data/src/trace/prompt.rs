@@ -4,6 +4,7 @@
 //! shares the previous id. Each `copies` pass starts from an empty table.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use guidellm_tokenizer::Tokenizer;
 
@@ -17,13 +18,18 @@ pub enum BlockTail {
     DropPartial,
 }
 
+struct BlockEntry {
+    ids: Vec<u32>,
+    text: Arc<str>,
+}
+
 pub struct HashPromptBuilder {
     block_size: u64,
     tail: BlockTail,
     /// previous hash -> blocks already issued to siblings
     siblings: HashMap<Option<i64>, Vec<Vec<u32>>>,
-    /// hash id -> token block
-    blocks: HashMap<i64, Vec<u32>>,
+    /// hash id -> token block and its decoded text
+    blocks: HashMap<i64, BlockEntry>,
     salt: u64,
     attempts_used: u64,
 }
@@ -65,6 +71,8 @@ impl HashPromptBuilder {
             return tokenizer.decode(&ids).map_err(DataError::from);
         }
         let mut ids = Vec::new();
+        let mut pieces: Vec<Arc<str>> = Vec::new();
+        let piecewise = tokenizer.decode_joins_across_boundaries();
         let mut prev: Option<i64> = None;
         let full = input_tokens / self.block_size;
         let rem = input_tokens % self.block_size;
@@ -82,18 +90,28 @@ impl HashPromptBuilder {
             } else {
                 self.block_size
             };
-            let block = self.block_for(tokenizer, hash_id, prev, size)?;
-            ids.extend(block);
+            let entry = self.block_for(tokenizer, hash_id, prev, size)?;
+            ids.extend_from_slice(&entry.ids);
+            if piecewise {
+                pieces.push(Arc::clone(&entry.text));
+            }
             prev = Some(hash_id);
         }
         if self.tail == BlockTail::DropPartial && rem > 0 {
             let extra = self.fresh_block(tokenizer, rem, prev)?;
-            ids.extend(extra);
+            ids.extend_from_slice(&extra.ids);
+            if piecewise {
+                pieces.push(Arc::clone(&extra.text));
+            }
         }
-        if ids.len() > input_tokens as usize {
+        let truncated = ids.len() > input_tokens as usize;
+        if truncated {
             ids.truncate(input_tokens as usize);
         }
-        tokenizer.decode(&ids).map_err(Into::into)
+        if piecewise && !truncated {
+            return Ok(join_pieces(&pieces));
+        }
+        tokenizer.decode(&ids).map_err(DataError::from)
     }
 
     /// Return the cached block for `hash_id`, or generate and cache a fresh
@@ -104,14 +122,26 @@ impl HashPromptBuilder {
         hash_id: i64,
         prev: Option<i64>,
         size: u64,
-    ) -> Result<Vec<u32>, DataError> {
+    ) -> Result<BlockEntry, DataError> {
         if let Some(existing) = self.blocks.get(&hash_id) {
-            return Ok(existing.clone());
+            return Ok(BlockEntry {
+                ids: existing.ids.clone(),
+                text: Arc::clone(&existing.text),
+            });
         }
-        let block = self.fresh_block(tokenizer, size, prev)?;
-        self.siblings.entry(prev).or_default().push(block.clone());
-        self.blocks.insert(hash_id, block.clone());
-        Ok(block)
+        let fresh = self.fresh_block(tokenizer, size, prev)?;
+        self.siblings
+            .entry(prev)
+            .or_default()
+            .push(fresh.ids.clone());
+        self.blocks.insert(
+            hash_id,
+            BlockEntry {
+                ids: fresh.ids.clone(),
+                text: Arc::clone(&fresh.text),
+            },
+        );
+        Ok(fresh)
     }
 
     /// Generate a token block of exactly `size` tokens that doesn't duplicate
@@ -122,7 +152,7 @@ impl HashPromptBuilder {
         tokenizer: &dyn Tokenizer,
         size: u64,
         prev: Option<i64>,
-    ) -> Result<Vec<u32>, DataError> {
+    ) -> Result<BlockEntry, DataError> {
         for attempt in 0..20 {
             self.attempts_used += 1;
             let unique = format!(
@@ -136,8 +166,6 @@ impl HashPromptBuilder {
             if block.len() as u64 != size {
                 continue;
             }
-            // Borrow the sibling list fresh each attempt instead of cloning it
-            // once up front, regardless of how many attempts are needed.
             let is_duplicate = self
                 .siblings
                 .get(&prev)
@@ -147,10 +175,23 @@ impl HashPromptBuilder {
             if is_duplicate {
                 continue;
             }
-            return Ok(block);
+            let text: String = tokenizer.decode(&block).map_err(DataError::from)?;
+            return Ok(BlockEntry {
+                ids: block,
+                text: Arc::from(text),
+            });
         }
         Err(DataError::Message(
             "failed to allocate a distinct hash-id token block".into(),
         ))
     }
+}
+
+fn join_pieces(pieces: &[Arc<str>]) -> String {
+    let cap = pieces.iter().map(|p| p.len()).sum();
+    let mut out = String::with_capacity(cap);
+    for piece in pieces {
+        out.push_str(piece);
+    }
+    out
 }

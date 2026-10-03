@@ -142,7 +142,8 @@ fn read_checked_json(file: &FileDataArgs) -> Result<Vec<Map<String, Value>>, Dat
     let path = Path::new(&file.path);
     require_file(path, &["json", "jsonl"], "json_file")?;
     check_split(&file.load_kwargs)?;
-    read_json_rows(path)
+    let mut status = None;
+    read_json_rows(path, &mut status, None)
 }
 
 fn read_checked_parquet(file: &FileDataArgs) -> Result<Vec<Map<String, Value>>, DataError> {
@@ -171,7 +172,10 @@ pub(crate) async fn load_columnar_rows(
         DataArgs::HuggingFace {
             source,
             load_kwargs,
-        } => load_hf_rows(source, load_kwargs).await,
+        } => {
+            let mut status = None;
+            load_hf_rows(source, load_kwargs, None, &mut status).await
+        }
         other => Err(DataError::Message(format!(
             "not a columnar dataset: {other:?}"
         ))),

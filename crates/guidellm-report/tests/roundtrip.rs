@@ -105,6 +105,7 @@ fn write_sample() -> std::path::PathBuf {
         duration: 0.0,
         warmup_duration: 0.0,
         cooldown_duration: 0.0,
+        warnings: Vec::new(),
     });
 
     let dir = std::env::temp_dir().join("guidellm_report_test");

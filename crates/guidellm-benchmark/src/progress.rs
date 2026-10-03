@@ -254,7 +254,7 @@ pub async fn consume_with_progress(
         paint(tick, &snap, "complete", wall_start.elapsed().as_secs_f64());
         tick.strategy.set_position(1000);
         // Stay in the live group so later pending rows remain underneath.
-        // `LiveConsole::clear` finishes every bar when the run ends.
+        // `LiveConsole::clear` erases every bar when the run ends.
     }
 
     let (start_time, end_time) = accumulator.start_end();

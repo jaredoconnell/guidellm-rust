@@ -12,7 +12,7 @@ use guidellm_schemas::{
 };
 use reqwest::Client;
 use serde_json::{json, Map, Value};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::formats::{
     build_embeddings_body, build_pooling_body, build_responses_body, decode_embeddings,
@@ -25,6 +25,82 @@ fn now() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// Display text plus each `source()` cause.
+///
+/// reqwest's `Display` stops at "error sending request for url (...)". The OS
+/// error (for example "Too many open files") is only on the source chain.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = Vec::new();
+    let mut current = Some(err);
+    while let Some(err) = current {
+        let text = err.to_string();
+        if parts.last().map(String::as_str) != Some(text.as_str()) {
+            parts.push(text);
+        }
+        current = err.source();
+    }
+    parts.join(": ")
+}
+
+fn http_error(err: &dyn std::error::Error) -> BackendError {
+    BackendError::Http(error_chain(err))
+}
+
+/// Soft open-file target for a replay burst. One HTTP/1.1 request holds one
+/// socket, and macOS defaults the soft limit to 256.
+const NOFILE_TARGET: u64 = 65_536;
+
+/// Raise this process's soft `RLIMIT_NOFILE` so a burst can open one socket
+/// per in-flight request. A hard limit below the target, or a kernel that
+/// rejects the first value, keeps the highest limit that was accepted.
+fn raise_nofile_limit() {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes one rlimit for this process.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            warn!(
+                error = %std::io::Error::last_os_error(),
+                "could not read the open-file limit"
+            );
+            return;
+        }
+        let cap = if limit.rlim_max == libc::RLIM_INFINITY {
+            NOFILE_TARGET
+        } else {
+            NOFILE_TARGET.min(limit.rlim_max)
+        };
+        let floor = limit.rlim_cur;
+        let mut candidate = cap.max(floor);
+        if candidate == floor {
+            return;
+        }
+        let mut last_err = None;
+        while candidate > floor {
+            limit.rlim_cur = candidate;
+            // SAFETY: setrlimit changes only this process's soft NOFILE limit.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
+                info!(open_files = candidate, "raised the open-file limit");
+                return;
+            }
+            last_err = Some(std::io::Error::last_os_error());
+            let next = (candidate / 2).max(floor);
+            if next == candidate {
+                break;
+            }
+            candidate = next;
+        }
+        warn!(
+            error = last_err.map(|err| err.to_string()).unwrap_or_default(),
+            current = floor,
+            "could not raise the open-file limit"
+        );
+    }
 }
 
 /// HTTP backend for any OpenAI-compatible server. One instance per benchmark
@@ -107,17 +183,11 @@ impl OpenaiHttpBackend {
         if let Some(key) = &self.args.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| BackendError::Http(e.to_string()))?;
+        let resp = req.send().await.map_err(|e| http_error(&e))?;
         if !resp.status().is_success() {
             return Ok(None);
         }
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| BackendError::Http(e.to_string()))?;
+        let data: Value = resp.json().await.map_err(|e| http_error(&e))?;
         let id = data
             .pointer("/data/0/id")
             .and_then(|v| v.as_str())
@@ -754,6 +824,9 @@ fn extract_metrics(
 #[async_trait]
 impl Backend for OpenaiHttpBackend {
     async fn process_startup(&mut self) -> Result<(), BackendError> {
+        // Cleartext HTTP/1.1 uses one socket per in-flight request. Raise the
+        // soft open-file limit before the pool starts opening them.
+        raise_nofile_limit();
         // reqwest uses HTTP/1.1 for cleartext and HTTP/2 via ALPN on HTTPS when
         // the `http2` feature is enabled. Connection pooling is unbounded-ish via
         // a high idle pool so high-concurrency profiles are not client-limited.
@@ -776,11 +849,7 @@ impl Backend for OpenaiHttpBackend {
             builder = builder.danger_accept_invalid_certs(true);
         }
 
-        self.client = Some(
-            builder
-                .build()
-                .map_err(|e| BackendError::Http(e.to_string()))?,
-        );
+        self.client = Some(builder.build().map_err(|e| http_error(&e))?);
         Ok(())
     }
 
@@ -802,7 +871,7 @@ impl Backend for OpenaiHttpBackend {
         let resp = req
             .send()
             .await
-            .map_err(|e| BackendError::Validation(e.to_string()))?;
+            .map_err(|e| BackendError::Validation(error_chain(&e)))?;
         if !resp.status().is_success() {
             return Err(BackendError::Validation(format!(
                 "models endpoint returned {}",
@@ -872,14 +941,11 @@ impl Backend for OpenaiHttpBackend {
                         request_args: request_args.clone(),
                     });
                 }
-                r = send => r.map_err(|e| BackendError::Http(e.to_string()))?,
+                r = send => r.map_err(|e| http_error(&e))?,
             };
             info.timings.request_start = Some(now());
             let status = resp.status();
-            let data: Value = resp
-                .json()
-                .await
-                .map_err(|e| BackendError::Http(e.to_string()))?;
+            let data: Value = resp.json().await.map_err(|e| http_error(&e))?;
             info.timings.request_end = Some(now());
             info.timings.resolve_end = Some(now());
             if !status.is_success() {
@@ -935,7 +1001,7 @@ impl Backend for OpenaiHttpBackend {
                     request_args: request_args.clone(),
                 });
             }
-            r = send => r.map_err(|e| BackendError::Http(e.to_string()))?,
+            r = send => r.map_err(|e| http_error(&e))?,
         };
 
         info.timings.request_start = Some(now());
@@ -1010,7 +1076,7 @@ impl Backend for OpenaiHttpBackend {
                             }
                             warn!(error = %e, "stream read error");
                             info.status = RequestStatus::Errored;
-                            info.error = Some(e.to_string());
+                            info.error = Some(error_chain(&e));
                             info.timings.request_end = Some(now());
                             info.timings.resolve_end = Some(now());
                             apply_stream_timings(&mut info, &state);
@@ -1191,5 +1257,125 @@ mod body_tests {
         info.error = None;
         apply_missing_tool_call(&mut info, &missing, &empty, "ignore_continue");
         assert_eq!(info.status, RequestStatus::Completed);
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use std::error::Error;
+    use std::fmt;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct Cause(&'static str);
+
+    impl fmt::Display for Cause {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl Error for Cause {}
+
+    #[derive(Debug)]
+    struct Wrap {
+        text: &'static str,
+        source: Option<Cause>,
+    }
+
+    impl fmt::Display for Wrap {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.text)
+        }
+    }
+
+    impl Error for Wrap {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.source.as_ref().map(|cause| cause as _)
+        }
+    }
+
+    /// Send failures keep the OS cause that reqwest hides from Display.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn error_chain_includes_the_source() {
+        let err = Wrap {
+            text: "error sending request for url (http://localhost:8000/v1/chat/completions)",
+            source: Some(Cause("Too many open files (os error 24)")),
+        };
+        let msg = error_chain(&err);
+        assert!(msg.contains("error sending request"));
+        assert!(msg.contains("Too many open files (os error 24)"));
+        assert_eq!(http_error(&err).to_string(), format!("http error: {msg}"));
+    }
+
+    /// Identical adjacent Display and source text is not repeated.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn error_chain_skips_a_repeated_message() {
+        let err = Wrap {
+            text: "error sending request",
+            source: Some(Cause("error sending request")),
+        };
+        assert_eq!(error_chain(&err), "error sending request");
+    }
+
+    /// A soft limit of 256 is raised, then the previous limit is restored.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    #[cfg(unix)]
+    fn raise_nofile_limit_lifts_a_low_soft_limit() {
+        let mut saved = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes one rlimit for this process.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut saved) },
+            0
+        );
+        let low = 256u64.min(saved.rlim_cur);
+        if saved.rlim_max < low || saved.rlim_cur <= low {
+            raise_nofile_limit();
+            let mut after = saved;
+            // SAFETY: getrlimit writes one rlimit for this process.
+            assert_eq!(
+                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut after) },
+                0
+            );
+            assert!(after.rlim_cur >= saved.rlim_cur);
+            return;
+        }
+        let mut lowered = saved;
+        lowered.rlim_cur = low;
+        // SAFETY: setrlimit changes only this process's soft NOFILE limit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+        struct Restore(libc::rlimit);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: restores the soft limit saved at the start of the test.
+                unsafe {
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &self.0);
+                }
+            }
+        }
+        let _restore = Restore(saved);
+        raise_nofile_limit();
+        let mut after = saved;
+        // SAFETY: getrlimit writes one rlimit for this process.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut after) },
+            0
+        );
+        assert!(
+            after.rlim_cur > low,
+            "soft limit stayed at {} (hard {})",
+            after.rlim_cur,
+            saved.rlim_max
+        );
     }
 }

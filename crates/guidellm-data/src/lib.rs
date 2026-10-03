@@ -3,15 +3,24 @@
 mod bind;
 mod dataset;
 mod db;
+mod feed;
 mod files;
+mod load_progress;
 mod sampler;
+mod source;
 mod synthetic;
 mod tar_samples;
 mod trace;
 
 pub use bind::GraphSequence;
 pub use dataset::load_finite_dataset;
+pub use feed::{FeedControl, FeedCursor, GraphFeed, GraphSource};
+pub use load_progress::{report_load_status, LoadStatus};
 pub use sampler::*;
+pub use source::{open_graph_source, OpenedSource};
 pub use synthetic::*;
 pub use trace::load_pooling_graphs;
-pub use trace::load_trace_graphs;
+pub use trace::{
+    build_trace_graphs_from_rows, load_trace_graphs, load_trace_raw_rows,
+    load_trace_raw_rows_with_limit,
+};

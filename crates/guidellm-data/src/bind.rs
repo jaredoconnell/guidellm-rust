@@ -2,6 +2,8 @@
 //!
 //! This is a role-to-column map. It is not applied to synthetic, trace, or tar data.
 
+use std::sync::Arc;
+
 use guidellm_config::DataColumnMapperArgs;
 use guidellm_schemas::{ConversationGraph, ConversationTurnData, GenerationRequest, UsageMetrics};
 use serde_json::{json, Map, Value};
@@ -162,47 +164,82 @@ struct PartialRequest {
 pub(crate) fn graphs_from_tables(
     tables: Vec<(Vec<Map<String, Value>>, FieldBinding)>,
 ) -> Result<Vec<ConversationGraph>, DataError> {
-    if tables.is_empty() {
-        return Err(DataError::Message("no columnar datasets".into()));
-    }
-    if tables.iter().any(|(rows, _)| rows.is_empty()) {
-        return Err(DataError::Message(
-            "columnar dataset produced no rows".into(),
-        ));
-    }
-    let count = tables.iter().map(|(rows, _)| rows.len()).min().unwrap_or(0);
+    let mut iter = TableGraphs::new(tables)?;
     let mut graphs = Vec::new();
-    let mut skipped = 0u64;
-    for index in 0..count {
-        let mut parts = Vec::new();
-        let mut row_error = None;
-        for (rows, binding) in &tables {
-            match partial_from_row(&rows[index], binding) {
-                Ok(partial) => parts.push(partial),
-                Err(err) => {
-                    row_error = Some(err);
-                    break;
-                }
-            }
-        }
-        if let Some(err) = row_error {
-            skipped += 1;
-            warn!(row = index, error = %err, "skipping data row");
-            continue;
-        }
-        match merge_partials(parts) {
-            Some(request) => graphs.push(single_turn_graph(graphs.len(), request)?),
-            None => {
-                skipped += 1;
-            }
-        }
+    while let Some(graph) = iter.next_graph()? {
+        graphs.push(graph);
     }
     if graphs.is_empty() {
         return Err(DataError::Message(format!(
-            "dataset produced no requests ({skipped} rows skipped)"
+            "dataset produced no requests ({} rows skipped)",
+            iter.skipped
         )));
     }
     Ok(graphs)
+}
+
+/// One conversation graph per aligned columnar row.
+pub(crate) struct TableGraphs {
+    tables: Vec<(Vec<Map<String, Value>>, FieldBinding)>,
+    index: usize,
+    count: usize,
+    emitted: usize,
+    skipped: u64,
+}
+
+impl TableGraphs {
+    pub(crate) fn new(
+        tables: Vec<(Vec<Map<String, Value>>, FieldBinding)>,
+    ) -> Result<Self, DataError> {
+        if tables.is_empty() {
+            return Err(DataError::Message("no columnar datasets".into()));
+        }
+        if tables.iter().any(|(rows, _)| rows.is_empty()) {
+            return Err(DataError::Message(
+                "columnar dataset produced no rows".into(),
+            ));
+        }
+        let count = tables.iter().map(|(rows, _)| rows.len()).min().unwrap_or(0);
+        Ok(Self {
+            tables,
+            index: 0,
+            count,
+            emitted: 0,
+            skipped: 0,
+        })
+    }
+
+    pub(crate) fn next_graph(&mut self) -> Result<Option<ConversationGraph>, DataError> {
+        while self.index < self.count {
+            let index = self.index;
+            self.index += 1;
+            let mut parts = Vec::new();
+            let mut row_error = None;
+            for (rows, binding) in &self.tables {
+                match partial_from_row(&rows[index], binding) {
+                    Ok(partial) => parts.push(partial),
+                    Err(err) => {
+                        row_error = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = row_error {
+                self.skipped += 1;
+                warn!(row = index, error = %err, "skipping data row");
+                continue;
+            }
+            match merge_partials(parts) {
+                Some(request) => {
+                    let graph = single_turn_graph(self.emitted, request)?;
+                    self.emitted += 1;
+                    return Ok(Some(graph));
+                }
+                None => self.skipped += 1,
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Extract one table's contribution to a merged row (text/prefix/messages/
@@ -455,6 +492,7 @@ pub(crate) fn single_turn_graph(
 #[derive(Debug)]
 pub struct GraphSequence {
     graphs: Vec<ConversationGraph>,
+    shared: Option<Arc<Vec<ConversationGraph>>>,
     index: usize,
     cycle: bool,
 }
@@ -464,6 +502,17 @@ impl GraphSequence {
     pub fn once(graphs: Vec<ConversationGraph>) -> Self {
         Self {
             graphs,
+            shared: None,
+            index: 0,
+            cycle: false,
+        }
+    }
+
+    /// Yield each graph exactly once from a shared cache (no full-vector clone per consumer).
+    pub fn once_shared(graphs: Arc<Vec<ConversationGraph>>) -> Self {
+        Self {
+            graphs: Vec::new(),
+            shared: Some(graphs),
             index: 0,
             cycle: false,
         }
@@ -474,6 +523,7 @@ impl GraphSequence {
     pub fn cycling(graphs: Vec<ConversationGraph>) -> Self {
         Self {
             graphs,
+            shared: None,
             index: 0,
             cycle: true,
         }
@@ -483,19 +533,37 @@ impl GraphSequence {
     /// cache the loaded data and build a fresh `GraphSequence` per use (e.g. once
     /// per sweep strategy) without re-reading/re-tokenizing the source.
     pub fn into_graphs(self) -> Vec<ConversationGraph> {
-        self.graphs
+        match self.shared {
+            Some(arc) => arc.as_ref().clone(),
+            None => self.graphs,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.shared {
+            Some(arc) => arc.len(),
+            None => self.graphs.len(),
+        }
+    }
+
+    fn graph_at(&self, index: usize) -> ConversationGraph {
+        match &self.shared {
+            Some(arc) => arc[index].clone(),
+            None => self.graphs[index].clone(),
+        }
     }
 
     pub fn next_graph(&mut self) -> Option<ConversationGraph> {
-        if self.graphs.is_empty() {
+        let len = self.len();
+        if len == 0 {
             return None;
         }
         if self.cycle {
-            let graph = self.graphs[self.index % self.graphs.len()].clone();
+            let graph = self.graph_at(self.index % len);
             self.index += 1;
             Some(graph)
-        } else if self.index < self.graphs.len() {
-            let graph = self.graphs[self.index].clone();
+        } else if self.index < len {
+            let graph = self.graph_at(self.index);
             self.index += 1;
             Some(graph)
         } else {

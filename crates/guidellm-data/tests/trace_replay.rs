@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use guidellm_config::DataArgs;
 use guidellm_data::load_trace_graphs;
+use guidellm_schemas::ConversationGraph;
 use guidellm_tokenizer::{Tokenizer, TokenizerError};
 
 struct WordTokenizer;
@@ -58,6 +59,17 @@ impl Tokenizer for WordTokenizer {
     }
 }
 
+async fn load_trace_test_graphs(
+    data: &DataArgs,
+    tokenizer: &WordTokenizer,
+    seed: u64,
+) -> Vec<ConversationGraph> {
+    let mut status = None;
+    load_trace_graphs(data, tokenizer, seed, &mut status)
+        .await
+        .unwrap()
+}
+
 fn write_jsonl(name: &str, body: &str) -> std::path::PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
@@ -83,7 +95,7 @@ async fn session_wait_caps_and_copies() {
         path.display()
     );
     let data: DataArgs = serde_json::from_str(&raw).unwrap();
-    let graphs = load_trace_graphs(&data, &WordTokenizer, 7).await.unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 7).await;
     assert_eq!(graphs.len(), 4);
     let t0 = graphs[0]
         .nodes
@@ -137,7 +149,7 @@ async fn mooncake_hash_reuse_and_copy_isolation() {
         path.display()
     );
     let data: DataArgs = serde_json::from_str(&raw).unwrap();
-    let graphs = load_trace_graphs(&data, &WordTokenizer, 3).await.unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 3).await;
     assert_eq!(graphs.len(), 4);
     let text = |i: usize| {
         graphs[i]
@@ -169,7 +181,7 @@ async fn weka_subagent_and_context_cap() {
         path.display()
     );
     let data: DataArgs = serde_json::from_str(&raw).unwrap();
-    let graphs = load_trace_graphs(&data, &WordTokenizer, 1).await.unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
     assert_eq!(graphs.len(), 1);
     assert!(graphs[0].nodes.len() <= 2);
     let child = graphs[0].nodes.values().find(|n| n.agent_id == "child");
@@ -198,7 +210,7 @@ async fn otel_filters_and_history_trace() {
         path.display()
     );
     let data: DataArgs = serde_json::from_str(&raw).unwrap();
-    let graphs = load_trace_graphs(&data, &WordTokenizer, 1).await.unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
     assert_eq!(graphs.len(), 1);
     assert!(graphs[0]
         .nodes
@@ -225,7 +237,7 @@ async fn weka_synthetic_tools_and_chained_injection() {
         path.display()
     );
     let data: DataArgs = serde_json::from_str(&raw).unwrap();
-    let graphs = load_trace_graphs(&data, &WordTokenizer, 1).await.unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
     let nodes: Vec<_> = graphs[0].nodes.values().collect();
     let call = nodes
         .iter()
@@ -261,7 +273,7 @@ async fn otel_tool_definitions_results_and_plain_history() {
         path.display()
     );
     let data: DataArgs = serde_json::from_str(&raw).unwrap();
-    let graphs = load_trace_graphs(&data, &WordTokenizer, 1).await.unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
     assert_eq!(graphs.len(), 2);
     let tool_graph = graphs
         .iter()
@@ -296,4 +308,39 @@ async fn otel_tool_definitions_results_and_plain_history() {
         plain.nodes.values().next().unwrap().request.turn_type,
         guidellm_schemas::TurnType::Standard
     );
+}
+
+/// Conversations that restart at 0 stay at 0, and string timestamps plus
+/// think_time/api_time are kept.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn weka_roots_at_zero_stay_at_zero() {
+    let path = write_jsonl(
+        "weka-clocks.jsonl",
+        "{\"id\":\"c1\",\"requests\":[{\"t\":\"0\",\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":1.0},{\"t\":\"3\",\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":0.5,\"think_time\":2.5}]}\n\
+{\"id\":\"c2\",\"requests\":[{\"t\":\"0\",\"in\":2,\"out\":1,\"hash_ids\":[1],\"think_time\":1.0}]}\n",
+    );
+    let raw = format!(
+        r#"{{"kind":"weka","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
+    assert_eq!(graphs.len(), 2);
+    let c1_late = graphs[0]
+        .nodes
+        .values()
+        .find(|node| node.settings.think_time == Some(2.5))
+        .unwrap();
+    assert!((c1_late.settings.relative_timestamp.unwrap() - 3.0).abs() < 1e-9);
+    assert!((c1_late.settings.trace_duration.unwrap() - 0.5).abs() < 1e-9);
+    let c2 = graphs[1].nodes.values().next().unwrap();
+    let c2_ts = c2.settings.relative_timestamp.unwrap();
+    assert!(
+        c2_ts.abs() < 1e-6,
+        "c2 timestamp {c2_ts}, settings {:?}",
+        c2.settings
+    );
+    assert!((c2.settings.think_time.unwrap() - 1.0).abs() < 1e-9);
 }

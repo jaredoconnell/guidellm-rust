@@ -9,12 +9,13 @@ use guidellm_schemas::{
     HistoryContext, RequestSettings, TurnType,
 };
 use guidellm_tokenizer::Tokenizer;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rand::SeedableRng;
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 
+use crate::load_progress::{report_load_status, should_log_periodic_progress, LoadStatus};
 use crate::trace::prompt::{BlockTail, HashPromptBuilder};
 use crate::DataError;
 
@@ -29,6 +30,7 @@ fn turn(
     parents: Vec<ConversationParentRef>,
     relative: f64,
     duration: Option<f64>,
+    think_time: Option<f64>,
 ) -> ConversationTurnData {
     ConversationTurnData {
         node_id: node_id.into(),
@@ -39,6 +41,7 @@ fn turn(
             relative_timestamp: Some(relative),
             requeue_delay: None,
             trace_duration: duration,
+            think_time,
         }),
     }
 }
@@ -64,8 +67,23 @@ fn u64_col(row: &Map<String, Value>, key: &str) -> Result<u64, DataError> {
     Ok(n as u64)
 }
 
+fn optional_num(row: &Map<String, Value>, key: &str) -> Option<f64> {
+    let value = row.get(key)?;
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 fn duration_of(row: &Map<String, Value>, column: &str) -> Option<f64> {
-    row.get(column).and_then(Value::as_f64)
+    optional_num(row, column)
+}
+
+/// WEKA records request duration as `api_time` when the configured duration
+/// column is absent.
+fn weka_duration(row: &Map<String, Value>, column: &str) -> Option<f64> {
+    duration_of(row, column).or_else(|| optional_num(row, "api_time"))
 }
 
 pub fn trace_synthetic(
@@ -166,6 +184,7 @@ where
                 Vec::new(),
                 timestamp - origin,
                 duration_of(row, duration_col),
+                None,
             )],
         };
         let request = GenerationRequest::new(text, n_in, Some(n_out));
@@ -179,7 +198,7 @@ where
 
 const SINGLE_TURN_PROGRESS_MIN_ROWS: usize = 1000;
 const SINGLE_TURN_PROGRESS_ROW_INTERVAL: usize = 5000;
-const SINGLE_TURN_PROGRESS_MIN_INTERVAL: Duration = Duration::from_secs(30);
+const WEKA_CONVERSATION_LOG_INTERVAL: usize = 25;
 
 /// Whether to emit a progress log for the single-turn build loop.
 fn should_log_single_turn_progress(
@@ -188,11 +207,38 @@ fn should_log_single_turn_progress(
     last_log: Instant,
     now: Instant,
 ) -> bool {
-    if total <= SINGLE_TURN_PROGRESS_MIN_ROWS {
-        return false;
+    should_log_periodic_progress(
+        processed,
+        total,
+        last_log,
+        now,
+        SINGLE_TURN_PROGRESS_ROW_INTERVAL,
+        SINGLE_TURN_PROGRESS_MIN_ROWS,
+    )
+}
+
+fn should_log_weka_build_progress(
+    conversations_done: usize,
+    total_conversations: usize,
+    turns_built: usize,
+    total_turns: usize,
+    last_log: Instant,
+    now: Instant,
+) -> bool {
+    if total_conversations >= 50
+        && conversations_done > 0
+        && conversations_done.is_multiple_of(WEKA_CONVERSATION_LOG_INTERVAL)
+    {
+        return true;
     }
-    processed.is_multiple_of(SINGLE_TURN_PROGRESS_ROW_INTERVAL)
-        || now.duration_since(last_log) >= SINGLE_TURN_PROGRESS_MIN_INTERVAL
+    should_log_periodic_progress(
+        turns_built,
+        total_turns.max(total_conversations),
+        last_log,
+        now,
+        SINGLE_TURN_PROGRESS_ROW_INTERVAL,
+        SINGLE_TURN_PROGRESS_MIN_ROWS,
+    )
 }
 
 fn hash_ids(row: &Map<String, Value>, column: &str) -> Result<Vec<i64>, DataError> {
@@ -224,6 +270,7 @@ pub fn weka(
     tokenizer: &dyn Tokenizer,
     salt: u64,
     global_builder: &mut HashPromptBuilder,
+    status: &mut Option<&mut dyn LoadStatus>,
 ) -> Result<Vec<BuiltGraph>, DataError> {
     let ts = cfg.trace.timestamp_column("t");
     let id_col = cfg
@@ -231,51 +278,84 @@ pub fn weka(
         .conversation_id_column
         .clone()
         .unwrap_or_else(|| "id".into());
-    let mut convos = Vec::new();
+    let cols = WekaColumns {
+        prompt: cfg.trace.prompt_tokens_column("in"),
+        output: cfg.trace.output_tokens_column("out"),
+        duration: cfg.trace.duration_column(),
+        hash_ids: cfg.hash_ids_column.clone(),
+    };
     let mut origin = f64::INFINITY;
     for row in rows {
-        let requests = requests_list(row)?;
-        let times = absolute_times(&requests, &ts, 0.0, false);
+        let items = weka_request_items(row);
+        let times = absolute_times_items(items, &ts, 0.0, false);
         if let Some(min_t) = times.into_iter().reduce(f64::min) {
             origin = origin.min(min_t);
         }
-        convos.push((
-            row.get(&id_col)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "conv".into()),
-            requests,
-        ));
     }
     if !origin.is_finite() {
         origin = 0.0;
     }
+    let total_conversations = rows.len();
+    let estimated_turns = rows.iter().map(weka_top_level_request_count).sum::<usize>();
+    info!(
+        conversations = total_conversations,
+        estimated_turns, "building weka trace graphs"
+    );
+    report_load_status(
+        status,
+        format!("Building weka graphs (0/{total_conversations} conversations)"),
+    );
+    let build_started = Instant::now();
+    let mut last_progress_log = build_started;
+    let mut turns_built = 0usize;
     let mut out = Vec::new();
-    for (conv_id, requests) in convos {
-        let mut local_builder =
-            HashPromptBuilder::new(cfg.hash_id_block_size, BlockTail::DropPartial, salt);
-        let builder: &mut HashPromptBuilder = match cfg.hash_id_scope {
-            HashIdScope::Local => &mut local_builder,
-            HashIdScope::Global => global_builder,
-        };
-        let mut spawn_seq = 0u32;
-        let (specs, _) = emit_chain(
-            &requests,
-            &ChainCtx {
-                agent_id: "main",
-                node_prefix: "main",
-                preceding_parent_id: None,
-                first_turn_history: HistoryContext::New,
-                spawn: 0.0,
-                relative: false,
-                conversation_id: &conv_id,
+    for (conv_index, row) in rows.iter().enumerate() {
+        let mut on_turn = || {};
+        let Some(built) = weka_conversation(
+            row,
+            cfg,
+            tokenizer,
+            salt,
+            global_builder,
+            origin,
+            &mut WekaBuildCtx {
+                id_col: &id_col,
                 ts: &ts,
+                cols: &cols,
+                on_turn: &mut on_turn,
             },
-            &mut spawn_seq,
-        );
-        if specs.is_empty() {
+        )?
+        else {
             continue;
+        };
+        turns_built += built.requests.len();
+        let now = Instant::now();
+        if should_log_weka_build_progress(
+            conv_index + 1,
+            total_conversations,
+            turns_built,
+            estimated_turns,
+            last_progress_log,
+            now,
+        ) {
+            let elapsed_s = build_started.elapsed().as_secs_f64();
+            let conversations_done = conv_index + 1;
+            info!(
+                conversations_done,
+                conversations = total_conversations,
+                turns_built,
+                estimated_turns,
+                elapsed_s,
+                "building weka trace graphs"
+            );
+            report_load_status(
+                status,
+                format!(
+                    "Building weka graphs ({conversations_done}/{total_conversations} conv, {turns_built} turns)"
+                ),
+            );
+            last_progress_log = now;
         }
-        let built = specs_to_graph(&conv_id, &specs, cfg, tokenizer, builder, origin)?;
         if !built.data.turns.is_empty() {
             out.push(built);
         }
@@ -283,27 +363,119 @@ pub fn weka(
     Ok(out)
 }
 
-struct TurnSpec {
-    node_id: String,
-    agent_id: String,
-    parents: Vec<ConversationParentRef>,
-    row: Map<String, Value>,
-    absolute_t: f64,
-    turn_type: TurnType,
-    include_tools: bool,
-    include_response: bool,
+/// Build one WEKA conversation. `origin` is the trace-wide minimum timestamp
+/// used for relative times. Returns `None` when the row has no API turns.
+pub(crate) struct WekaBuildCtx<'a> {
+    pub(crate) id_col: &'a str,
+    pub(crate) ts: &'a str,
+    pub(crate) cols: &'a WekaColumns,
+    pub(crate) on_turn: &'a mut dyn FnMut(),
 }
 
-fn requests_list(row: &Map<String, Value>) -> Result<Vec<Value>, DataError> {
-    if let Some(list) = row.get("requests").and_then(Value::as_array) {
-        return Ok(list.clone());
+pub(crate) fn weka_conversation(
+    row: &Map<String, Value>,
+    cfg: &WekaTraceArgs,
+    tokenizer: &dyn Tokenizer,
+    salt: u64,
+    global_builder: &mut HashPromptBuilder,
+    origin: f64,
+    ctx: &mut WekaBuildCtx<'_>,
+) -> Result<Option<BuiltGraph>, DataError> {
+    let conv_id = row
+        .get(ctx.id_col)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "conv".into());
+    let mut local_builder =
+        HashPromptBuilder::new(cfg.hash_id_block_size, BlockTail::DropPartial, salt);
+    let builder: &mut HashPromptBuilder = match cfg.hash_id_scope {
+        HashIdScope::Local => &mut local_builder,
+        HashIdScope::Global => global_builder,
+    };
+    let mut spawn_seq = 0u32;
+    let (specs, _) = emit_chain(
+        weka_request_items(row),
+        &ChainCtx {
+            agent_id: "main",
+            node_prefix: "main",
+            preceding_parent_id: None,
+            first_turn_history: HistoryContext::New,
+            spawn: 0.0,
+            relative: false,
+            conversation_id: &conv_id,
+            ts: ctx.ts,
+        },
+        ctx.cols,
+        &mut spawn_seq,
+    )?;
+    if specs.is_empty() {
+        return Ok(None);
     }
-    Ok(vec![Value::Object(row.clone())])
+    let built = specs_to_graph(
+        &conv_id,
+        &specs,
+        cfg,
+        tokenizer,
+        builder,
+        origin,
+        ctx.on_turn,
+    )?;
+    if built.data.turns.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(built))
+    }
 }
 
-fn absolute_times(requests: &[Value], ts: &str, spawn: f64, relative: bool) -> Vec<f64> {
+/// Minimum absolute timestamp on one WEKA row, if any request carries one.
+pub(crate) fn weka_row_origin(row: &Map<String, Value>, ts: &str) -> Option<f64> {
+    let times = absolute_times_items(weka_request_items(row), ts, 0.0, false);
+    times.into_iter().reduce(f64::min)
+}
+
+pub(crate) struct WekaColumns {
+    pub(crate) prompt: String,
+    pub(crate) output: String,
+    pub(crate) duration: String,
+    pub(crate) hash_ids: String,
+}
+
+enum WekaRequestItems<'a> {
+    Array(&'a [Value]),
+    Single(&'a Map<String, Value>),
+}
+
+fn weka_request_items(row: &Map<String, Value>) -> WekaRequestItems<'_> {
+    if let Some(list) = row.get("requests").and_then(Value::as_array) {
+        WekaRequestItems::Array(list)
+    } else {
+        WekaRequestItems::Single(row)
+    }
+}
+
+fn weka_top_level_request_count(row: &Map<String, Value>) -> usize {
+    match weka_request_items(row) {
+        WekaRequestItems::Array(list) => list.len(),
+        WekaRequestItems::Single(_) => 1,
+    }
+}
+
+fn absolute_times_items(
+    items: WekaRequestItems<'_>,
+    ts: &str,
+    spawn: f64,
+    relative: bool,
+) -> Vec<f64> {
+    if let WekaRequestItems::Single(row) = items {
+        if let Some(raw) = row.get(ts).and_then(Value::as_f64) {
+            return vec![if relative { spawn + raw } else { raw }];
+        }
+        return Vec::new();
+    }
+    let WekaRequestItems::Array(values) = items else {
+        return Vec::new();
+    };
     let mut times = Vec::new();
-    for item in requests {
+    for item in values {
         let Some(obj) = item.as_object() else {
             continue;
         };
@@ -311,24 +483,44 @@ fn absolute_times(requests: &[Value], ts: &str, spawn: f64, relative: bool) -> V
             let inner = obj.get("requests").and_then(Value::as_array);
             if let Some(inner) = inner {
                 if let Some(first) = inner.first().and_then(Value::as_object) {
-                    let child_spawn = obj.get(ts).and_then(Value::as_f64).unwrap_or(0.0);
+                    let child_spawn = optional_num(obj, ts).unwrap_or(0.0);
                     let mapped_spawn = if relative {
                         spawn + child_spawn
                     } else {
                         child_spawn
                     };
-                    let first_t = first.get(ts).and_then(Value::as_f64).unwrap_or(child_spawn);
+                    let first_t = optional_num(first, ts).unwrap_or(child_spawn);
                     let child_relative = first_t < child_spawn;
-                    times.extend(absolute_times(inner, ts, mapped_spawn, child_relative));
+                    times.extend(absolute_times_items(
+                        WekaRequestItems::Array(inner),
+                        ts,
+                        mapped_spawn,
+                        child_relative,
+                    ));
                 }
             }
             continue;
         }
-        if let Some(raw) = obj.get(ts).and_then(Value::as_f64) {
+        if let Some(raw) = optional_num(obj, ts) {
             times.push(if relative { spawn + raw } else { raw });
         }
     }
     times
+}
+
+struct TurnSpec {
+    node_id: String,
+    agent_id: String,
+    parents: Vec<ConversationParentRef>,
+    prompt_tokens: u64,
+    output_tokens: u64,
+    trace_duration: Option<f64>,
+    think_time: Option<f64>,
+    hash_ids: Vec<i64>,
+    absolute_t: f64,
+    turn_type: TurnType,
+    include_tools: bool,
+    include_response: bool,
 }
 
 struct ChainCtx<'a> {
@@ -343,25 +535,40 @@ struct ChainCtx<'a> {
 }
 
 fn emit_chain(
-    requests: &[Value],
+    items: WekaRequestItems<'_>,
     ctx: &ChainCtx<'_>,
+    cols: &WekaColumns,
     spawn_seq: &mut u32,
-) -> (Vec<TurnSpec>, Option<String>) {
+) -> Result<(Vec<TurnSpec>, Option<String>), DataError> {
+    match items {
+        WekaRequestItems::Array(list) => emit_chain_values(list, ctx, cols, spawn_seq),
+        WekaRequestItems::Single(row) => {
+            let one = Value::Object(row.clone());
+            emit_chain_values(std::slice::from_ref(&one), ctx, cols, spawn_seq)
+        }
+    }
+}
+
+fn emit_chain_values(
+    request_values: &[Value],
+    ctx: &ChainCtx<'_>,
+    cols: &WekaColumns,
+    spawn_seq: &mut u32,
+) -> Result<(Vec<TurnSpec>, Option<String>), DataError> {
     let mut specs = Vec::new();
     let mut pending_join: Vec<String> = Vec::new();
     let mut last_chain_id: Option<String> = None;
     let mut chain_idx = 0u32;
     let mut prev_stop: Option<String> = None;
-    for item in requests {
+    for item in request_values {
         let Some(obj) = item.as_object() else {
             continue;
         };
         if obj.get("type").and_then(Value::as_str) == Some("subagent") {
-            let inner = obj
-                .get("requests")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let inner = obj.get("requests").and_then(Value::as_array);
+            let Some(inner) = inner else {
+                continue;
+            };
             if inner.is_empty() {
                 continue;
             }
@@ -379,7 +586,12 @@ fn emit_chain(
                     "WEKA subagent has no preceding parent turn; replaying as an independent root"
                 );
             }
-            let spawn_t = obj.get(ctx.ts).and_then(Value::as_f64).unwrap_or(0.0);
+            let spawn_t = optional_num(obj, ctx.ts).ok_or_else(|| {
+                DataError::Message(format!(
+                    "WEKA conversation '{}' is missing timestamp column '{}'",
+                    ctx.conversation_id, ctx.ts
+                ))
+            })?;
             let mapped_spawn = if ctx.relative {
                 ctx.spawn + spawn_t
             } else {
@@ -388,12 +600,11 @@ fn emit_chain(
             let first_inner = inner
                 .first()
                 .and_then(Value::as_object)
-                .and_then(|r| r.get(ctx.ts))
-                .and_then(Value::as_f64)
+                .and_then(|r| optional_num(r, ctx.ts))
                 .unwrap_or(spawn_t);
             let child_prefix = format!("sa_{spawn_id}");
             let (child_specs, child_last) = emit_chain(
-                &inner,
+                WekaRequestItems::Array(inner),
                 &ChainCtx {
                     agent_id: &child_agent,
                     node_prefix: &child_prefix,
@@ -404,8 +615,9 @@ fn emit_chain(
                     conversation_id: ctx.conversation_id,
                     ts: ctx.ts,
                 },
+                cols,
                 spawn_seq,
-            );
+            )?;
             specs.extend(child_specs);
             if let Some(last) = child_last {
                 pending_join.push(last);
@@ -430,14 +642,23 @@ fn emit_chain(
                 history_context: HistoryContext::Last,
             });
         }
-        let raw_t = obj.get(ctx.ts).and_then(Value::as_f64).unwrap_or(0.0);
+        let raw_t = optional_num(obj, ctx.ts).ok_or_else(|| {
+            DataError::Message(format!(
+                "WEKA conversation '{}' is missing timestamp column '{}'",
+                ctx.conversation_id, ctx.ts
+            ))
+        })?;
         let node_id = format!("{}_{chain_idx}", ctx.node_prefix);
         let class = classify_weka(obj, prev_stop.as_deref());
         specs.push(TurnSpec {
             node_id: node_id.clone(),
             agent_id: ctx.agent_id.to_string(),
             parents,
-            row: obj.clone(),
+            prompt_tokens: u64_col(obj, &cols.prompt)?,
+            output_tokens: u64_col(obj, &cols.output)?,
+            trace_duration: weka_duration(obj, &cols.duration),
+            think_time: optional_num(obj, "think_time"),
+            hash_ids: hash_ids(obj, &cols.hash_ids).unwrap_or_default(),
             absolute_t: if ctx.relative {
                 ctx.spawn + raw_t
             } else {
@@ -454,7 +675,7 @@ fn emit_chain(
             .and_then(Value::as_str)
             .map(|s| s.to_string());
     }
-    (specs, last_chain_id)
+    Ok((specs, last_chain_id))
 }
 
 struct WekaToolClass {
@@ -502,6 +723,80 @@ fn classify_weka(row: &Map<String, Value>, prev_stop: Option<&str>) -> WekaToolC
     }
 }
 
+/// Turns that fit in `max_len` cumulative input+output tokens.
+///
+/// The first turn that would exceed the budget, and every turn after it, is
+/// dropped. An empty slice means the first turn already does not fit.
+fn retained_specs(specs: &[TurnSpec], max_len: Option<u64>) -> &[TurnSpec] {
+    let Some(max_len) = max_len else {
+        return specs;
+    };
+    let mut running = 0u64;
+    for (index, spec) in specs.iter().enumerate() {
+        let added = spec.prompt_tokens.saturating_add(spec.output_tokens);
+        if running.saturating_add(added) > max_len {
+            if index == 0 {
+                return &[];
+            }
+            return &specs[..index];
+        }
+        running = running.saturating_add(added);
+    }
+    specs
+}
+
+/// Timing-only WEKA graph: timestamps and durations, no prompt text.
+pub(crate) fn weka_timing_data(
+    row: &Map<String, Value>,
+    cfg: &WekaTraceArgs,
+    origin: f64,
+    id_col: &str,
+    ts: &str,
+    cols: &WekaColumns,
+) -> Result<Option<ConversationGraphData>, DataError> {
+    let conv_id = row
+        .get(id_col)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "conv".into());
+    let mut spawn_seq = 0u32;
+    let (specs, _) = emit_chain(
+        weka_request_items(row),
+        &ChainCtx {
+            agent_id: "main",
+            node_prefix: "main",
+            preceding_parent_id: None,
+            first_turn_history: HistoryContext::New,
+            spawn: 0.0,
+            relative: false,
+            conversation_id: &conv_id,
+            ts,
+        },
+        cols,
+        &mut spawn_seq,
+    )?;
+    let kept = retained_specs(&specs, cfg.max_context_len);
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    let turns = kept
+        .iter()
+        .map(|spec| {
+            turn(
+                spec.node_id.clone(),
+                spec.agent_id.clone(),
+                spec.parents.clone(),
+                spec.absolute_t - origin,
+                spec.trace_duration,
+                spec.think_time,
+            )
+        })
+        .collect();
+    Ok(Some(ConversationGraphData {
+        graph_id: Some(conv_id),
+        turns,
+    }))
+}
+
 fn specs_to_graph(
     conv_id: &str,
     specs: &[TurnSpec],
@@ -509,11 +804,9 @@ fn specs_to_graph(
     tokenizer: &dyn Tokenizer,
     builder: &mut HashPromptBuilder,
     origin: f64,
+    on_turn: &mut dyn FnMut(),
 ) -> Result<BuiltGraph, DataError> {
-    let prompt_col = cfg.trace.prompt_tokens_column("in");
-    let output_col = cfg.trace.output_tokens_column("out");
-    let duration_col = cfg.trace.duration_column();
-    let mut running = 0u64;
+    let specs = retained_specs(specs, cfg.max_context_len);
     let mut turns = Vec::new();
     let mut requests = Vec::new();
     let mut tool_rng = rand::rngs::StdRng::seed_from_u64(origin.to_bits().max(1));
@@ -527,25 +820,9 @@ fn specs_to_graph(
         )
     });
     for spec in specs {
-        let n_in = u64_col(&spec.row, &prompt_col)?;
-        let n_out = u64_col(&spec.row, &output_col)?;
-        if let Some(max_len) = cfg.max_context_len {
-            if running + n_in + n_out > max_len {
-                if turns.is_empty() {
-                    return Ok(BuiltGraph {
-                        data: ConversationGraphData {
-                            graph_id: Some(conv_id.to_string()),
-                            turns: Vec::new(),
-                        },
-                        requests: Vec::new(),
-                    });
-                }
-                break;
-            }
-            running += n_in + n_out;
-        }
-        let ids = hash_ids(&spec.row, &cfg.hash_ids_column).unwrap_or_default();
-        let text = builder.prompt(tokenizer, &ids, n_in)?;
+        let n_in = spec.prompt_tokens;
+        let n_out = spec.output_tokens;
+        let text = builder.prompt(tokenizer, &spec.hash_ids, n_in)?;
         let output_tokens = if spec.turn_type == TurnType::ClientToolCall {
             None
         } else {
@@ -567,12 +844,14 @@ fn specs_to_graph(
                 request.text = None;
             }
         }
+        on_turn();
         turns.push(turn(
             spec.node_id.clone(),
             spec.agent_id.clone(),
             spec.parents.clone(),
             spec.absolute_t - origin,
-            duration_of(&spec.row, &duration_col),
+            spec.trace_duration,
+            spec.think_time,
         ));
         requests.push(request);
     }
@@ -658,6 +937,7 @@ pub fn otel(
                 parents,
                 ts,
                 span_duration(span),
+                None,
             ));
             requests.push(request);
             prev_messages = input;
@@ -706,6 +986,7 @@ pub fn otel(
                             }],
                             inject_ts,
                             span_duration(next_span),
+                            None,
                         ));
                         requests.push(inject);
                         prev_id = Some(inject_id);
@@ -736,6 +1017,7 @@ pub fn otel(
                     }],
                     inject_ts,
                     Some(0.0),
+                    None,
                 ));
                 requests.push(inject);
                 prev_id = Some(inject_id);
@@ -1173,13 +1455,16 @@ fn finish_is_tool(attrs: &Map<String, Value>) -> bool {
 
 #[cfg(test)]
 mod single_turn_progress_tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// ## WRITTEN BY AI ##
     #[test]
-    fn progress_logging_skips_small_traces() {
+    fn progress_logging_time_based_even_for_small_traces() {
         let t0 = Instant::now();
-        assert!(!should_log_single_turn_progress(5000, 1000, t0, t0));
+        let later = t0 + Duration::from_secs(5);
+        assert!(should_log_single_turn_progress(1, 100, t0, later));
     }
 
     /// ## WRITTEN BY AI ##
@@ -1194,7 +1479,7 @@ mod single_turn_progress_tests {
     #[test]
     fn progress_logging_on_time_interval() {
         let t0 = Instant::now();
-        let later = t0 + SINGLE_TURN_PROGRESS_MIN_INTERVAL;
+        let later = t0 + Duration::from_secs(5);
         assert!(should_log_single_turn_progress(1, 10_000, t0, later));
     }
 }
