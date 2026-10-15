@@ -42,7 +42,7 @@ cargo test --workspace
 ## Example
 
 ```bash
-./target/release/guidellm run \
+cargo run --release --bin guidellm -- run \
   --backend "kind=openai_http,target=http://localhost:8000,request_format=/v1/chat/completions,validate_backend=false,model=Qwen/Qwen3-0.6B" \
   --tokenizer "kind=huggingface_auto,model=Qwen/Qwen3-0.6B" \
   --profile "kind=synchronous" \
