@@ -111,6 +111,7 @@ async fn scope_all_stop_reason() {
         warmup: Default::default(),
         cooldown: Default::default(),
         rampup_duration: None,
+        min_prefetch: Default::default(),
     };
 }
 

@@ -7,15 +7,15 @@ use guidellm_schemas::{
 };
 use std::sync::Arc;
 
+use crate::trace::prompt::HashPromptBuilder;
 use guidellm_tokenizer::Tokenizer;
-use rand::rngs::StdRng;
-use rand::SeedableRng;
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::sampler::{faker_like_text, sample_optional_delay, IntegerRangeSampler};
+use crate::filler::{open_filler, FakerBudget, Filler};
+use crate::sampler::{sample_optional_delay, IntegerRangeSampler};
 
 #[derive(Debug, Error)]
 pub enum DataError {
@@ -38,6 +38,7 @@ pub struct SyntheticTextGenerator {
     /// Incremented per graph; mixed into per-field RNG seeds so each generated
     /// conversation is distinct but reproducible for a given `seed`.
     iteration: u64,
+    filler: Box<dyn Filler>,
 }
 
 impl SyntheticTextGenerator {
@@ -47,11 +48,18 @@ impl SyntheticTextGenerator {
         seed: u64,
     ) -> Result<Self, DataError> {
         config.validate().map_err(DataError::Message)?;
+        let filler = open_filler(
+            config.filler,
+            config.filler_path.as_deref(),
+            seed,
+            FakerBudget::Synthetic,
+        )?;
         Ok(Self {
             config,
             tokenizer,
             seed,
             iteration: 0,
+            filler,
         })
     }
 
@@ -71,6 +79,8 @@ impl SyntheticTextGenerator {
     /// Generate the next conversation graph with exact token-sized prompts.
     pub fn next_graph(&mut self) -> Result<ConversationGraph, DataError> {
         self.iteration += 1;
+        // Python seeds the graph faker before incrementing `iteration_count`.
+        self.filler.reseed(self.seed + self.iteration - 1);
         let graph_data = self.create_conversation_graph_data(self.iteration)?;
         let turns = finalize_turns(&graph_data)?;
         ConversationGraph::from_turns(graph_data.graph_id.clone(), turns).map_err(Into::into)
@@ -81,7 +91,7 @@ impl SyntheticTextGenerator {
     /// main chain and each branch, inserts tool-call/injection turns where
     /// configured, and wires up parent references.
     fn create_conversation_graph_data(
-        &self,
+        &mut self,
         samples_count: u64,
     ) -> Result<ConversationGraphData, DataError> {
         let mut prompt_sampler = IntegerRangeSampler::new(
@@ -133,9 +143,6 @@ impl SyntheticTextGenerator {
             think_time: None,
         });
 
-        // One RNG per conversation (like Python's Faker.seed_instance), advanced
-        // per prompt so multiturn text is not identical filler.
-        let mut text_rng = StdRng::seed_from_u64(self.seed.wrapping_add(samples_count));
         let mut tool_response_sampler = self.config.tool_response_tokens.map(|avg| {
             IntegerRangeSampler::new(
                 avg,
@@ -182,7 +189,7 @@ impl SyntheticTextGenerator {
                 self.tokenizer.as_ref(),
                 prompt_tokens as usize,
                 &unique,
-                &mut text_rng,
+                self.filler.as_mut(),
             )?;
 
             let node_id = format!("main_{turn_idx}");
@@ -206,7 +213,7 @@ impl SyntheticTextGenerator {
                 let response = tool_response_text(
                     self.tokenizer.as_ref(),
                     tool_response_sampler.as_mut(),
-                    &mut text_rng,
+                    self.filler.as_mut(),
                 )?;
                 let mut injection = Map::new();
                 injection.insert("text_column".into(), json!([""]));
@@ -248,8 +255,15 @@ impl SyntheticTextGenerator {
             }
         }
 
-        for (b_idx, branch) in self.config.branches.iter().enumerate() {
-            self.append_branch_turns(
+        let branches = self.config.branches.clone();
+        let seed = self.seed;
+        let iteration = self.iteration;
+        let tokenizer = Arc::clone(&self.tokenizer);
+        for (b_idx, branch) in branches.iter().enumerate() {
+            Self::append_branch_turns(
+                tokenizer.as_ref(),
+                seed,
+                iteration,
                 &mut turns,
                 b_idx,
                 branch,
@@ -258,7 +272,7 @@ impl SyntheticTextGenerator {
                 output_sampler.as_mut(),
                 first_prompt.as_mut(),
                 first_output.as_mut(),
-                &mut text_rng,
+                self.filler.as_mut(),
             )?;
         }
 
@@ -279,7 +293,9 @@ impl SyntheticTextGenerator {
     /// sub-conversation); later branch turns chain to each other with `Full`.
     #[allow(clippy::too_many_arguments)]
     fn append_branch_turns(
-        &self,
+        tokenizer: &dyn Tokenizer,
+        seed: u64,
+        iteration: u64,
         turns: &mut Vec<ConversationTurnData>,
         b_idx: usize,
         branch: &BranchSpec,
@@ -288,7 +304,7 @@ impl SyntheticTextGenerator {
         mut output_sampler: Option<&mut IntegerRangeSampler>,
         mut parent_first_prompt: Option<&mut IntegerRangeSampler>,
         mut parent_first_output: Option<&mut IntegerRangeSampler>,
-        text_rng: &mut StdRng,
+        filler: &mut dyn Filler,
     ) -> Result<(), DataError> {
         let mut branch_first_prompt = branch.first_prompt_tokens.map(|avg| {
             IntegerRangeSampler::new(
@@ -296,7 +312,7 @@ impl SyntheticTextGenerator {
                 branch.first_prompt_tokens_stdev,
                 branch.first_prompt_tokens_min,
                 branch.first_prompt_tokens_max,
-                self.seed + 10 + b_idx as u64 * 2,
+                seed + 10 + b_idx as u64 * 2,
             )
         });
         let mut branch_first_output = branch.first_output_tokens.map(|avg| {
@@ -305,7 +321,7 @@ impl SyntheticTextGenerator {
                 branch.first_output_tokens_stdev,
                 branch.first_output_tokens_min,
                 branch.first_output_tokens_max,
-                self.seed + 11 + b_idx as u64 * 2,
+                seed + 11 + b_idx as u64 * 2,
             )
         });
 
@@ -347,13 +363,8 @@ impl SyntheticTextGenerator {
                 output_sampler.as_mut().map(|s| s.sample())
             };
 
-            let unique = format!("{} {samples_count} b{b_idx}_{t} ", self.iteration);
-            let text = create_prompt(
-                self.tokenizer.as_ref(),
-                prompt_tokens as usize,
-                &unique,
-                text_rng,
-            )?;
+            let unique = format!("{iteration} {samples_count} b{b_idx}_{t} ");
+            let text = create_prompt(tokenizer, prompt_tokens as usize, &unique, filler)?;
 
             let mut columns = Map::new();
             columns.insert("text_column".into(), json!([text]));
@@ -397,49 +408,41 @@ pub(crate) fn resolve_tool_defs(tools: Option<&Value>) -> Vec<Value> {
 pub(crate) fn tool_response_text(
     tokenizer: &dyn Tokenizer,
     sampler: Option<&mut IntegerRangeSampler>,
-    rng: &mut StdRng,
+    filler: &mut dyn Filler,
 ) -> Result<String, DataError> {
     let Some(sampler) = sampler else {
         return Ok(DEFAULT_SYNTHETIC_TOOL_RESPONSE.to_string());
     };
     let tokens = sampler.sample() as usize;
-    let body = create_prompt(tokenizer, tokens, "", rng)?;
+    let body = create_prompt(tokenizer, tokens, "", filler)?;
     Ok(json!({"result": body}).to_string())
 }
 
-/// Port of Python `_SyntheticTextExamplesIterable._create_prompt`.
+/// Tool responses on a trace share the copy's filler, including its RNG.
+pub(crate) fn tool_response_from_builder(
+    tokenizer: &dyn Tokenizer,
+    sampler: Option<&mut IntegerRangeSampler>,
+    builder: &HashPromptBuilder,
+) -> Result<String, DataError> {
+    let Some(sampler) = sampler else {
+        return Ok(DEFAULT_SYNTHETIC_TOOL_RESPONSE.to_string());
+    };
+    let tokens = sampler.sample() as usize;
+    let body = builder.fill_text(tokenizer, tokens)?;
+    Ok(json!({"result": body}).to_string())
+}
+
+/// Exact-count prompt text. `unique` is the prefix synthetic graphs already build.
 pub(crate) fn create_prompt(
     tokenizer: &dyn Tokenizer,
     prompt_tokens_count: usize,
     unique: &str,
-    rng: &mut StdRng,
+    filler: &mut dyn Filler,
 ) -> Result<String, DataError> {
     if prompt_tokens_count == 0 {
         return Ok(String::new());
     }
-    let avg_chars_per_token = 5usize;
-    let mut attempts = 0usize;
-    loop {
-        attempts += 1;
-        let num_chars = prompt_tokens_count
-            .saturating_mul(avg_chars_per_token)
-            .saturating_mul(3)
-            .saturating_mul(attempts)
-            / 2;
-        let fill = faker_like_text(num_chars.max(5), rng);
-        let text = format!("{unique}{fill}");
-        // Encode once and reuse `ids` for the trim below, instead of encoding
-        // `text` again inside `trim_to_token_count`.
-        let ids = tokenizer.encode_ids(&text)?;
-        if ids.len() >= prompt_tokens_count {
-            return Ok(tokenizer.decode(&ids[..prompt_tokens_count])?);
-        }
-        if attempts > 32 {
-            return Err(DataError::Message(format!(
-                "failed to generate {prompt_tokens_count}-token prompt after {attempts} attempts"
-            )));
-        }
-    }
+    filler.text(tokenizer, prompt_tokens_count, unique)
 }
 
 /// Sample a required token count for `turn_index`: `first` (if present)
@@ -606,6 +609,8 @@ mod tests {
             tool_response_tokens_stdev: None,
             tool_response_tokens_min: None,
             tool_response_tokens_max: None,
+            filler: guidellm_config::FillerKind::Zipf,
+            filler_path: None,
         };
         assert!(cfg.validate().is_ok());
         // merge at 3+3=6 < 10

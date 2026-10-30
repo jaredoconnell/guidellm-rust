@@ -51,6 +51,8 @@ async fn multiturn_prompts_are_not_identical() {
         tool_response_tokens_stdev: None,
         tool_response_tokens_min: None,
         tool_response_tokens_max: None,
+        filler: guidellm_config::FillerKind::Zipf,
+        filler_path: None,
     };
 
     let mut gen = SyntheticTextGenerator::new(cfg, Arc::new(tokenizer), 42).unwrap();

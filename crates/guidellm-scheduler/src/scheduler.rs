@@ -192,6 +192,7 @@ impl StrategyConfig {
             ProfileArgs::Replay {
                 time_scale,
                 schedule_turn,
+                ..
             } => (
                 "replay".to_string(),
                 1,
@@ -208,6 +209,28 @@ impl StrategyConfig {
             warmup: profile.warmup(),
             cooldown: profile.cooldown(),
             arrival,
+        }
+    }
+
+    /// Strategy concurrency cap. `None` when the strategy is uncapped.
+    ///
+    /// An uncapped strategy contributes nothing to automatic prefetch. The
+    /// global concurrency ceiling is not used.
+    pub fn requests_limit(&self) -> Option<u64> {
+        match &self.arrival {
+            ArrivalPlan::ClosedLoop { permits, .. } => *permits,
+            ArrivalPlan::OpenLoop {
+                max_concurrency, ..
+            } => *max_concurrency,
+            ArrivalPlan::Scheduled { .. } => None,
+        }
+    }
+
+    /// Replay `time_scale`, when this strategy schedules from trace offsets.
+    pub fn replay_time_scale(&self) -> Option<f64> {
+        match &self.arrival {
+            ArrivalPlan::Scheduled { time_scale, .. } => Some(*time_scale),
+            _ => None,
         }
     }
 

@@ -109,18 +109,21 @@ pub fn resolve_to_single_benchmark(
                     warmup: w1,
                     cooldown: c1,
                     rampup_duration: r1,
+                    min_prefetch: p1,
                 },
                 ProfileArgs::Concurrent {
                     streams: b,
                     warmup: w2,
                     cooldown: c2,
                     rampup_duration: r2,
+                    min_prefetch: p2,
                 },
             ) => {
                 a.extend(b.iter().copied());
-                if w1 != w2 || c1 != c2 || r1 != r2 {
+                if w1 != w2 || c1 != c2 || r1 != r2 || p1 != p2 {
                     return Err(OverrideError::Message(
-                        "profile warmup/cooldown/rampup must match across overrides".into(),
+                        "profile warmup/cooldown/rampup/min_prefetch must match across overrides"
+                            .into(),
                     ));
                 }
             }
@@ -135,9 +138,11 @@ pub fn resolve_to_single_benchmark(
                 if a.warmup != b.warmup
                     || a.cooldown != b.cooldown
                     || a.rampup_duration != b.rampup_duration
+                    || a.min_prefetch != b.min_prefetch
                 {
                     return Err(OverrideError::Message(
-                        "profile warmup/cooldown/rampup must match across overrides".into(),
+                        "profile warmup/cooldown/rampup/min_prefetch must match across overrides"
+                            .into(),
                     ));
                 }
                 // rate lists extend like concurrent streams

@@ -405,3 +405,47 @@ fn prefetch_factor_caps_ahead_without_gating_ready() {
     }
     assert!(cursor.next_graph().is_some());
 }
+
+/// A wait larger than `prefetch_factor` is not stuck before a cursor exists.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn wait_for_raises_the_preload_cap() {
+    let source = Gated {
+        left: vec![one_turn("c"), one_turn("b"), one_turn("a")],
+        pause_after: 99,
+        yielded: 0,
+        release: Arc::new((Mutex::new(true), Condvar::new())),
+    };
+    let feed = GraphFeed::spawn(0, 1, false, Box::new(source), idle_progress());
+    feed.wait_for(3).unwrap();
+    assert_eq!(feed.produced(), 3);
+}
+
+struct Forever {
+    n: u64,
+}
+
+impl GraphSource for Forever {
+    fn next_graph(&mut self) -> Result<Option<ConversationGraph>, guidellm_data::DataError> {
+        self.n += 1;
+        Ok(Some(one_turn(&self.n.to_string())))
+    }
+}
+
+/// An indefinite source keeps its cap after the strategy cursor is dropped.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn indefinite_source_keeps_the_prefetch_cap() {
+    let feed = GraphFeed::spawn(0, 2, false, Box::new(Forever { n: 0 }), idle_progress());
+    feed.retain_prefetch_cap();
+    feed.wait_for(1).unwrap();
+    drop(feed.cursor());
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        feed.produced() < 30,
+        "produced {} graphs after the cursor was dropped",
+        feed.produced()
+    );
+}

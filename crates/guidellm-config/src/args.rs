@@ -307,6 +307,89 @@ impl Default for TokenizerArgs {
     }
 }
 
+/// How many conversations to build before the benchmark clock starts.
+///
+/// `start` waits for trace conversations scheduled at time zero. On a dataset
+/// that is not one trace, `start` waits for the worker count and the strategy
+/// concurrency cap. A request-count constraint does not change `start`.
+/// `scheduled` waits for the `max_requests` count when one is set, or the
+/// `min_requests` count when that is the only request count. `max_requests`
+/// wins when both are set. That count preloads a synthetic dataset to that
+/// size. Without a request count it waits for every trace conversation due
+/// inside `max_duration`. On a trace, `start` and a duration-window
+/// `scheduled` also wait for the worker count and the strategy concurrency
+/// cap when those are greater. `0` starts immediately. `-1` builds a finite
+/// dataset first and raises when the source never ends. A positive count
+/// waits for that many conversations, or until the dataset ends if it is
+/// shorter, and replaces the automatic choice. Omitted uses `scheduled` when
+/// the run has a `max_requests`, `min_requests`, or `max_duration` constraint.
+/// A request count wins over `max_duration`. Otherwise omit means `start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MinPrefetch {
+    #[default]
+    Auto,
+    Start,
+    Scheduled,
+    Count(i64),
+}
+
+fn deserialize_min_prefetch<'de, D>(deserializer: D) -> Result<MinPrefetch, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(MinPrefetch::Auto),
+        Some(Value::String(mode)) if mode == "start" => Ok(MinPrefetch::Start),
+        Some(Value::String(mode)) if mode == "scheduled" => Ok(MinPrefetch::Scheduled),
+        Some(Value::Number(number)) => {
+            let Some(count) = number.as_i64() else {
+                return Err(serde::de::Error::custom(
+                    "min_prefetch must be 'start', 'scheduled', or an integer >= -1",
+                ));
+            };
+            if count < -1 {
+                return Err(serde::de::Error::custom(
+                    "min_prefetch must be 'start', 'scheduled', or an integer >= -1",
+                ));
+            }
+            Ok(MinPrefetch::Count(count))
+        }
+        _ => Err(serde::de::Error::custom(
+            "min_prefetch must be 'start', 'scheduled', or an integer >= -1",
+        )),
+    }
+}
+
+fn is_auto_prefetch(value: &MinPrefetch) -> bool {
+    matches!(value, MinPrefetch::Auto)
+}
+
+fn serialize_min_prefetch<S>(value: &MinPrefetch, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match value {
+        MinPrefetch::Auto => serializer.serialize_none(),
+        MinPrefetch::Start => serializer.serialize_str("start"),
+        MinPrefetch::Scheduled => serializer.serialize_str("scheduled"),
+        MinPrefetch::Count(count) => serializer.serialize_i64(*count),
+    }
+}
+
+fn reject_loader_min_prefetch<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    if value.as_ref().is_some_and(|v| !v.is_null()) {
+        return Err(serde::de::Error::custom(
+            "min_prefetch belongs on --profile (for example kind=replay,min_prefetch=start). It is no longer a data-loader option",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProfileArgs {
@@ -329,6 +412,13 @@ pub enum ProfileArgs {
             deserialize_with = "deserialize_rampup"
         )]
         rampup_duration: Option<f64>,
+        #[serde(
+            default,
+            skip_serializing_if = "is_auto_prefetch",
+            deserialize_with = "deserialize_min_prefetch",
+            serialize_with = "serialize_min_prefetch"
+        )]
+        min_prefetch: MinPrefetch,
     },
     Concurrent {
         /// May be filled via `--override profile.streams ...`.
@@ -352,6 +442,13 @@ pub enum ProfileArgs {
             deserialize_with = "deserialize_rampup"
         )]
         rampup_duration: Option<f64>,
+        #[serde(
+            default,
+            skip_serializing_if = "is_auto_prefetch",
+            deserialize_with = "deserialize_min_prefetch",
+            serialize_with = "serialize_min_prefetch"
+        )]
+        min_prefetch: MinPrefetch,
     },
     /// Trace replay. Arrival times come from the dataset, not a stream count.
     Replay {
@@ -359,6 +456,13 @@ pub enum ProfileArgs {
         time_scale: f64,
         #[serde(default)]
         schedule_turn: ScheduleTurn,
+        #[serde(
+            default,
+            skip_serializing_if = "is_auto_prefetch",
+            deserialize_with = "deserialize_min_prefetch",
+            serialize_with = "serialize_min_prefetch"
+        )]
+        min_prefetch: MinPrefetch,
     },
     /// Send as fast as permits allow. `max_concurrency` null means uncapped.
     Throughput {
@@ -382,6 +486,13 @@ pub enum ProfileArgs {
             deserialize_with = "deserialize_rampup"
         )]
         rampup_duration: Option<f64>,
+        #[serde(
+            default,
+            skip_serializing_if = "is_auto_prefetch",
+            deserialize_with = "deserialize_min_prefetch",
+            serialize_with = "serialize_min_prefetch"
+        )]
+        min_prefetch: MinPrefetch,
     },
     /// Constant inter-arrival. `kind=async` is the same profile.
     #[serde(rename = "constant", alias = "async")]
@@ -412,6 +523,13 @@ pub enum ProfileArgs {
             deserialize_with = "deserialize_rampup"
         )]
         rampup_duration: Option<f64>,
+        #[serde(
+            default,
+            skip_serializing_if = "is_auto_prefetch",
+            deserialize_with = "deserialize_min_prefetch",
+            serialize_with = "serialize_min_prefetch"
+        )]
+        min_prefetch: MinPrefetch,
     },
     Goodput {
         #[serde(default = "default_target_attainment")]
@@ -444,6 +562,13 @@ pub enum ProfileArgs {
             deserialize_with = "deserialize_rampup"
         )]
         rampup_duration: Option<f64>,
+        #[serde(
+            default,
+            skip_serializing_if = "is_auto_prefetch",
+            deserialize_with = "deserialize_min_prefetch",
+            serialize_with = "serialize_min_prefetch"
+        )]
+        min_prefetch: MinPrefetch,
     },
     /// Throughput-knee search. Not yet on Python main; matches PR 1199.
     Knee {
@@ -473,6 +598,13 @@ pub enum ProfileArgs {
             deserialize_with = "deserialize_rampup"
         )]
         rampup_duration: Option<f64>,
+        #[serde(
+            default,
+            skip_serializing_if = "is_auto_prefetch",
+            deserialize_with = "deserialize_min_prefetch",
+            serialize_with = "serialize_min_prefetch"
+        )]
+        min_prefetch: MinPrefetch,
     },
 }
 
@@ -501,6 +633,13 @@ pub struct RateProfileArgs {
         deserialize_with = "deserialize_rampup"
     )]
     pub rampup_duration: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_auto_prefetch",
+        deserialize_with = "deserialize_min_prefetch",
+        serialize_with = "serialize_min_prefetch"
+    )]
+    pub min_prefetch: MinPrefetch,
 }
 
 /// Async leg of a sweep.
@@ -598,6 +737,7 @@ impl Default for ProfileArgs {
             warmup: TransientPhaseConfig::default(),
             cooldown: TransientPhaseConfig::default(),
             rampup_duration: None,
+            min_prefetch: MinPrefetch::Auto,
         }
     }
 }
@@ -800,6 +940,20 @@ impl ProfileArgs {
             } => rampup_duration.unwrap_or(0.0),
             Self::Constant(args) | Self::Poisson(args) => args.rampup_duration.unwrap_or(0.0),
             Self::Replay { .. } => 0.0,
+        }
+    }
+
+    /// Conversations to build before the clock starts. Omitted is [`MinPrefetch::Auto`].
+    pub fn min_prefetch(&self) -> MinPrefetch {
+        match self {
+            Self::Synchronous { min_prefetch, .. }
+            | Self::Concurrent { min_prefetch, .. }
+            | Self::Replay { min_prefetch, .. }
+            | Self::Throughput { min_prefetch, .. }
+            | Self::Sweep { min_prefetch, .. }
+            | Self::Goodput { min_prefetch, .. }
+            | Self::Knee { min_prefetch, .. } => *min_prefetch,
+            Self::Constant(args) | Self::Poisson(args) => args.min_prefetch,
         }
     }
 
@@ -1144,6 +1298,12 @@ pub struct TraceDataArgs {
     pub copies: u32,
     #[serde(default = "default_copy_offset")]
     pub copy_offset: f64,
+    /// How synthetic prompt text is produced. Omitted means `zipf`.
+    #[serde(default, skip_serializing_if = "is_zipf_filler")]
+    pub filler: FillerKind,
+    /// Text file for `filler=corpus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filler_path: Option<String>,
     #[serde(default)]
     pub load_kwargs: serde_json::Map<String, Value>,
 }
@@ -1173,6 +1333,10 @@ impl TraceDataArgs {
     }
     pub fn duration_column(&self) -> String {
         self.duration_column.as_deref().unwrap_or("duration").into()
+    }
+
+    pub fn validate_filler(&self) -> Result<(), String> {
+        validate_filler(self.filler, self.filler_path.as_deref())
     }
 
     /// Merge trace-level `load_kwargs` into the nested `source`, matching Python
@@ -1401,6 +1565,47 @@ pub struct SyntheticTextDataArgs {
     pub tool_response_tokens_min: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_response_tokens_max: Option<u64>,
+    /// How prompt text is produced. Omitted means `zipf`.
+    #[serde(default, skip_serializing_if = "is_zipf_filler")]
+    pub filler: FillerKind,
+    /// Text file for `filler=corpus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filler_path: Option<String>,
+}
+
+/// Prompt text generator selected on `--data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FillerKind {
+    /// Zipf sample of common English words, encoded in chunks.
+    #[default]
+    Zipf,
+    /// Python `Faker.text()` lorem, including its character budgets.
+    Faker,
+    /// Repeated pad token for debugging token counts.
+    Debug,
+    /// Words in order from `filler_path`.
+    Corpus,
+}
+
+fn is_zipf_filler(kind: &FillerKind) -> bool {
+    *kind == FillerKind::Zipf
+}
+
+pub fn validate_filler(kind: FillerKind, path: Option<&str>) -> Result<(), String> {
+    match kind {
+        FillerKind::Corpus => {
+            if path.map(str::is_empty).unwrap_or(true) {
+                return Err("filler=corpus requires filler_path".into());
+            }
+        }
+        FillerKind::Zipf | FillerKind::Faker | FillerKind::Debug => {
+            if path.is_some() {
+                return Err("filler_path is only valid with filler=corpus".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn deserialize_tool_turns<'de, D>(deserializer: D) -> Result<Vec<i64>, D::Error>
@@ -1505,6 +1710,7 @@ impl SyntheticTextDataArgs {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        validate_filler(self.filler, self.filler_path.as_deref())?;
         self.resolved_tool_turns()?;
         for (i, branch) in self.branches.iter().enumerate() {
             let merge_turn = branch.at_turn + branch.merge_after;
@@ -1751,12 +1957,15 @@ pub enum DataLoaderArgs {
         num_workers: u32,
         #[serde(default = "default_prefetch")]
         prefetch_factor: u32,
-        /// Conversations to build before the replay clock starts.
-        /// `0` (the default) starts immediately. `-1` builds every conversation
-        /// first. A positive count waits for that many, or until the dataset ends.
-        #[serde(default)]
-        min_prefetch: i64,
-        /// Ignored. Kept so existing loader strings still parse. Use `min_prefetch`.
+        /// Rejected. `min_prefetch` moved to `--profile`.
+        #[serde(
+            default,
+            skip_serializing,
+            deserialize_with = "reject_loader_min_prefetch"
+        )]
+        #[allow(dead_code)]
+        min_prefetch: (),
+        /// Ignored. Kept so existing loader strings still parse.
         #[serde(default = "default_buffer_turns")]
         buffer_turns: u64,
     },
@@ -1769,7 +1978,7 @@ impl Default for DataLoaderArgs {
             shuffle: false,
             num_workers: default_num_workers(),
             prefetch_factor: default_prefetch(),
-            min_prefetch: 0,
+            min_prefetch: (),
             buffer_turns: default_buffer_turns(),
         }
     }
@@ -1797,12 +2006,9 @@ impl BenchmarkArgs {
         }
     }
 
-    /// Conversations to build before the clock starts. Omitted loader uses `0`.
-    pub fn min_prefetch(&self) -> i64 {
-        match self.data_loader.as_deref() {
-            Some(DataLoaderArgs::Pytorch { min_prefetch, .. }) => *min_prefetch,
-            _ => 0,
-        }
+    /// Profile prefetch choice. Omitted is [`MinPrefetch::Auto`].
+    pub fn min_prefetch(&self) -> MinPrefetch {
+        self.profile.min_prefetch()
     }
 
     /// Graphs the producer may queue ahead of the cursor. Omitted loader uses 4096.
@@ -1915,6 +2121,7 @@ impl BenchmarkArgs {
                 | DataArgs::Mooncake(MooncakeTraceArgs { trace: t, .. })
                 | DataArgs::Weka(WekaTraceArgs { trace: t, .. })
                 | DataArgs::Otel(OtelTraceArgs { trace: t, .. }) => {
+                    t.validate_filler()?;
                     if t.copies < 1 {
                         return Err("trace copies must be >= 1".into());
                     }
@@ -2147,5 +2354,72 @@ mod tests {
                 "poisson".to_string(),
             ]
         );
+    }
+
+    /// Corpus filler requires a path, and a path is rejected for other kinds.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn corpus_filler_path_is_required() {
+        let missing: SyntheticTextDataArgs = serde_json::from_str(
+            r#"{"kind":"synthetic_text","prompt_tokens":8,"filler":"corpus"}"#,
+        )
+        .unwrap();
+        assert!(missing.validate().is_err());
+        let extra: SyntheticTextDataArgs = serde_json::from_str(
+            r#"{"kind":"synthetic_text","prompt_tokens":8,"filler":"zipf","filler_path":"words.txt"}"#,
+        )
+        .unwrap();
+        assert!(extra.validate().is_err());
+        let omitted: SyntheticTextDataArgs =
+            serde_json::from_str(r#"{"kind":"synthetic_text","prompt_tokens":8}"#).unwrap();
+        assert!(omitted.validate().is_ok());
+        assert_eq!(omitted.filler, FillerKind::Zipf);
+        let encoded = serde_json::to_value(&omitted).unwrap();
+        assert!(encoded.get("filler").is_none());
+    }
+
+    /// Profiles accept start, scheduled, and counts at or above -1.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn profile_min_prefetch_accepts_modes_and_counts() {
+        let start: ProfileArgs =
+            serde_json::from_str(r#"{"kind":"replay","min_prefetch":"start"}"#).unwrap();
+        assert_eq!(start.min_prefetch(), MinPrefetch::Start);
+        let window: ProfileArgs =
+            serde_json::from_str(r#"{"kind":"concurrent","streams":1,"min_prefetch":"scheduled"}"#)
+                .unwrap();
+        assert_eq!(window.min_prefetch(), MinPrefetch::Scheduled);
+        assert!(serde_json::from_str::<ProfileArgs>(
+            r#"{"kind":"synchronous","min_prefetch":"timeframe"}"#
+        )
+        .is_err());
+        let count: ProfileArgs =
+            serde_json::from_str(r#"{"kind":"synchronous","min_prefetch":3}"#).unwrap();
+        assert_eq!(count.min_prefetch(), MinPrefetch::Count(3));
+        let all: ProfileArgs =
+            serde_json::from_str(r#"{"kind":"synchronous","min_prefetch":-1}"#).unwrap();
+        assert_eq!(all.min_prefetch(), MinPrefetch::Count(-1));
+        let omitted: ProfileArgs = serde_json::from_str(r#"{"kind":"synchronous"}"#).unwrap();
+        assert_eq!(omitted.min_prefetch(), MinPrefetch::Auto);
+        assert!(
+            serde_json::from_str::<ProfileArgs>(r#"{"kind":"synchronous","min_prefetch":-2}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<ProfileArgs>(
+            r#"{"kind":"synchronous","min_prefetch":"everything"}"#
+        )
+        .is_err());
+    }
+
+    /// The data loader no longer accepts min_prefetch.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn loader_min_prefetch_points_at_the_profile() {
+        let err = serde_json::from_str::<DataLoaderArgs>(r#"{"kind":"pytorch","min_prefetch":-1}"#)
+            .unwrap_err();
+        assert!(err.to_string().contains("--profile"));
     }
 }

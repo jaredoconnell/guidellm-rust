@@ -6,7 +6,7 @@
 //! producer finishes. `prefetch_factor` is how many graphs may sit ahead of the
 //! cursor; it does not delay the clock.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,8 +40,12 @@ struct Inner {
     state: Mutex<FeedState>,
     cv: Condvar,
     /// `0` starts immediately, positive waits for that many graphs, `-1` waits
-    /// until the producer finishes.
-    min_prefetch: i64,
+    /// until the producer finishes. [`GraphFeed::wait_for`] replaces this
+    /// before each strategy.
+    min_prefetch: AtomicI64,
+    /// When set, dropping a cursor keeps the `prefetch_factor` cap. An
+    /// indefinite source would otherwise build without a bound.
+    indefinite: AtomicBool,
     /// Maximum graphs queued ahead of the cursor. `0` means no cap.
     prefetch_factor: u32,
     /// Set once a cursor exists, so preload can fill `min_prefetch` first.
@@ -104,7 +108,8 @@ impl GraphFeed {
                 last_starve_warn: None,
             }),
             cv: Condvar::new(),
-            min_prefetch,
+            min_prefetch: AtomicI64::new(min_prefetch),
+            indefinite: AtomicBool::new(false),
             prefetch_factor,
             cursor_started: AtomicBool::new(false),
             cycle,
@@ -140,7 +145,38 @@ impl GraphFeed {
         }
     }
 
-    /// Block until `min_prefetch` conversations are built, or the producer finishes.
+    /// Keep the prefetch cap after a strategy cursor is dropped.
+    ///
+    /// Finite datasets release the cap so the rest of the source can cache.
+    /// An indefinite source, such as synthetic text with no sample cap, must
+    /// stay bounded for the whole run.
+    pub fn retain_prefetch_cap(&self) {
+        self.inner.indefinite.store(true, Ordering::SeqCst);
+    }
+
+    /// Block until `count` conversations are built, or the producer finishes.
+    ///
+    /// `0` returns immediately. A positive count waits for that many graphs.
+    /// `-1` waits until the producer finishes. The preload cap rises to at
+    /// least a positive count so the producer is not stuck under `prefetch_factor`
+    /// before a cursor exists.
+    pub fn wait_for(&self, count: i64) -> Result<(), DataError> {
+        self.wait_for_with(count, |_| {})
+    }
+
+    /// Like [`wait_for`], calling `tick(graphs)` about once a second.
+    pub fn wait_for_with(&self, count: i64, tick: impl FnMut(usize)) -> Result<(), DataError> {
+        self.inner.min_prefetch.store(count, Ordering::SeqCst);
+        if let Ok(mut state) = self.inner.state.lock() {
+            if !state.finished && (count != 0 || self.inner.prefetch_factor > 0) {
+                state.backpressure = true;
+            }
+        }
+        self.inner.cv.notify_all();
+        self.wait_ready_with(tick)
+    }
+
+    /// Block until the spawn-time `min_prefetch` is satisfied, or the producer finishes.
     ///
     /// `min_prefetch == 0` returns immediately.
     pub fn wait_ready(&self) -> Result<(), DataError> {
@@ -159,7 +195,7 @@ impl GraphFeed {
                 return Err(DataError::Message(err.clone()));
             }
             let graphs = state.graphs.len();
-            if prefetch_ready(self.inner.min_prefetch, graphs, state.finished) {
+            if prefetch_ready(self.inner.prefetch_target(), graphs, state.finished) {
                 return Ok(());
             }
             drop(state);
@@ -171,8 +207,11 @@ impl GraphFeed {
             if let Some(err) = &state.error {
                 return Err(DataError::Message(err.clone()));
             }
-            let still_waiting =
-                !prefetch_ready(self.inner.min_prefetch, state.graphs.len(), state.finished);
+            let still_waiting = !prefetch_ready(
+                self.inner.prefetch_target(),
+                state.graphs.len(),
+                state.finished,
+            );
             if !still_waiting {
                 continue;
             }
@@ -313,14 +352,21 @@ impl Inner {
     }
 
     /// Graphs allowed ahead of the cursor. `None` means the producer is not capped.
+    fn prefetch_target(&self) -> i64 {
+        self.min_prefetch.load(Ordering::SeqCst)
+    }
+
     fn ahead_limit(&self) -> Option<usize> {
         let factor = self.prefetch_factor as usize;
+        let target = self.prefetch_target();
+        // Before a cursor exists, the cap has to cover the wait target.
+        // Otherwise a count above `prefetch_factor` never becomes ready.
         if !self.cursor_started.load(Ordering::SeqCst) {
-            if self.min_prefetch < 0 {
+            if target < 0 {
                 return None;
             }
-            if self.min_prefetch > 0 {
-                let need = self.min_prefetch as usize;
+            if target > 0 {
+                let need = target as usize;
                 let cap = factor.max(need);
                 return Some(cap.max(1));
             }
@@ -375,7 +421,7 @@ impl FeedCursor {
                 let prefetch_factor = self.inner.prefetch_factor;
                 warn!(
                     prefetch_factor,
-                    "data loader buffer exhausted; data loading is the bottleneck. Increase prefetch_factor, or set min_prefetch=-1 to build the dataset before the run"
+                    "data loader buffer exhausted; data loading is the bottleneck. Increase prefetch_factor, or set profile min_prefetch=-1 to build the dataset before the run"
                 );
             }
             state = self.inner.cv.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -389,6 +435,16 @@ impl Drop for FeedCursor {
             return;
         }
         self.released_backpressure = true;
+        if self.inner.indefinite.load(Ordering::SeqCst) {
+            // Leave the cap in place and allow the next wait to raise it.
+            self.inner.cursor_started.store(false, Ordering::SeqCst);
+            if let Ok(mut state) = self.inner.state.lock() {
+                state.released = state.graphs.len();
+                state.backpressure = self.inner.prefetch_factor > 0;
+            }
+            self.inner.cv.notify_all();
+            return;
+        }
         if let Ok(mut state) = self.inner.state.lock() {
             state.backpressure = false;
             state.released = state.graphs.len();

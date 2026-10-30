@@ -17,6 +17,7 @@ fn sample_scenario() -> BenchmarkScenario {
             warmup: Default::default(),
             cooldown: Default::default(),
             rampup_duration: None,
+            min_prefetch: Default::default(),
         }),
         constraints: LenientList::known(vec![]),
         tokenizer: Lenient::known(TokenizerArgs::HuggingfaceAuto {
@@ -52,6 +53,8 @@ fn sample_scenario() -> BenchmarkScenario {
             tool_response_tokens_stdev: None,
             tool_response_tokens_min: None,
             tool_response_tokens_max: None,
+            filler: guidellm_config::FillerKind::Zipf,
+            filler_path: None,
         })]),
         outputs: LenientList::known(vec![OutputArgs::Json {
             path: "benchmarks.json".into(),

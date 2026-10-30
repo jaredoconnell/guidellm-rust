@@ -167,6 +167,37 @@ async fn mooncake_hash_reuse_and_copy_isolation() {
     assert_ne!(text(0), text(2));
 }
 
+/// WEKA debug filler still gives distinct blocks for distinct hash ids.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn weka_debug_filler_hash_blocks_differ() {
+    let path = write_jsonl(
+        "weka-debug.jsonl",
+        r#"{"id":"c1","requests":[{"t":1,"in":4,"out":1,"hash_ids":[1,2]},{"t":2,"in":4,"out":1,"hash_ids":[1,3]}]}"#,
+    );
+    let raw = format!(
+        r#"{{"kind":"weka","filler":"debug","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 5).await;
+    assert_eq!(graphs.len(), 1);
+    let texts: Vec<_> = graphs[0]
+        .nodes
+        .values()
+        .map(|node| node.request.text.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(texts.len(), 2);
+    assert_ne!(texts[0], texts[1]);
+    let prefix = texts[0]
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(texts[1].starts_with(&prefix));
+}
+
 /// WEKA subagents spawn with new history and join with last.
 ///
 /// ## WRITTEN BY AI ##

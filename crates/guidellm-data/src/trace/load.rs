@@ -61,7 +61,7 @@ pub fn build_trace_graphs_from_rows(
         }
         DataArgs::Mooncake(cfg) => {
             warn_missing_duration(rows, &cfg.trace.duration_column());
-            let mut builder = formats::mooncake_builder(cfg, seed);
+            let mut builder = formats::mooncake_builder(cfg, seed)?;
             replay(&cfg.trace, seed, data_kind, status, |copy_salt, _st| {
                 builder.reset(copy_salt);
                 formats::mooncake(rows, cfg, tokenizer, &mut builder)
@@ -69,7 +69,7 @@ pub fn build_trace_graphs_from_rows(
         }
         DataArgs::Weka(cfg) => {
             warn_missing_duration(rows, &cfg.trace.duration_column());
-            let mut builder = formats::weka_builder(cfg, seed);
+            let mut builder = formats::weka_builder(cfg, seed)?;
             replay(&cfg.trace, seed, data_kind, status, |copy_salt, st| {
                 builder.reset(copy_salt);
                 formats::weka(rows, cfg, tokenizer, copy_salt, &mut builder, st)

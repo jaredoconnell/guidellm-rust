@@ -433,6 +433,7 @@ fn replay_profile_and_trace_data_parse() {
         ProfileArgs::Replay {
             time_scale,
             schedule_turn,
+            ..
         } => {
             assert!((time_scale - 0.5).abs() < 1e-9);
             assert_eq!(schedule_turn, guidellm_config::ScheduleTurn::Timestamp);

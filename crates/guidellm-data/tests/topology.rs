@@ -99,6 +99,8 @@ fn cfg() -> SyntheticTextDataArgs {
         tool_response_tokens_stdev: None,
         tool_response_tokens_min: None,
         tool_response_tokens_max: None,
+        filler: guidellm_config::FillerKind::Zipf,
+        filler_path: None,
     }
 }
 

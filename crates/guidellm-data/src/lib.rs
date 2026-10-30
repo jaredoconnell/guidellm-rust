@@ -5,6 +5,7 @@ mod dataset;
 mod db;
 mod feed;
 mod files;
+mod filler;
 mod load_progress;
 mod sampler;
 mod source;

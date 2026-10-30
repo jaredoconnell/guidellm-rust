@@ -69,7 +69,7 @@ impl WekaJsonlSource {
             paths,
             path_index: 0,
             reader: None,
-            builder: weka_builder(&cfg, seed),
+            builder: weka_builder(&cfg, seed)?,
             replay: ReplayApplier::new(&cfg.trace),
             origin: None,
             id_col,
@@ -156,7 +156,7 @@ impl WekaJsonlSource {
         if !self.replay.finish_copy() {
             return Ok(false);
         }
-        self.builder = weka_builder(&self.cfg, self.replay.salt(self.seed));
+        self.builder = weka_builder(&self.cfg, self.replay.salt(self.seed))?;
         self.path_index = 0;
         self.origin = None;
         self.open_current()?;

@@ -2,7 +2,7 @@
 
 mod formats;
 pub(crate) mod load;
-mod prompt;
+pub(crate) mod prompt;
 mod session;
 pub(crate) mod weka_stream;
 

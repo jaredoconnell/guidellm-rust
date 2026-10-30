@@ -2,6 +2,7 @@
 
 mod knee;
 mod live;
+mod prefetch;
 mod profiles;
 mod progress;
 mod trace_warnings;
@@ -11,9 +12,7 @@ use std::time::{Duration, Instant};
 
 use guidellm_backend::{Backend, OpenaiHttpBackend};
 use guidellm_config::{BackendArgs, BenchmarkScenario, DataArgs, TokenizerArgs};
-use guidellm_data::{
-    open_graph_source, FeedControl, GraphFeed, LoadStatus, SyntheticTextGenerator,
-};
+use guidellm_data::{open_graph_source, FeedControl, GraphFeed, LoadStatus};
 use guidellm_report::{
     load_report_for_export, write_outputs, GenerativeBenchmark, GenerativeBenchmarksReport,
 };
@@ -27,6 +26,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::live::LiveConsole;
+use crate::prefetch::{
+    prefetch_horizon, prefetch_progress_target, reject_full_prefetch, resolve_min_prefetch,
+    resolve_profile_prefetch, trim_offsets,
+};
 use crate::progress::{consume_with_progress, LiveTick};
 use crate::trace_warnings::trace_replay_warnings;
 
@@ -238,90 +241,65 @@ pub async fn benchmark_with_deps(
         }
     }
 
-    // Finite datasets stream through one producer. `min_prefetch` holds the
-    // clock (`0` starts immediately, `-1` builds every conversation first).
-    // Later strategies read the same cache from the start.
+    // One producer fills a shared cache. Each strategy waits for its own
+    // resolved prefetch count, then reads the cache from the start.
     let data = scenario
         .spec
         .data
         .first()
         .ok_or_else(|| BenchmarkError::Message("no data configured".into()))?;
-    let mut replay_offsets: Vec<f64> = Vec::new();
-    let finite_feed: Option<GraphFeed> = if data.is_synthetic() {
-        None
-    } else {
-        let data_kind = _data_kind(data);
-        if let Some(ui) = live.as_mut() {
-            ui.set_overall_message("Loading dataset");
-        }
-        info!(
-            data_kind,
-            min_prefetch = scenario.spec.min_prefetch(),
-            prefetch_factor = scenario.spec.prefetch_factor(),
-            "loading dataset"
-        );
-        let load_started = Instant::now();
-        let mut load_status: Option<&mut dyn LoadStatus> = None;
-        if let Some(ui) = live.as_deref_mut() {
-            load_status = Some(ui as &mut dyn LoadStatus);
-        }
-        let pooling = matches!(
-            scenario.spec.data_column_mapper.as_deref(),
-            Some(guidellm_config::DataColumnMapperArgs::PoolingColumnMapper)
-        );
-        let opened = open_graph_source(
-            &scenario.spec.data,
-            scenario.spec.data_column_mapper.as_deref(),
-            scenario.spec.data_loader.as_deref(),
-            Arc::clone(&tokenizer),
-            scenario.spec.seed,
-            pooling,
-            &mut load_status,
-        )
-        .await
-        .map_err(|e| BenchmarkError::Message(e.to_string()))?;
-        replay_offsets = opened.start_offsets;
-        let min_prefetch = scenario.spec.min_prefetch();
-        let feed = GraphFeed::spawn(
-            min_prefetch,
-            scenario.spec.prefetch_factor(),
-            opened.cycle,
-            opened.source,
-            opened.in_progress,
-        );
-        if let Ok(mut slot) = feed_stop.lock() {
-            *slot = Some(feed.control());
-        }
-        if let Some(ui) = live.as_mut() {
-            ui.set_overall_message(prefetch_status(min_prefetch, 0));
-        }
-        feed.wait_ready_with(|graphs| {
-            if let Some(ui) = live.as_mut() {
-                ui.set_overall_message(prefetch_status(min_prefetch, graphs));
-            }
-        })
-        .map_err(|e| BenchmarkError::Message(e.to_string()))?;
-        // Ctrl-C during preload stops the feed with an empty cache. That is a
-        // cancelled run, not a dataset that failed to produce requests.
-        // `min_prefetch=0` returns before the first graph is built, so an empty
-        // queue there is streaming, not an empty dataset.
-        if !parent_cancel.is_cancelled()
-            && feed.produced() == 0
-            && (min_prefetch != 0 || feed.is_finished())
-        {
-            return Err(BenchmarkError::Message(
-                "dataset produced no requests".into(),
-            ));
-        }
-        let elapsed_s = load_started.elapsed().as_secs_f64();
-        info!(
-            data_kind,
-            graphs = feed.produced(),
-            elapsed_s,
-            "dataset ready"
-        );
-        Some(feed)
+    let data_kind = _data_kind(data);
+    if let Some(ui) = live.as_mut() {
+        ui.set_overall_message("Loading dataset");
+    }
+    info!(
+        data_kind,
+        min_prefetch = ?scenario.spec.min_prefetch(),
+        prefetch_factor = scenario.spec.prefetch_factor(),
+        "loading dataset"
+    );
+    let load_started = Instant::now();
+    let mut load_status: Option<&mut dyn LoadStatus> = None;
+    if let Some(ui) = live.as_deref_mut() {
+        load_status = Some(ui as &mut dyn LoadStatus);
+    }
+    let pooling = matches!(
+        scenario.spec.data_column_mapper.as_deref(),
+        Some(guidellm_config::DataColumnMapperArgs::PoolingColumnMapper)
+    );
+    let opened = open_graph_source(
+        &scenario.spec.data,
+        scenario.spec.data_column_mapper.as_deref(),
+        scenario.spec.data_loader.as_deref(),
+        Arc::clone(&tokenizer),
+        scenario.spec.seed,
+        pooling,
+        &mut load_status,
+    )
+    .await
+    .map_err(|e| BenchmarkError::Message(e.to_string()))?;
+    let single_trace = scenario.spec.data.len() == 1 && data.is_trace();
+    let sample_cap = {
+        let samples = scenario.spec.data_samples();
+        (samples > 0).then_some(samples as usize)
     };
+    let schedule = trim_offsets(&opened.start_offsets, sample_cap).to_vec();
+    let replay_offsets = schedule.clone();
+    let indefinite = opened.indefinite;
+    let feed = GraphFeed::spawn(
+        0,
+        scenario.spec.prefetch_factor(),
+        opened.cycle,
+        opened.source,
+        opened.in_progress,
+    );
+    if indefinite {
+        feed.retain_prefetch_cap();
+    }
+    if let Ok(mut slot) = feed_stop.lock() {
+        *slot = Some(feed.control());
+    }
+    let mut dataset_logged = false;
 
     let mut strategy_index = 0usize;
     while !parent_cancel.is_cancelled() {
@@ -340,16 +318,55 @@ pub async fn benchmark_with_deps(
             "starting strategy"
         );
 
-        let finite = finite_feed.as_ref().map(|feed| feed.cursor());
-        let mut generator = if finite.is_none() {
-            Some(SyntheticTextGenerator::from_data_args(
-                data,
-                tokenizer.clone(),
-                scenario.spec.seed,
-            )?)
-        } else {
-            None
-        };
+        let (_, max_seconds) = finite_targets(&scenario.spec.constraints, strategy_index);
+        let horizon = prefetch_horizon(max_seconds, strategy.replay_time_scale());
+        let choice = resolve_profile_prefetch(
+            scenario.spec.min_prefetch(),
+            single_trace,
+            &schedule,
+            horizon,
+            request_prefetch_count(&scenario.spec.constraints, strategy_index),
+        )
+        .map_err(BenchmarkError::Message)?;
+        reject_full_prefetch(choice.explicit, indefinite).map_err(BenchmarkError::Message)?;
+        let resolved = resolve_min_prefetch(
+            choice.explicit,
+            strategy.requests_limit(),
+            choice.trace_count,
+        );
+        let display_target = prefetch_progress_target(resolved, choice.schedule_length);
+        if let Some(ui) = live.as_mut() {
+            ui.set_overall_message(prefetch_status(resolved, display_target, feed.produced()));
+        }
+        feed.wait_for_with(resolved, |graphs| {
+            if let Some(ui) = live.as_mut() {
+                ui.set_overall_message(prefetch_status(resolved, display_target, graphs));
+            }
+        })
+        .map_err(|e| BenchmarkError::Message(e.to_string()))?;
+        // Ctrl-C during preload stops the feed with an empty cache. That is a
+        // cancelled run, not a dataset that failed to produce requests.
+        // A resolved count of 0 returns before the first graph is built, so an
+        // empty queue there is streaming, not an empty dataset.
+        if !parent_cancel.is_cancelled()
+            && feed.produced() == 0
+            && (resolved != 0 || feed.is_finished())
+        {
+            return Err(BenchmarkError::Message(
+                "dataset produced no requests".into(),
+            ));
+        }
+        if !dataset_logged {
+            dataset_logged = true;
+            info!(
+                data_kind,
+                graphs = feed.produced(),
+                elapsed_s = load_started.elapsed().as_secs_f64(),
+                "dataset ready"
+            );
+        }
+
+        let mut finite = Some(feed.cursor());
 
         let (tx, rx) = mpsc::unbounded_channel();
         let accumulator = MetricsAccumulator::new(scenario.spec.metrics.prefer_response_metrics)
@@ -368,8 +385,7 @@ pub async fn benchmark_with_deps(
 
         let label = strategy_label.clone();
         let streams_n = strategy.streams;
-        let (max_requests, max_seconds) =
-            finite_targets(&scenario.spec.constraints, strategy_index);
+        let (max_requests, _) = finite_targets(&scenario.spec.constraints, strategy_index);
         let status_interval = STATUS_LOG_INTERVAL;
         let live_tick = live.as_mut().and_then(|ui| {
             let strategy_bar = ui.bar(strategy_index)?;
@@ -399,18 +415,12 @@ pub async fn benchmark_with_deps(
             .await
         });
 
-        // Infinite synthetic supply until constraints stop the run.
         // Tokenizer encode loops and feed condvar waits are blocking;
         // block_in_place keeps the multi-threaded runtime responsive.
         let next_graph = {
-            let mut finite = finite;
             move || {
                 tokio::task::block_in_place(|| {
-                    if let Some(sequence) = finite.as_mut() {
-                        sequence.next_graph()
-                    } else {
-                        generator.as_mut().and_then(|gen| gen.next_graph().ok())
-                    }
+                    finite.as_mut().and_then(|sequence| sequence.next_graph())
                 })
             }
         };
@@ -564,9 +574,7 @@ pub async fn benchmark_with_deps(
         strategy_index += 1;
     }
 
-    if let Some(feed) = finite_feed.as_ref() {
-        feed.stop();
-    }
+    feed.stop();
 
     if let Some(conclusion) = driver.conclusion() {
         info!(conclusion = %conclusion, "profile conclusion");
@@ -610,13 +618,13 @@ pub async fn export_report(
 
 /// Pre-run label for a strategy row's live-console placeholder, before its
 /// actual rate/concurrency is known (adaptive profiles fill that in later).
-fn prefetch_status(min_prefetch: i64, graphs: usize) -> String {
-    if min_prefetch < 0 {
-        format!("Buffering full dataset ({graphs} conversations)")
-    } else if min_prefetch == 0 {
-        "Loading dataset".into()
-    } else {
-        format!("Buffering dataset ({graphs}/{min_prefetch} conversations)")
+fn prefetch_status(resolved: i64, target: Option<usize>, graphs: usize) -> String {
+    if resolved == 0 {
+        return "Loading dataset".into();
+    }
+    match target {
+        Some(total) => format!("Buffering dataset ({graphs}/{total} conversations)"),
+        None => format!("Buffering full dataset ({graphs} conversations)"),
     }
 }
 
@@ -626,6 +634,40 @@ fn strategy_label(profile: &guidellm_config::ProfileArgs, index: usize, _seed: u
         .get(index)
         .cloned()
         .unwrap_or_else(|| "synchronous".into())
+}
+
+/// Request count this strategy will send, used as the `scheduled` preload target.
+///
+/// A positive `max_requests` wins. Otherwise a positive `min_requests` is used.
+/// A count of `0` is no cap.
+fn request_prefetch_count(
+    constraints: &[guidellm_config::ConstraintArgs],
+    index: usize,
+) -> Option<u64> {
+    let mut max_requests = None;
+    let mut min_requests = None;
+    for constraint in constraints {
+        match constraint {
+            guidellm_config::ConstraintArgs::MaxRequests { count: Some(v), .. }
+                if max_requests.is_none() =>
+            {
+                let n = v.at(index);
+                if n > 0 {
+                    max_requests = Some(n);
+                }
+            }
+            guidellm_config::ConstraintArgs::MinRequests { count: Some(v), .. }
+                if min_requests.is_none() =>
+            {
+                let n = v.at(index);
+                if n > 0 {
+                    min_requests = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    max_requests.or(min_requests)
 }
 
 /// Tightest finite request-count and duration limits for this strategy index.
@@ -738,5 +780,41 @@ mod strategy_report_tests {
         assert_eq!(value["type_"], "constant");
         assert_eq!(value["rate"], 12.5);
         assert!(value.get("max_concurrency").is_none());
+    }
+}
+
+#[cfg(test)]
+mod request_prefetch_tests {
+    use super::request_prefetch_count;
+    use guidellm_config::{ConstraintArgs, ConstraintValue};
+
+    /// min_requests is a preload count. max_requests wins when both are set.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn min_requests_preloads_when_max_requests_is_absent() {
+        let min_only = vec![ConstraintArgs::MinRequests {
+            count: Some(ConstraintValue::Scalar(12)),
+            stopping_scope: Default::default(),
+        }];
+        assert_eq!(request_prefetch_count(&min_only, 0), Some(12));
+
+        let both = vec![
+            ConstraintArgs::MinRequests {
+                count: Some(ConstraintValue::Scalar(12)),
+                stopping_scope: Default::default(),
+            },
+            ConstraintArgs::MaxRequests {
+                count: Some(ConstraintValue::Scalar(4)),
+                stopping_scope: Default::default(),
+            },
+        ];
+        assert_eq!(request_prefetch_count(&both, 0), Some(4));
+
+        let zero = vec![ConstraintArgs::MinRequests {
+            count: Some(ConstraintValue::Scalar(0)),
+            stopping_scope: Default::default(),
+        }];
+        assert_eq!(request_prefetch_count(&zero, 0), None);
     }
 }

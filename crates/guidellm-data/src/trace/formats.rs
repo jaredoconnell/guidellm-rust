@@ -11,10 +11,10 @@ use guidellm_schemas::{
 use guidellm_tokenizer::Tokenizer;
 use std::time::Instant;
 
-use rand::SeedableRng;
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 
+use crate::filler::{open_filler, FakerBudget};
 use crate::load_progress::{report_load_status, should_log_periodic_progress, LoadStatus};
 use crate::trace::prompt::{BlockTail, HashPromptBuilder};
 use crate::DataError;
@@ -92,6 +92,12 @@ pub fn trace_synthetic(
     tokenizer: &dyn Tokenizer,
     salt: u64,
 ) -> Result<Vec<BuiltGraph>, DataError> {
+    let mut filler = open_filler(
+        cfg.filler,
+        cfg.filler_path.as_deref(),
+        salt,
+        FakerBudget::Trace,
+    )?;
     let ts = cfg.timestamp_column("timestamp");
     let prompt_col = cfg.prompt_tokens_column("input_length");
     let output_col = cfg.output_tokens_column("output_length");
@@ -103,10 +109,8 @@ pub fn trace_synthetic(
         &output_col,
         &duration_col,
         |row, i, n_in| {
-            let _ = row;
-            tokenizer
-                .make_text_with_token_count(n_in as usize, &format!("syn-{salt}-{i}"), " pad")
-                .map_err(DataError::from)
+            let _ = (row, i);
+            filler.text(tokenizer, n_in as usize, "")
         },
     )
 }
@@ -135,8 +139,22 @@ pub fn mooncake(
     )
 }
 
-pub fn mooncake_builder(cfg: &MooncakeTraceArgs, salt: u64) -> HashPromptBuilder {
-    HashPromptBuilder::new(cfg.hash_id_block_size, BlockTail::Remainder, salt)
+pub fn mooncake_builder(
+    cfg: &MooncakeTraceArgs,
+    salt: u64,
+) -> Result<HashPromptBuilder, DataError> {
+    let filler = open_filler(
+        cfg.trace.filler,
+        cfg.trace.filler_path.as_deref(),
+        salt,
+        FakerBudget::Trace,
+    )?;
+    Ok(HashPromptBuilder::new(
+        cfg.hash_id_block_size,
+        BlockTail::Remainder,
+        salt,
+        filler,
+    ))
 }
 
 fn single_turn<F>(
@@ -260,8 +278,19 @@ fn hash_ids(row: &Map<String, Value>, column: &str) -> Result<Vec<i64>, DataErro
         .collect()
 }
 
-pub fn weka_builder(cfg: &WekaTraceArgs, salt: u64) -> HashPromptBuilder {
-    HashPromptBuilder::new(cfg.hash_id_block_size, BlockTail::DropPartial, salt)
+pub fn weka_builder(cfg: &WekaTraceArgs, salt: u64) -> Result<HashPromptBuilder, DataError> {
+    let filler = open_filler(
+        cfg.trace.filler,
+        cfg.trace.filler_path.as_deref(),
+        salt,
+        FakerBudget::Trace,
+    )?;
+    Ok(HashPromptBuilder::new(
+        cfg.hash_id_block_size,
+        BlockTail::DropPartial,
+        salt,
+        filler,
+    ))
 }
 
 pub fn weka(
@@ -385,12 +414,12 @@ pub(crate) fn weka_conversation(
         .get(ctx.id_col)
         .map(|v| v.to_string())
         .unwrap_or_else(|| "conv".into());
-    let mut local_builder =
-        HashPromptBuilder::new(cfg.hash_id_block_size, BlockTail::DropPartial, salt);
+    let mut local_builder = global_builder.duplicate_tables();
     let builder: &mut HashPromptBuilder = match cfg.hash_id_scope {
         HashIdScope::Local => &mut local_builder,
         HashIdScope::Global => global_builder,
     };
+    let _ = salt;
     let mut spawn_seq = 0u32;
     let (specs, _) = emit_chain(
         weka_request_items(row),
@@ -809,7 +838,6 @@ fn specs_to_graph(
     let specs = retained_specs(specs, cfg.max_context_len);
     let mut turns = Vec::new();
     let mut requests = Vec::new();
-    let mut tool_rng = rand::rngs::StdRng::seed_from_u64(origin.to_bits().max(1));
     let mut tool_sampler = cfg.tool_response_tokens.map(|avg| {
         crate::sampler::IntegerRangeSampler::new(
             avg,
@@ -835,10 +863,10 @@ fn specs_to_graph(
             request.tool_choice = Some("required".into());
         }
         if spec.include_response {
-            request.tool_responses = vec![crate::synthetic::tool_response_text(
+            request.tool_responses = vec![crate::synthetic::tool_response_from_builder(
                 tokenizer,
                 tool_sampler.as_mut(),
-                &mut tool_rng,
+                builder,
             )?];
             if spec.turn_type == TurnType::ToolResponseInjection {
                 request.text = None;

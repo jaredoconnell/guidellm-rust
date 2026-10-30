@@ -103,11 +103,10 @@ impl LiveConsole {
         let style =
             ProgressStyle::with_template("{prefix:.cyan} {spinner:.cyan} {percent:>3.cyan} {msg}")
                 .unwrap_or_else(|_| ProgressStyle::default_bar());
-        let overall_style = ProgressStyle::with_template(
-            "{spinner:.green} {bar:20.green/blue} {pos:>4}/{len:<4} {msg:.bold}",
-        )
-        .unwrap_or_else(|_| ProgressStyle::default_bar())
-        .progress_chars("=>-");
+        let overall_style =
+            ProgressStyle::with_template("{spinner:.green} {bar:20.green/blue} {msg:.bold}")
+                .unwrap_or_else(|_| ProgressStyle::default_bar())
+                .progress_chars("=>-");
         let overall = multi.add(ProgressBar::new(1000));
         overall.set_style(overall_style);
         overall.set_message("Preparing");

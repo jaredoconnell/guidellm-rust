@@ -16,6 +16,7 @@ use crate::dataset::text_request;
 use crate::feed::{GraphSource, VecSource};
 use crate::files::load_columnar_rows;
 use crate::load_progress::LoadStatus;
+use crate::synthetic::SyntheticTextGenerator;
 use crate::tar_samples::read_tar_prompts;
 use crate::trace::load::{hf_snapshot_paths, load_pooling_graphs, load_trace_graphs};
 use crate::trace::weka_stream::{paths_are_jsonl, weka_start_offsets, WekaJsonlSource};
@@ -30,6 +31,18 @@ pub struct OpenedSource {
     pub in_progress: Arc<AtomicU64>,
     /// Scheduled root starts for a trace, in emission order. Empty otherwise.
     pub start_offsets: Vec<f64>,
+    /// Synthetic text with no `samples` cap. The feed must keep its prefetch cap.
+    pub indefinite: bool,
+}
+
+struct SyntheticSource {
+    generator: SyntheticTextGenerator,
+}
+
+impl GraphSource for SyntheticSource {
+    fn next_graph(&mut self) -> Result<Option<ConversationGraph>, DataError> {
+        self.generator.next_graph().map(Some)
+    }
 }
 
 struct TableSource {
@@ -87,6 +100,19 @@ pub async fn open_graph_source(
         .first()
         .ok_or_else(|| DataError::Message("no data configured".into()))?;
     let (samples, cycle) = sample_limit(loader);
+    if let DataArgs::SyntheticText(cfg) = first {
+        let generator = SyntheticTextGenerator::new(cfg.clone(), tokenizer, seed)?;
+        let mut opened = finish(
+            SyntheticSource { generator },
+            samples,
+            cycle,
+            idle_progress(),
+            Vec::new(),
+        );
+        // A positive samples cap makes the source finite. Otherwise it never ends.
+        opened.indefinite = samples.is_none();
+        return Ok(opened);
+    }
     if pooling {
         let graphs = load_pooling_graphs(first).await?;
         return Ok(finish(
@@ -190,6 +216,7 @@ fn finish<S: GraphSource + 'static>(
         cycle,
         in_progress,
         start_offsets,
+        indefinite: false,
     }
 }
 

@@ -151,11 +151,7 @@ fn render_console_from_json(out: &mut impl Write, root: &Value, color: bool) -> 
     render_python_console(out, root, color)
 }
 
-fn print_trace_warnings(
-    out: &mut impl Write,
-    benches: &[Value],
-    color: bool,
-) -> io::Result<()> {
+fn print_trace_warnings(out: &mut impl Write, benches: &[Value], color: bool) -> io::Result<()> {
     let mut any = false;
     for bench in benches {
         let Some(list) = bench.get("warnings").and_then(|v| v.as_array()) else {

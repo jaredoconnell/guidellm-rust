@@ -4,10 +4,11 @@
 //! shares the previous id. Each `copies` pass starts from an empty table.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use guidellm_tokenizer::Tokenizer;
 
+use crate::filler::Filler;
 use crate::DataError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,12 +33,14 @@ pub struct HashPromptBuilder {
     blocks: HashMap<i64, BlockEntry>,
     salt: u64,
     attempts_used: u64,
+    /// Shared so a per-conversation hash table can keep drawing from the copy's filler.
+    filler: Arc<Mutex<Box<dyn Filler>>>,
 }
 
 impl HashPromptBuilder {
     /// `salt` seeds generated filler text so different trace copies produce
     /// distinct (but reproducible) token blocks for the same hash id.
-    pub fn new(block_size: u64, tail: BlockTail, salt: u64) -> Self {
+    pub fn new(block_size: u64, tail: BlockTail, salt: u64, filler: Box<dyn Filler>) -> Self {
         Self {
             block_size: block_size.max(1),
             tail,
@@ -45,7 +48,29 @@ impl HashPromptBuilder {
             blocks: HashMap::new(),
             salt,
             attempts_used: 0,
+            filler: Arc::new(Mutex::new(filler)),
         }
+    }
+
+    /// Empty hash tables that keep drawing from this builder's filler.
+    pub fn duplicate_tables(&self) -> Self {
+        Self {
+            block_size: self.block_size,
+            tail: self.tail,
+            siblings: HashMap::new(),
+            blocks: HashMap::new(),
+            salt: self.salt,
+            attempts_used: 0,
+            filler: Arc::clone(&self.filler),
+        }
+    }
+
+    /// Draw `count` tokens from the shared filler and decode them.
+    pub fn fill_text(&self, tokenizer: &dyn Tokenizer, count: usize) -> Result<String, DataError> {
+        self.filler
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .text(tokenizer, count, "")
     }
 
     /// Clear per-copy block/sibling state and reseed, for a fresh trace copy
@@ -55,6 +80,10 @@ impl HashPromptBuilder {
         self.blocks.clear();
         self.salt = salt;
         self.attempts_used = 0;
+        self.filler
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .reseed(salt);
     }
 
     /// Build prompt text for `input_tokens` covering `hash_ids` in order.
@@ -65,9 +94,11 @@ impl HashPromptBuilder {
         input_tokens: u64,
     ) -> Result<String, DataError> {
         if hash_ids.is_empty() || input_tokens == 0 {
-            let ids = tokenizer
-                .make_ids_with_token_count(input_tokens as usize, "", &format!("s{}", self.salt))
-                .map_err(DataError::from)?;
+            let ids = self
+                .filler
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .token_ids(tokenizer, input_tokens as usize, "")?;
             return tokenizer.decode(&ids).map_err(DataError::from);
         }
         let mut ids = Vec::new();
@@ -153,16 +184,13 @@ impl HashPromptBuilder {
         size: u64,
         prev: Option<i64>,
     ) -> Result<BlockEntry, DataError> {
-        for attempt in 0..20 {
+        for _attempt in 0..20 {
             self.attempts_used += 1;
-            let unique = format!(
-                "h{}-{}-{}-{}",
-                self.salt,
-                self.attempts_used,
-                attempt,
-                prev.unwrap_or(-1)
-            );
-            let block = tokenizer.make_ids_with_token_count(size as usize, &unique, " tok")?;
+            let block = self
+                .filler
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .token_ids(tokenizer, size as usize, "")?;
             if block.len() as u64 != size {
                 continue;
             }

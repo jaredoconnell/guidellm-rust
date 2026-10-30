@@ -90,7 +90,7 @@ pub fn trace_replay_warnings(
     if !late.is_empty() {
         let max_late = late.iter().copied().fold(0.0_f64, f64::max);
         warnings.push(format!(
-            "Trace replay queued {} conversations after their scheduled start (max {max_late:.1}s). The arrival pattern no longer matches the trace. Consider setting or increasing min_prefetch.",
+            "Trace replay queued {} conversations after their scheduled start (max {max_late:.1}s). The arrival pattern no longer matches the trace. Consider setting or increasing profile min_prefetch.",
             late.len()
         ));
     }
