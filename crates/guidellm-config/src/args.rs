@@ -606,6 +606,9 @@ pub enum ProfileArgs {
         )]
         min_prefetch: MinPrefetch,
     },
+    /// N simulated users, each holding one conversation session at a time
+    /// with a profile-defined think time between turns.
+    Users(UsersProfileArgs),
 }
 
 /// Shared fields for constant and Poisson rate profiles.
@@ -615,6 +618,41 @@ pub struct RateProfileArgs {
     pub rate: Vec<f64>,
     #[serde(default)]
     pub max_concurrency: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_phase",
+        serialize_with = "serialize_phase"
+    )]
+    pub warmup: TransientPhaseConfig,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_phase",
+        serialize_with = "serialize_phase"
+    )]
+    pub cooldown: TransientPhaseConfig,
+    #[serde(
+        default,
+        serialize_with = "serialize_rampup",
+        deserialize_with = "deserialize_rampup"
+    )]
+    pub rampup_duration: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_auto_prefetch",
+        deserialize_with = "deserialize_min_prefetch",
+        serialize_with = "serialize_min_prefetch"
+    )]
+    pub min_prefetch: MinPrefetch,
+}
+
+/// Fields of the `users` profile: one simulated user per entry, each running
+/// one dataset conversation at a time. Think time between turns comes from the
+/// dataset's `requeue_delay`; the profile only chooses how many sessions run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsersProfileArgs {
+    /// May be filled via `--override profile.users ...`.
+    #[serde(default, deserialize_with = "deserialize_users")]
+    pub users: Vec<u64>,
     #[serde(
         default,
         deserialize_with = "deserialize_phase",
@@ -780,34 +818,61 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = Value::deserialize(deserializer)?;
-    coerce_streams_value(value).map_err(serde::de::Error::custom)
+    coerce_count_list(value, "streams").map_err(serde::de::Error::custom)
 }
 
-fn coerce_streams_value(value: Value) -> Result<Vec<u64>, String> {
+fn deserialize_users<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    coerce_count_list(value, "users").map_err(serde::de::Error::custom)
+}
+
+/// Coerce a count-style profile field (`streams`, `users`) that arrives as a
+/// number, list, or JSON-encoded string.
+fn coerce_count_list(value: Value, field: &str) -> Result<Vec<u64>, String> {
     match value {
         Value::Null => Ok(Vec::new()),
-        Value::Number(n) => n
-            .as_u64()
-            .map(|v| vec![v])
-            .ok_or_else(|| "streams must be an integer".into()),
-        Value::Array(arr) => arr
-            .into_iter()
-            .map(|v| {
-                v.as_u64()
-                    .ok_or_else(|| "streams entries must be integers".into())
-            })
-            .collect(),
-        Value::String(s) => {
-            if let Ok(v) = serde_json::from_str::<Value>(&s) {
-                coerce_streams_value(v)
-            } else {
-                s.parse()
-                    .map(|v| vec![v])
-                    .map_err(|_| "invalid streams".into())
+        Value::Array(arr) => arr.into_iter().map(|v| coerce_count(v, field)).collect(),
+        Value::String(encoded) => {
+            match serde_json::from_str::<Value>(&encoded) {
+                // A JSON array/number/string such as "[8,16]" or "8".
+                Ok(Value::String(inner)) => parse_count(&inner, field).map(|v| vec![v]),
+                Ok(parsed) => coerce_count_list(parsed, field),
+                Err(_) => parse_count(&encoded, field).map(|v| vec![v]),
             }
         }
-        _ => Err("invalid streams value".into()),
+        other => coerce_count(other, field).map(|v| vec![v]),
     }
+}
+
+/// One count. Python truncates integer-valued floats (`8.0` → `8`), so match
+/// that instead of requiring a JSON integer representation.
+fn coerce_count(value: Value, field: &str) -> Result<u64, String> {
+    match value {
+        Value::Number(n) => {
+            if let Some(value) = n.as_u64() {
+                return Ok(value);
+            }
+            n.as_f64()
+                .and_then(truncate_count)
+                .ok_or_else(|| format!("{field} must be a non-negative integer"))
+        }
+        Value::String(s) => parse_count(&s, field),
+        _ => Err(format!("{field} must be a non-negative integer")),
+    }
+}
+
+fn parse_count(raw: &str, field: &str) -> Result<u64, String> {
+    raw.parse::<f64>()
+        .ok()
+        .and_then(truncate_count)
+        .ok_or_else(|| format!("invalid {field}"))
+}
+
+fn truncate_count(value: f64) -> Option<u64> {
+    (value.is_finite() && value >= 0.0 && value <= u64::MAX as f64).then(|| value.trunc() as u64)
 }
 
 impl ProfileArgs {
@@ -858,6 +923,7 @@ impl ProfileArgs {
                 vec!["concurrent".into(); streams.len() + extra]
             }
             Self::Replay { .. } => vec!["replay".into()],
+            Self::Users(args) => vec!["users".into(); args.users.len().max(1)],
         }
     }
 
@@ -882,12 +948,14 @@ impl ProfileArgs {
                 };
                 streams.len() + extra
             }
+            Self::Users(args) => args.users.len().max(1),
         }
     }
 
     pub fn streams_list(&self) -> Vec<u64> {
         match self {
             Self::Concurrent { streams, .. } | Self::Knee { streams, .. } => streams.clone(),
+            Self::Users(args) => args.users.clone(),
             _ => vec![1; self.planned_strategy_count()],
         }
     }
@@ -900,6 +968,7 @@ impl ProfileArgs {
             | Self::Sweep { warmup, .. }
             | Self::Goodput { warmup, .. }
             | Self::Knee { warmup, .. } => warmup.clone(),
+            Self::Users(args) => args.warmup.clone(),
             Self::Constant(args) | Self::Poisson(args) => args.warmup.clone(),
             Self::Replay { .. } => TransientPhaseConfig::default(),
         }
@@ -913,6 +982,7 @@ impl ProfileArgs {
             | Self::Sweep { cooldown, .. }
             | Self::Goodput { cooldown, .. }
             | Self::Knee { cooldown, .. } => cooldown.clone(),
+            Self::Users(args) => args.cooldown.clone(),
             Self::Constant(args) | Self::Poisson(args) => args.cooldown.clone(),
             Self::Replay { .. } => TransientPhaseConfig::default(),
         }
@@ -938,6 +1008,7 @@ impl ProfileArgs {
             | Self::Knee {
                 rampup_duration, ..
             } => rampup_duration.unwrap_or(0.0),
+            Self::Users(args) => args.rampup_duration.unwrap_or(0.0),
             Self::Constant(args) | Self::Poisson(args) => args.rampup_duration.unwrap_or(0.0),
             Self::Replay { .. } => 0.0,
         }
@@ -953,6 +1024,7 @@ impl ProfileArgs {
             | Self::Sweep { min_prefetch, .. }
             | Self::Goodput { min_prefetch, .. }
             | Self::Knee { min_prefetch, .. } => *min_prefetch,
+            Self::Users(args) => args.min_prefetch,
             Self::Constant(args) | Self::Poisson(args) => args.min_prefetch,
         }
     }
@@ -2208,6 +2280,17 @@ impl BenchmarkArgs {
                 }
                 if *points_each_side == 0 || *max_step == 0 {
                     return Err("knee points_each_side and max_step must be > 0".into());
+                }
+            }
+            ProfileArgs::Users(args) => {
+                if args.users.is_empty() {
+                    return Err("users profile requires users (via profile or --override)".into());
+                }
+                if args.users.contains(&0) {
+                    return Err("users values must be positive integers".into());
+                }
+                if args.rampup_duration.is_some_and(|v| v < 0.0) {
+                    return Err("users rampup_duration must be >= 0".into());
                 }
             }
             _ => {}

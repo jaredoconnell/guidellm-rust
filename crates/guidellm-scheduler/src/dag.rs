@@ -23,7 +23,7 @@ pub struct CompletedNodeData {
 
 /// Tracks which conversation-graph nodes are ready, in flight, or completed,
 /// so the scheduler can dispatch nodes as their parents finish and their
-/// `requeue_delay` (think time) elapses.
+/// dataset `requeue_delay` (think time) elapses.
 pub struct DAGExecutionState {
     graph: ConversationGraph,
     incoming: HashMap<String, Vec<ConversationEdge>>,
@@ -159,13 +159,14 @@ impl DAGExecutionState {
             .insert(node_id.to_string(), CompletedNodeData { request, response });
         self.in_progress.remove(node_id);
 
-        let delay = self
+        let completed_at = now();
+        let requeue_delay = self
             .graph
             .nodes
             .get(node_id)
             .and_then(|n| n.settings.requeue_delay)
             .unwrap_or(0.0);
-        let unlock_at = now() + delay;
+        let unlock_at = completed_at + requeue_delay;
 
         let mut newly_ready = Vec::new();
         // Borrow the outgoing edge list directly: it's a different field from
@@ -178,7 +179,6 @@ impl DAGExecutionState {
                 .expect("edge target is a node id, present in remaining_parents");
             *rem -= 1;
             if *rem == 0 && !self.completed.contains_key(child) {
-                let completed_at = now();
                 if let Some(info) = self.graph.request_infos.get_mut(child) {
                     // Think time stays on available_after and is not predecessor delay.
                     info.timings.predecessor_completed = Some(completed_at);

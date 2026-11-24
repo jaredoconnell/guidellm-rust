@@ -705,6 +705,21 @@ fn strategy_report_value(strategy: &StrategyConfig) -> serde_json::Value {
     let mut value = serde_json::json!({
         "type_": strategy.kind,
     });
+    if let Some(users) = strategy.session_limit {
+        // `users` strategy dump (Python UsersStrategy parity): user count and
+        // ramp. No streams/max_concurrency; think time comes from the dataset.
+        let rampup_duration = match &strategy.arrival {
+            ArrivalPlan::ClosedLoop {
+                rampup_duration, ..
+            } => *rampup_duration,
+            _ => 0.0,
+        };
+        return serde_json::json!({
+            "type_": strategy.kind,
+            "users": users,
+            "rampup_duration": rampup_duration,
+        });
+    }
     if strategy.kind == "concurrent" {
         value["streams"] = serde_json::json!(strategy.streams);
         // Required float on the concurrent strategy. `0.0` is "no ramp".
@@ -768,6 +783,8 @@ mod strategy_report_tests {
             strategy_index: 3,
             warmup: TransientPhaseConfig::default(),
             cooldown: TransientPhaseConfig::default(),
+            session_limit: None,
+            ramp_scope: guidellm_scheduler::RampScope::Requests,
             arrival: ArrivalPlan::OpenLoop {
                 rate: 12.5,
                 poisson: false,
@@ -779,6 +796,33 @@ mod strategy_report_tests {
         let value = strategy_report_value(&strategy);
         assert_eq!(value["type_"], "constant");
         assert_eq!(value["rate"], 12.5);
+        assert!(value.get("max_concurrency").is_none());
+    }
+
+    /// Users strategies record the user count and ramp (Python parity).
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn users_strategy_records_user_count_and_ramp() {
+        let strategy = StrategyConfig {
+            kind: "users".into(),
+            streams: 8,
+            strategy_index: 0,
+            warmup: TransientPhaseConfig::default(),
+            cooldown: TransientPhaseConfig::default(),
+            session_limit: Some(8),
+            ramp_scope: guidellm_scheduler::RampScope::Sessions,
+            arrival: ArrivalPlan::ClosedLoop {
+                permits: Some(8),
+                rampup_duration: 5.0,
+            },
+        };
+        let value = strategy_report_value(&strategy);
+        assert_eq!(value["type_"], "users");
+        assert_eq!(value["users"], 8);
+        assert_eq!(value["rampup_duration"], 5.0);
+        assert!(value.get("think_time").is_none());
+        assert!(value.get("streams").is_none());
         assert!(value.get("max_concurrency").is_none());
     }
 }

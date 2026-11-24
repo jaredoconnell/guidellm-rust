@@ -82,3 +82,38 @@ async fn constraint_all_skips_second_strategy() {
     assert_eq!(report.benchmarks[0].requests.successful.len(), 2);
     assert!(report.benchmarks[0].requests.errored.is_empty());
 }
+
+/// stopping_scope=all also escalates across a users profile sweep.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn users_constraint_all_skips_second_strategy() {
+    let scenario = build_run_scenario(&RunSpec {
+        backend: Some(
+            "kind=openai_http,target=http://127.0.0.1:9,validate_backend=false,model=m".into(),
+        ),
+        profile: Some("kind=users,users=1".into()),
+        data: vec!["kind=synthetic_text,prompt_tokens=4,output_tokens=2".into()],
+        constraints: vec!["kind=max_requests,count=2,stopping_scope=all".into()],
+        outputs: vec!["kind=console".into()],
+        overrides: vec![("profile.users".into(), "1,2".into())],
+        ..Default::default()
+    })
+    .unwrap();
+
+    let report = benchmark_with_deps(
+        scenario,
+        BenchmarkDeps {
+            backend: Arc::new(ScriptedBackend::default()),
+            tokenizer: Arc::new(WordTokenizer),
+            install_ctrl_c: false,
+            console: guidellm_benchmark::ConsoleOptions::default(),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.benchmarks.len(), 1);
+    assert_eq!(report.benchmarks[0].requests.successful.len(), 2);
+    assert!(report.benchmarks[0].requests.errored.is_empty());
+}

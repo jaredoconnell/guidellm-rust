@@ -490,3 +490,193 @@ fn mooncake_trace_merges_load_kwargs_into_hf_source() {
         other => panic!("expected mooncake data, got {other:?}"),
     }
 }
+
+/// Users profile parses with only users and rampup (think time is dataset data).
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn parse_users_profile_example() {
+    let mut fields = base_fields();
+    let (k, v) = cli_field("profile", "kind=users,users=8,rampup_duration=10").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list("constraints", &["kind=max_requests,count=15".into()]).unwrap();
+    fields.insert(k, v);
+
+    let scenario = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap();
+    scenario.spec.validate().unwrap();
+    let profile = &*scenario.spec.profile;
+    match profile {
+        ProfileArgs::Users(args) => {
+            assert_eq!(args.users, vec![8]);
+            assert_eq!(args.rampup_duration, Some(10.0));
+        }
+        _ => panic!("expected users"),
+    }
+    assert_eq!(profile.strategy_types(), vec!["users".to_string()]);
+    assert_eq!(profile.planned_strategy_count(), 1);
+    assert_eq!(profile.streams_list(), vec![8]);
+    assert!(!profile.defines_arrival_schedule());
+}
+
+/// `--override profile.users 2,4,8` fans out into a merged users list.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn parse_users_override_sweep() {
+    let mut fields = base_fields();
+    let (k, v) = cli_field("profile", "kind=users").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list("constraints", &["kind=max_requests,count=15".into()]).unwrap();
+    fields.insert(k, v);
+
+    let overrides = parse_overrides(&[("profile.users".into(), "2,4,8".into())]).unwrap();
+    assert_eq!(overrides.len(), 3);
+
+    let scenario = BenchmarkScenario::merge_cli(None, fields, overrides).unwrap();
+    scenario.spec.validate().unwrap();
+    let profile = &*scenario.spec.profile;
+    match profile {
+        ProfileArgs::Users(args) => {
+            assert_eq!(args.users, vec![2, 4, 8]);
+        }
+        _ => panic!("expected users"),
+    }
+    assert_eq!(profile.planned_strategy_count(), 3);
+    assert_eq!(
+        profile.strategy_types(),
+        vec![
+            "users".to_string(),
+            "users".to_string(),
+            "users".to_string()
+        ]
+    );
+    assert_eq!(profile.streams_list(), vec![2, 4, 8]);
+}
+
+/// Overrides that change a non-list users field between entries are rejected.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn users_override_rejects_mismatched_rampup() {
+    let mut fields = base_fields();
+    let (k, v) = cli_field("profile", "kind=users,users=2").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list("constraints", &["kind=max_requests,count=15".into()]).unwrap();
+    fields.insert(k, v);
+
+    let overrides = parse_overrides(&[
+        ("profile.users".into(), "2,4".into()),
+        ("profile.rampup_duration".into(), "1,2".into()),
+    ])
+    .unwrap();
+    let err = BenchmarkScenario::merge_cli(None, fields, overrides).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("warmup/cooldown/rampup/min_prefetch must match"),
+        "unexpected error: {msg}"
+    );
+}
+
+/// Users profile validation: missing/zero users and a negative ramp.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn users_profile_validation_errors() {
+    for (profile_str, expected) in [
+        ("kind=users", "users profile requires users"),
+        ("kind=users,users=0", "users values must be positive"),
+        (
+            "kind=users,users=2,rampup_duration=-1",
+            "users rampup_duration must be >= 0",
+        ),
+    ] {
+        let mut fields = base_fields();
+        let (k, v) = cli_field("profile", profile_str).unwrap();
+        fields.insert(k, v);
+        let (k, v) = cli_field_list("constraints", &["kind=max_requests,count=15".into()]).unwrap();
+        fields.insert(k, v);
+        // Validation runs inside merge_cli (see bare_max_duration_without_override_fails).
+        let err = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expected),
+            "for {profile_str}: unexpected error: {msg}"
+        );
+    }
+}
+
+/// A bare users profile without an override fails validation.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn users_profile_requires_users() {
+    let spec = RunSpec {
+        backend: Some(
+            "kind=openai_http,target=http://localhost:8000,validate_backend=false".into(),
+        ),
+        profile: Some("kind=users".into()),
+        data: vec!["kind=synthetic_text,prompt_tokens=1".into()],
+        constraints: vec!["kind=max_requests,count=15".into()],
+        outputs: vec!["kind=console".into()],
+        ..Default::default()
+    };
+    let err = build_run_scenario(&spec).unwrap_err().to_string();
+    assert!(
+        err.contains("users profile requires users"),
+        "unexpected error: {err}"
+    );
+}
+
+/// The users field accepts scalars, integer-valued floats, lists, and strings.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn users_scalar_and_list_json_accepted() {
+    for (json, expected) in [
+        (r#"{"kind":"users","users":8}"#, vec![8]),
+        (r#"{"kind":"users","users":8.0}"#, vec![8]),
+        (r#"{"kind":"users","users":[2,4]}"#, vec![2, 4]),
+        (r#"{"kind":"users","users":"[8,16]"}"#, vec![8, 16]),
+        (r#"{"kind":"users","users":"8"}"#, vec![8]),
+    ] {
+        let profile: ProfileArgs = serde_json::from_str(json).unwrap();
+        match &profile {
+            ProfileArgs::Users(args) => assert_eq!(args.users, expected, "for {json}"),
+            _ => panic!("expected users for {json}"),
+        }
+    }
+}
+
+/// A stale profile-level think_time key is rejected on the CLI.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn users_profile_rejects_stale_think_time() {
+    let spec = RunSpec {
+        backend: Some(
+            "kind=openai_http,target=http://localhost:8000,validate_backend=false".into(),
+        ),
+        profile: Some("kind=users,users=2,think_time=1".into()),
+        data: vec!["kind=synthetic_text,prompt_tokens=1".into()],
+        constraints: vec!["kind=max_requests,count=15".into()],
+        outputs: vec!["kind=console".into()],
+        ..Default::default()
+    };
+    let err = build_run_scenario(&spec).unwrap_err().to_string();
+    assert!(err.contains("think_time fields were removed"), "{err}");
+}
+
+/// Python profile dumps may carry `prefetch`; reports still load.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn users_profile_tolerates_python_prefetch_field() {
+    let parsed: ProfileArgs = serde_json::from_str(
+        r#"{"kind":"users","users":[2,4],"rampup_duration":1.0,"prefetch":0}"#,
+    )
+    .expect("python users profile should load");
+    match parsed {
+        ProfileArgs::Users(args) => assert_eq!(args.users, vec![2, 4]),
+        _ => panic!("expected users"),
+    }
+}

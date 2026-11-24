@@ -119,3 +119,29 @@ fn html_assets_match_python_when_checkout_present() {
         );
     }
 }
+
+/// Users runs get a users@N label and their configured concurrency.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn users_runs_report_label_and_configured_concurrency() {
+    let report = json!({
+        "metadata": {"guidellm_version": "0.6.0"},
+        "config": {"spec": {"backend": {"target": "http://127.0.0.1:9"}, "profile": {"kind": "users"}}},
+        "benchmarks": [{
+            "strategy": {
+                "type_": "users",
+                "users": 8,
+                "rampup_duration": 5.0,
+            },
+            "metrics": {
+                "requests_per_second": 3.0,
+                "request_totals": {"successful": 2, "incomplete": 0, "errored": 0, "total": 2}
+            },
+            "requests": {"successful": []}
+        }]
+    });
+    let view = build_report_view(&report);
+    assert_eq!(view["runs"][0]["label"], "users@8");
+    assert_eq!(view["runs"][0]["configured_concurrency"], 8);
+}

@@ -6,7 +6,7 @@ use guidellm_config::{
 };
 use guidellm_schemas::{
     ConversationGraphData, ConversationParentRef, ConversationTurnData, GenerationRequest,
-    HistoryContext, RequestSettings, TurnType,
+    HistoryContext, IntegerRangeSampler, RequestSettings, TurnType,
 };
 use guidellm_tokenizer::Tokenizer;
 use std::time::Instant;
@@ -839,7 +839,7 @@ fn specs_to_graph(
     let mut turns = Vec::new();
     let mut requests = Vec::new();
     let mut tool_sampler = cfg.tool_response_tokens.map(|avg| {
-        crate::sampler::IntegerRangeSampler::new(
+        IntegerRangeSampler::new(
             avg,
             cfg.tool_response_tokens_stdev,
             cfg.tool_response_tokens_min,

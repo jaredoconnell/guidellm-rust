@@ -187,3 +187,76 @@ json.dump(report.model_dump(mode="json"), open(sys.argv[2], "w"))
     assert_eq!(loaded.benchmarks[0].type_, "generative_benchmark");
     assert_eq!(loaded.config.spec.seed, 42);
 }
+
+/// JSON then YAML round-trip preserves the users profile and strategy fields.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn json_yaml_roundtrip_preserves_users_profile() {
+    let mut scenario = sample_scenario();
+    scenario.spec.profile = Lenient::known(ProfileArgs::Users(guidellm_config::UsersProfileArgs {
+        users: vec![2, 4, 8],
+        warmup: Default::default(),
+        cooldown: Default::default(),
+        rampup_duration: Some(10.0),
+        min_prefetch: Default::default(),
+    }));
+    let mut report = GenerativeBenchmarksReport::new(scenario);
+    report.benchmarks.push(GenerativeBenchmark {
+        type_: "generative_benchmark".into(),
+        config: BenchmarkConfig {
+            id_: "id".into(),
+            run_id: "abc".into(),
+            run_index: 0,
+            strategy: serde_json::json!({
+                "type_": "users",
+                "users": 8,
+                "rampup_duration": 10.0
+            }),
+            constraints: serde_json::json!({}),
+            sample_size: None,
+            warmup: Default::default(),
+            cooldown: Default::default(),
+            prefer_response_metrics: true,
+            slo: None,
+            confidence: Some(0.95),
+            profile: serde_json::json!({"kind": "users"}),
+            requests: serde_json::json!({"data": []}),
+            backend: serde_json::json!({"kind": "openai_http"}),
+            environment: serde_json::json!({}),
+        },
+        scheduler_state: Default::default(),
+        scheduler_metrics: Default::default(),
+        metrics: Default::default(),
+        requests: Default::default(),
+        start_time: 0.0,
+        end_time: 0.0,
+        duration: 0.0,
+        warmup_duration: 0.0,
+        cooldown_duration: 0.0,
+        warnings: Vec::new(),
+    });
+
+    let dir = std::env::temp_dir().join("guidellm_report_users_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let json_path = dir.join("users.json");
+    report.save_file(&json_path, Some("json")).unwrap();
+
+    let raw =
+        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&json_path).unwrap())
+            .unwrap();
+    let spec_profile = &raw["config"]["spec"]["profile"];
+    assert_eq!(spec_profile["kind"], "users");
+    assert_eq!(spec_profile["users"], serde_json::json!([2, 4, 8]));
+    assert!(spec_profile.get("think_time").is_none());
+
+    let loaded = GenerativeBenchmarksReport::load_file(&json_path, Some("json")).unwrap();
+    let yaml_path = dir.join("users.yaml");
+    loaded.save_file(&yaml_path, Some("yaml")).unwrap();
+    let from_yaml = GenerativeBenchmarksReport::load_file(&yaml_path, Some("yaml")).unwrap();
+    let strategy = &from_yaml.benchmarks[0].config.strategy;
+    assert_eq!(strategy["type_"], "users");
+    assert_eq!(strategy["users"], 8);
+    assert_eq!(strategy["rampup_duration"], 10.0);
+    assert!(strategy.get("think_time").is_none());
+}

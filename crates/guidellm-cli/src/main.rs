@@ -56,7 +56,8 @@ struct RunArgs {
     #[arg(long)]
     tokenizer: Option<String>,
 
-    /// Profile configuration (`kind=synchronous` or `kind=concurrent,...`).
+    /// Profile configuration (`kind=synchronous`, `kind=concurrent,streams=8`,
+    /// `kind=users,users=10`, ...).
     #[arg(long)]
     profile: Option<String>,
 
@@ -100,7 +101,9 @@ struct RunArgs {
     #[arg(long = "output")]
     outputs: Vec<String>,
 
-    /// Per-strategy overrides: `--override KEY VALUES` (repeatable).
+    /// Per-strategy overrides: `--override KEY VALUES` (repeatable), e.g.
+    /// `--override profile.streams 1,5,25`, `profile.rate 10,20`, or
+    /// `profile.users 10,20,30`.
     #[arg(long = "override", num_args = 2, value_names = ["KEY", "VALUES"])]
     overrides: Vec<String>,
 

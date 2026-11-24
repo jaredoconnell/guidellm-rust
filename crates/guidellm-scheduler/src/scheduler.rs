@@ -18,11 +18,32 @@ use crate::constraints::{
 };
 use crate::dag::DAGExecutionState;
 
+/// Max in-flight conversation graphs for profiles without a session cap.
+///
+/// Purely an admission/memory bound: measured request concurrency comes from
+/// the per-node request semaphore and is never capped by this value unless the
+/// strategy's own request limit is larger.
+const GRAPH_ADMISSION_PERMITS: usize = 4096;
+
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// One ramp position per conversation: its first root in graph order.
+///
+/// Python uses the node's topological index (`preceding_nodes == 0`). A graph
+/// is admitted as one session here, so choosing one root gives the same
+/// one-position-per-session behavior, including for branched graphs.
+fn ramp_root(graph: &ConversationGraph) -> Option<String> {
+    graph
+        .nodes
+        .keys()
+        .find(|id| !graph.edges.iter().any(|edge| &edge.target_node_id == *id))
+        .or_else(|| graph.nodes.keys().next())
+        .cloned()
 }
 
 /// Why a strategy run ended (drives multi-stream escalation stop).
@@ -98,11 +119,67 @@ pub fn constant_offset(index: u64, rate: f64, rampup: f64) -> f64 {
 }
 
 /// Stagger for the first wave of a closed-loop strategy. Later indexes return None.
-pub fn closed_loop_ramp(index: u64, permits: u64, rampup: f64) -> Option<f64> {
-    if rampup > 0.0 && permits > 0 && index < permits {
+///
+/// `Requests` keeps Python's `ConcurrentStrategy` boundary (`1-based index <
+/// permits`). `Sessions` uses Python's `UsersStrategy` boundary (`1-based index
+/// <= permits`), so the last of the first `permits` sessions gets the full ramp.
+pub fn closed_loop_ramp(index: u64, permits: u64, rampup: f64, scope: RampScope) -> Option<f64> {
+    let in_window = match scope {
+        RampScope::Requests => index < permits,
+        RampScope::Sessions => index <= permits,
+    };
+    if rampup > 0.0 && permits > 0 && in_window {
         Some(rampup * (index as f64 / permits as f64))
     } else {
         None
+    }
+}
+
+/// Which counter controls closed-loop ramp positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RampScope {
+    /// One position per request (Python `ConcurrentStrategy`: 1-based `k < streams`).
+    #[default]
+    Requests,
+    /// One position per session (Python `UsersStrategy`: 1-based `k <= users`).
+    Sessions,
+}
+
+/// Closed-loop start target for one conversation graph.
+///
+/// `Uniform` gives every node the same target. `Root` delays only the graph's
+/// designated ramp root; sibling roots and follow-up turns use `base`, which
+/// is normally the benchmark start and therefore already in the past.
+#[derive(Debug, Clone, Copy)]
+pub enum GraphStart {
+    Uniform(f64),
+    Root { base: f64, root: f64 },
+}
+
+impl GraphStart {
+    /// Target for one node. `is_ramp_root` is only meaningful for `Root`.
+    pub fn node_target(self, is_ramp_root: bool) -> f64 {
+        match self {
+            Self::Uniform(target) => target,
+            Self::Root { base, root } => {
+                if is_ramp_root {
+                    root
+                } else {
+                    base
+                }
+            }
+        }
+    }
+
+    /// Target the dispatch loop should wait for before spawning, if any.
+    ///
+    /// `Root` returns `None` so the graph task itself sleeps; that lets a
+    /// session slot admit the next conversation immediately when one finishes.
+    fn dispatch_target(self) -> Option<f64> {
+        match self {
+            Self::Uniform(target) => Some(target),
+            Self::Root { .. } => None,
+        }
     }
 }
 
@@ -116,6 +193,10 @@ pub struct StrategyConfig {
     pub warmup: guidellm_config::TransientPhaseConfig,
     pub cooldown: guidellm_config::TransientPhaseConfig,
     pub arrival: ArrivalPlan,
+    /// Maximum active conversation sessions; `Some(users)` for the users profile.
+    pub session_limit: Option<u64>,
+    /// How the closed-loop ramp counter is consumed.
+    pub ramp_scope: RampScope,
 }
 
 impl StrategyConfig {
@@ -123,7 +204,7 @@ impl StrategyConfig {
     /// arrival plan (closed-loop permits, open-loop rate, or trace replay).
     pub fn from_profile(profile: &ProfileArgs, index: usize, seed: u64) -> Self {
         let rampup = profile.rampup_duration();
-        let (kind, streams, arrival) = match profile {
+        let (kind, streams, arrival, session_limit, ramp_scope) = match profile {
             ProfileArgs::Synchronous { .. } => (
                 "synchronous".to_string(),
                 1,
@@ -131,6 +212,8 @@ impl StrategyConfig {
                     permits: Some(1),
                     rampup_duration: rampup,
                 },
+                None,
+                RampScope::Requests,
             ),
             ProfileArgs::Concurrent { streams, .. } | ProfileArgs::Knee { streams, .. } => {
                 let n = streams[index.min(streams.len() - 1)];
@@ -141,6 +224,23 @@ impl StrategyConfig {
                         permits: Some(n),
                         rampup_duration: rampup,
                     },
+                    None,
+                    RampScope::Requests,
+                )
+            }
+            ProfileArgs::Users(args) => {
+                // `users` is validated non-empty; index past the end (adaptive
+                // callers) reuses the last entry rather than panicking.
+                let n = args.users.get(index).copied().unwrap_or(1);
+                (
+                    "users".to_string(),
+                    n,
+                    ArrivalPlan::ClosedLoop {
+                        permits: Some(n),
+                        rampup_duration: rampup,
+                    },
+                    Some(n),
+                    RampScope::Sessions,
                 )
             }
             ProfileArgs::Throughput {
@@ -152,6 +252,8 @@ impl StrategyConfig {
                     permits: *max_concurrency,
                     rampup_duration: rampup,
                 },
+                None,
+                RampScope::Requests,
             ),
             ProfileArgs::Constant(args) => {
                 let rate = args.rate[index.min(args.rate.len() - 1)];
@@ -165,6 +267,8 @@ impl StrategyConfig {
                         rampup_duration: rampup,
                         seed,
                     },
+                    None,
+                    RampScope::Requests,
                 )
             }
             ProfileArgs::Poisson(args) => {
@@ -179,6 +283,8 @@ impl StrategyConfig {
                         rampup_duration: 0.0,
                         seed,
                     },
+                    None,
+                    RampScope::Requests,
                 )
             }
             ProfileArgs::Sweep { .. } | ProfileArgs::Goodput { .. } => (
@@ -188,6 +294,8 @@ impl StrategyConfig {
                     permits: Some(1),
                     rampup_duration: rampup,
                 },
+                None,
+                RampScope::Requests,
             ),
             ProfileArgs::Replay {
                 time_scale,
@@ -200,6 +308,8 @@ impl StrategyConfig {
                     time_scale: *time_scale,
                     schedule_turn: *schedule_turn,
                 },
+                None,
+                RampScope::Requests,
             ),
         };
         Self {
@@ -209,6 +319,8 @@ impl StrategyConfig {
             warmup: profile.warmup(),
             cooldown: profile.cooldown(),
             arrival,
+            session_limit,
+            ramp_scope,
         }
     }
 
@@ -254,6 +366,9 @@ impl StrategyConfig {
             ArrivalPlan::ClosedLoop {
                 permits: Some(n), ..
             } if self.kind == "concurrent" => format!("concurrent@{n}"),
+            ArrivalPlan::ClosedLoop {
+                permits: Some(n), ..
+            } if self.kind == "users" => format!("users@{n}"),
             ArrivalPlan::Scheduled {
                 time_scale,
                 schedule_turn,
@@ -279,6 +394,8 @@ pub struct Scheduler {
     backend: Arc<dyn Backend>,
     constraints: Arc<CompositeConstraint>,
     arrival: ArrivalPlan,
+    session_limit: Option<u64>,
+    ramp_scope: RampScope,
     cancel: CancellationToken,
     generation_delays: Arc<Mutex<Vec<f64>>>,
     /// Unix time when the scheduler stopped taking new conversations.
@@ -302,6 +419,8 @@ impl Scheduler {
             backend,
             constraints,
             arrival: strategy.arrival,
+            session_limit: strategy.session_limit,
+            ramp_scope: strategy.ramp_scope,
             cancel: parent_cancel,
             generation_delays: Arc::new(Mutex::new(Vec::new())),
             end_queuing_time: Mutex::new(None),
@@ -336,17 +455,19 @@ impl Scheduler {
         let stop_all = Arc::new(AtomicBool::new(false));
         let processing_requests = Arc::new(AtomicU64::new(0));
         let strategy_start = Instant::now();
-        let permits = self.arrival.permits();
-        let semaphore = Arc::new(Semaphore::new(permits));
+        let request_permits = self.arrival.permits();
+        // Per-request concurrency cap for every profile.
+        let request_sem = Arc::new(Semaphore::new(request_permits));
+        // One graph permit per active session for users; for other profiles a
+        // generous admission bound so graph tasks/memory stay finite without
+        // capping measured request concurrency.
+        let graph_sem = Arc::new(Semaphore::new(match self.session_limit {
+            Some(limit) => usize::try_from(limit)
+                .unwrap_or(Semaphore::MAX_PERMITS)
+                .clamp(1, Semaphore::MAX_PERMITS),
+            None => request_permits.max(GRAPH_ADMISSION_PERMITS),
+        }));
         let request_index = Arc::new(AtomicU64::new(0));
-        let poisson = Arc::new(Mutex::new(PoissonClock::new(match self.arrival {
-            ArrivalPlan::OpenLoop {
-                poisson: true,
-                seed,
-                ..
-            } => seed,
-            _ => 0,
-        })));
         let completions: Arc<Mutex<HashMap<(String, String), TraceCompletion>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let bench_start = now();
@@ -397,6 +518,20 @@ impl Scheduler {
                 break;
             }
 
+            // Reserve a graph slot before pulling. For users this is the
+            // session cap (so a capped run never consumes a graph it cannot
+            // start); for other profiles it is an admission/memory bound.
+            let graph_permit = tokio::select! {
+                p = graph_sem.clone().acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+                _ = self.cancel.cancelled() => break,
+            };
+            if stop_queuing.load(Ordering::SeqCst) || stop_all.load(Ordering::SeqCst) {
+                break;
+            }
+
             let gen_started = Instant::now();
             let graph = {
                 let mut guard = next_graph.lock();
@@ -414,38 +549,42 @@ impl Scheduler {
             // Replay does not sleep here. A later root in file order must not
             // block a following conversation that is already due. Each node
             // waits for its own send time inside the graph task.
-            let scheduled = matches!(self.arrival, ArrivalPlan::Scheduled { .. });
-            let planned = if scheduled {
-                now()
-            } else {
-                match self.arrival {
-                    ArrivalPlan::OpenLoop { .. } => now(),
-                    _ => {
-                        let index = request_index.fetch_add(1, Ordering::SeqCst) + 1;
-                        planned_start(self.arrival, bench_start, index, &poisson)
+            let graph_start = match self.arrival {
+                ArrivalPlan::ClosedLoop {
+                    permits,
+                    rampup_duration,
+                } => {
+                    let index = request_index.fetch_add(1, Ordering::SeqCst) + 1;
+                    let offset = permits
+                        .and_then(|n| closed_loop_ramp(index, n, rampup_duration, self.ramp_scope));
+                    match self.ramp_scope {
+                        // Users: only the session's designated root is ramped;
+                        // every other node targets the benchmark start.
+                        RampScope::Sessions => GraphStart::Root {
+                            base: bench_start,
+                            root: bench_start + offset.unwrap_or(0.0),
+                        },
+                        RampScope::Requests => {
+                            GraphStart::Uniform(offset.map(|o| bench_start + o).unwrap_or_else(now))
+                        }
                     }
                 }
+                ArrivalPlan::OpenLoop { .. } | ArrivalPlan::Scheduled { .. } => {
+                    GraphStart::Uniform(now())
+                }
             };
-            let wait = planned - now();
-            if wait > 0.0 {
-                tokio::select! {
-                    _ = self.cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+            if let Some(target) = graph_start.dispatch_target() {
+                let wait = target - now();
+                if wait > 0.0 {
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                    }
                 }
             }
             if stop_queuing.load(Ordering::SeqCst) || stop_all.load(Ordering::SeqCst) {
                 break;
             }
-
-            let permit = tokio::select! {
-                p = semaphore.clone().acquire_owned() => {
-                    match p {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    }
-                }
-                _ = self.cancel.cancelled() => break,
-            };
 
             let backend = Arc::clone(&self.backend);
             let constraints = Arc::clone(&self.constraints);
@@ -454,12 +593,15 @@ impl Scheduler {
             let stop_queuing_c = Arc::clone(&stop_queuing);
             let cancel = self.cancel.child_token();
             let processing = Arc::clone(&processing_requests);
+            let request_sem_task = Arc::clone(&request_sem);
             let arrival = self.arrival;
             let completions = Arc::clone(&completions);
             let open_clock = open_clock.clone();
 
             join_set.spawn(async move {
-                let _permit = permit;
+                // users: session slot; other profiles: graph admission slot.
+                // Both are held until the whole conversation finishes.
+                let _graph_permit = graph_permit;
                 execute_graph(
                     backend,
                     graph,
@@ -471,8 +613,9 @@ impl Scheduler {
                     processing,
                     strategy_start,
                     arrival,
+                    request_sem_task,
+                    graph_start,
                     bench_start,
-                    planned,
                     completions,
                     open_clock,
                 )
@@ -483,7 +626,7 @@ impl Scheduler {
                 break;
             }
             // Let a root that is already due send before the next graph is cloned.
-            if scheduled {
+            if matches!(self.arrival, ArrivalPlan::Scheduled { .. }) {
                 tokio::task::yield_now().await;
             }
         }
@@ -546,14 +689,14 @@ async fn execute_graph(
     processing_requests: Arc<AtomicU64>,
     strategy_start: Instant,
     arrival: ArrivalPlan,
+    request_sem: Arc<Semaphore>,
+    graph_start: GraphStart,
     bench_start: f64,
-    planned_start: f64,
     completions: Arc<Mutex<HashMap<(String, String), TraceCompletion>>>,
     open_clock: Option<Arc<OpenLoopClock>>,
 ) {
+    let ramp_root = ramp_root(&graph);
     let state = Arc::new(Mutex::new(DAGExecutionState::new(graph)));
-    // Local concurrency for independent branches within one graph.
-    let branch_sem = Arc::new(Semaphore::new(64));
     let mut tasks = tokio::task::JoinSet::new();
 
     loop {
@@ -590,6 +733,31 @@ async fn execute_graph(
             }
         }
 
+        // Reserve a request slot only once this node is actually ready, so a
+        // think-time gate never strands a slot that another graph could use.
+        let request_permit = tokio::select! {
+            p = request_sem.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => {
+                    state.lock().abort();
+                    break;
+                }
+            },
+            _ = cancel.cancelled() => {
+                state.lock().abort();
+                break;
+            }
+        };
+        if stop_all.load(Ordering::SeqCst) || cancel.is_cancelled() {
+            state.lock().abort();
+            break;
+        }
+        // Queuing stopped while we waited for a slot: go back to the top,
+        // which drains in-flight node tasks instead of cancelling them.
+        if stop_queuing.load(Ordering::SeqCst) {
+            continue;
+        }
+
         // Include this request in the concurrent count before constraint hooks.
         let concurrent = processing_requests.fetch_add(1, Ordering::SeqCst) + 1;
         let ctx = ConstraintStartCtx {
@@ -619,12 +787,6 @@ async fn execute_graph(
             }
         }
 
-        // `branch_sem` is never closed, so acquiring a permit cannot fail.
-        let permit = branch_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("branch_sem is never closed");
         let backend = Arc::clone(&backend);
         let state_c = Arc::clone(&state);
         let results_tx = results_tx.clone();
@@ -637,9 +799,12 @@ async fn execute_graph(
         // Take the open-loop slot when the node is claimed, not when the
         // graph was admitted, so later turns cannot share the first request's time.
         let open_target = open_clock.as_ref().map(|clock| clock.next_target());
+        // Users ramps only the first topological root of the conversation;
+        // sibling roots and follow-up turns target the benchmark start.
+        let node_target = graph_start.node_target(ramp_root.as_deref() == Some(node_id.as_str()));
 
         tasks.spawn(async move {
-            let _permit = permit;
+            let _permit = request_permit;
             let (request, history, mut info) = {
                 let guard = state_c.lock();
                 // `claim_node` just confirmed `node_id` is in the graph, and
@@ -679,7 +844,7 @@ async fn execute_graph(
             } else if matches!(arrival, ArrivalPlan::Scheduled { .. }) {
                 scheduled_target(&arrival, bench_start, &info, &completions_c)
             } else {
-                planned_start
+                node_target
             };
             info.timings.targeted_start = Some(target);
             let wait = target - now();
@@ -872,42 +1037,6 @@ impl OpenLoopClock {
             } => self.poisson.lock().next_arrival(self.bench_start, rate),
             _ => now(),
         }
-    }
-}
-
-/// Target absolute start time for the `index`-th new conversation (per the
-/// strategy's arrival plan); scheduled-replay graphs resolve per-node instead
-/// (see [`scheduled_target`]), so this just returns `now()` for them.
-fn planned_start(
-    arrival: ArrivalPlan,
-    bench_start: f64,
-    index: u64,
-    poisson: &Mutex<PoissonClock>,
-) -> f64 {
-    match arrival {
-        ArrivalPlan::ClosedLoop {
-            permits,
-            rampup_duration,
-        } => {
-            if let Some(n) = permits {
-                if let Some(offset) = closed_loop_ramp(index, n, rampup_duration) {
-                    return bench_start + offset;
-                }
-            }
-            now()
-        }
-        ArrivalPlan::OpenLoop {
-            rate,
-            poisson: false,
-            rampup_duration,
-            ..
-        } => bench_start + constant_offset(index, rate, rampup_duration),
-        ArrivalPlan::OpenLoop {
-            rate,
-            poisson: true,
-            ..
-        } => poisson.lock().next_arrival(bench_start, rate),
-        ArrivalPlan::Scheduled { .. } => now(),
     }
 }
 

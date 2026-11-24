@@ -148,6 +148,21 @@ pub fn resolve_to_single_benchmark(
                 // rate lists extend like concurrent streams
                 a.rate.extend(b.rate.iter().copied());
             }
+            (ProfileArgs::Users(a), ProfileArgs::Users(b)) => {
+                if a.warmup != b.warmup
+                    || a.cooldown != b.cooldown
+                    || a.rampup_duration != b.rampup_duration
+                    || a.min_prefetch != b.min_prefetch
+                {
+                    return Err(OverrideError::Message(
+                        "profile warmup/cooldown/rampup/min_prefetch must match \
+                         across overrides"
+                            .into(),
+                    ));
+                }
+                // users lists extend like concurrent streams
+                a.users.extend(b.users.iter().copied());
+            }
             _ => {
                 return Err(OverrideError::Message(
                     "profile kind must match across overrides".into(),

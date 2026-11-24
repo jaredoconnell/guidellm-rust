@@ -291,43 +291,20 @@ fn render_flat_console(out: &mut impl Write, benches: &[FlatBench], color: bool)
 
 /// Format a strategy label like `concurrent@8` from a legacy-shaped bench.
 fn strategy_label(bench: &FlatBench) -> String {
-    let kind = bench
-        .strategy
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    match bench.strategy.get("streams").and_then(|v| v.as_u64()) {
-        Some(streams) if kind == "concurrent" => format!("concurrent@{streams}"),
-        Some(1) if kind == "synchronous" => "synchronous".into(),
-        Some(streams) => format!("{kind}@{streams}"),
-        None => kind.to_string(),
-    }
+    crate::strategy_label_from_strategy(&bench.strategy)
 }
 
 /// Same label format as [`strategy_label`], but reading from either the
 /// current (`/strategy`) or legacy (`/config/strategy`, `type_`) JSON shape.
 fn strategy_from_value(b: &Value) -> String {
-    if let Some(kind) = b
-        .pointer("/strategy/kind")
-        .and_then(|v| v.as_str())
-        .or_else(|| b.pointer("/config/strategy/type_").and_then(|v| v.as_str()))
-        .or_else(|| b.get("type_").and_then(|v| v.as_str()))
-    {
-        let streams = b
-            .pointer("/strategy/streams")
-            .and_then(|v| v.as_u64())
-            .or_else(|| {
-                b.pointer("/config/strategy/streams")
-                    .and_then(|v| v.as_u64())
-            });
-        return match (kind, streams) {
-            ("concurrent", Some(n)) => format!("concurrent@{n}"),
-            ("synchronous", _) => "synchronous".into(),
-            (k, Some(n)) => format!("{k}@{n}"),
-            (k, None) => k.to_string(),
-        };
+    let strategy = b
+        .pointer("/strategy")
+        .or_else(|| b.pointer("/config/strategy"))
+        .or_else(|| b.get("type_").map(|_| b));
+    match strategy {
+        Some(strategy) => crate::strategy_label_from_strategy(strategy),
+        None => "unknown".into(),
     }
-    "unknown".into()
 }
 
 fn fmt_num(v: Option<f64>, precision: usize) -> String {

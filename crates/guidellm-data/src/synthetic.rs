@@ -15,7 +15,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::filler::{open_filler, FakerBudget, Filler};
-use crate::sampler::{sample_optional_delay, IntegerRangeSampler};
+use crate::{sample_optional_delay, IntegerRangeSampler};
 
 #[derive(Debug, Error)]
 pub enum DataError {

@@ -6,6 +6,7 @@ mod python_metrics;
 mod request;
 mod request_stats;
 mod response;
+mod sampler;
 mod window;
 
 pub use conversation::*;
@@ -19,6 +20,7 @@ pub use python_metrics::{
 pub use request::*;
 pub use request_stats::{BenchmarkRequests, GenerativeRequestStats};
 pub use response::*;
+pub use sampler::{sample_optional_delay, FloatRangeSampler, IntegerRangeSampler};
 pub use window::{
     event_overlaps, resolve_measurement_window, MeasurementWindow, RequestSpan,
     TransientPhaseConfig, TransientPhaseMode,

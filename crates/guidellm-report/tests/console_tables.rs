@@ -177,3 +177,24 @@ fn report_has_request_buckets(value: &serde_json::Value) -> bool {
         && req.get("errored").is_some()
         && req.get("incomplete").is_some()
 }
+
+/// Console tables label a users strategy as users@N, reading /strategy/users.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn console_labels_users_strategy() {
+    let mut report = sample_report();
+    report.benchmarks[0].config.strategy = serde_json::json!({
+        "type_": "users",
+        "users": 8,
+        "rampup_duration": 5.0,
+    });
+    let mut buf = Vec::new();
+    print_console_report_to(&mut buf, &report).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(
+        text.contains("users@8"),
+        "no users@8 label in console output"
+    );
+    assert!(!text.contains("concurrent@1"));
+}

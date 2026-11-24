@@ -499,13 +499,12 @@ fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, Re
             "",
             json_string(config.get("id_")),
         );
-        add(
-            &mut cols,
-            "Benchmark",
-            "Strategy",
-            "",
-            json_string(config.pointer("/strategy/type_")),
-        );
+        // Python CSV writes `str(strategy)` (e.g. `concurrent@8`), not just the type.
+        let strategy_label = config
+            .get("strategy")
+            .map(strategy_label_from_strategy)
+            .unwrap_or_else(|| "unknown".into());
+        add(&mut cols, "Benchmark", "Strategy", "", strategy_label);
         let metrics = bench.get("metrics");
         for status in ["successful", "incomplete", "errored", "total"] {
             add(
@@ -619,6 +618,47 @@ fn json_string(value: Option<&serde_json::Value>) -> String {
         None | Some(serde_json::Value::Null) => String::new(),
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
+    }
+}
+
+/// Full strategy label (`concurrent@8`, `users@8`, `constant@2.00`) from a
+/// strategy JSON object, matching Python `str(strategy)`. Shared by the
+/// console tables and the CSV export.
+pub(crate) fn strategy_label_from_strategy(strategy: &serde_json::Value) -> String {
+    let kind = strategy
+        .get("type_")
+        .or_else(|| strategy.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let rate = strategy.get("rate").and_then(serde_json::Value::as_f64);
+    match kind {
+        "synchronous" => "synchronous".into(),
+        "throughput" => match strategy
+            .get("max_concurrency")
+            .and_then(serde_json::Value::as_u64)
+        {
+            Some(n) => format!("throughput@{n}"),
+            None => "throughput@unlimited".into(),
+        },
+        "constant" => format!("constant@{:.2}", rate.unwrap_or(0.0)),
+        "poisson" => format!("poisson@{:.2}", rate.unwrap_or(0.0)),
+        "replay" => format!(
+            "replay@{:.2}",
+            strategy
+                .get("time_scale")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0)
+        ),
+        _ => {
+            let count = strategy
+                .get("users")
+                .or_else(|| strategy.get("streams"))
+                .and_then(serde_json::Value::as_u64);
+            match count {
+                Some(n) => format!("{kind}@{n}"),
+                None => kind.to_string(),
+            }
+        }
     }
 }
 
@@ -744,5 +784,55 @@ impl ExportReport {
                 Ok(written)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::write_csv_file;
+    use serde_json::json;
+    use std::path::Path;
+
+    /// The CSV Strategy column carries full labels (concurrent@N, users@N).
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn csv_strategy_column_uses_full_labels() {
+        let report = json!({
+            "benchmarks": [
+                {
+                    "type_": "generative_benchmark",
+                    "config": {
+                        "run_id": "r1",
+                        "run_index": 0,
+                        "id_": "b1",
+                        "strategy": {"type_": "concurrent", "streams": 4, "rampup_duration": 0.0}
+                    }
+                },
+                {
+                    "type_": "generative_benchmark",
+                    "config": {
+                        "run_id": "r2",
+                        "run_index": 1,
+                        "id_": "b2",
+                        "strategy": {
+                            "type_": "users",
+                            "users": 8,
+                            "rampup_duration": 5.0,
+                        }
+                    }
+                }
+            ]
+        });
+        let dir = std::env::temp_dir().join("guidellm_report_csv_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("strategies.csv");
+        write_csv_file(&report, Path::new(path.to_str().unwrap())).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("concurrent@4"),
+            "missing concurrent@4 in {text}"
+        );
+        assert!(text.contains("users@8"), "missing users@8 in {text}");
     }
 }

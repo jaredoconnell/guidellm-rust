@@ -435,6 +435,7 @@ fn strategy_display(strategy: &Value) -> (String, String, Value, Value) {
         .unwrap_or("strategy")
         .to_string();
     let streams = strategy.get("streams").and_then(json_f64);
+    let users = strategy.get("users").and_then(json_f64);
     let rate = strategy.get("rate").and_then(json_f64);
     let max_concurrency = strategy
         .get("max_concurrency")
@@ -444,6 +445,7 @@ fn strategy_display(strategy: &Value) -> (String, String, Value, Value) {
     let label = match name.as_str() {
         "synchronous" => "synchronous".into(),
         "concurrent" => format!("concurrent@{}", streams.unwrap_or(0.0) as i64),
+        "users" => format!("users@{}", users.unwrap_or(0.0) as i64),
         "throughput" => match max_concurrency {
             Some(n) => format!("throughput@{}", n as i64),
             None => "throughput@unlimited".into(),
@@ -456,6 +458,7 @@ fn strategy_display(strategy: &Value) -> (String, String, Value, Value) {
     let configured_concurrency = match name.as_str() {
         "synchronous" => json!(1),
         "concurrent" => streams.map(|n| json!(n as i64)).unwrap_or(Value::Null),
+        "users" => users.map(|n| json!(n as i64)).unwrap_or(Value::Null),
         "throughput" | "constant" | "poisson" => max_concurrency
             .map(|n| json!(n as i64))
             .unwrap_or(Value::Null),

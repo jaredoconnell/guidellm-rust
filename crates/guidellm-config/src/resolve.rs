@@ -141,6 +141,26 @@ pub struct RunSpec {
     pub overrides: Vec<(String, String)>,
 }
 
+/// Reject profile-level think-time keys removed when users moved to dataset
+/// `requeue_delay`. Configs and saved reports stay permissive so Python files
+/// (which may carry `prefetch`) still load.
+fn reject_removed_profile_fields(value: &Value) -> Result<(), ScenarioError> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    if object
+        .keys()
+        .any(|key| key == "think_time" || key.starts_with("think_time_"))
+    {
+        return Err(ScenarioError::Parse(
+            "Invalid value for '--profile': think_time fields were removed; \
+             think time comes from the dataset (synthetic_text delay* options)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve CLI fragments into one validated scenario.
 pub fn build_run_scenario(spec: &RunSpec) -> Result<BenchmarkScenario, ScenarioError> {
     let mut fields = Map::new();
@@ -152,6 +172,7 @@ pub fn build_run_scenario(spec: &RunSpec) -> Result<BenchmarkScenario, ScenarioE
     }
     if let Some(raw) = &spec.profile {
         let (k, mut v) = cli_field("profile", raw)?;
+        reject_removed_profile_fields(&v)?;
         accept_kind::<ProfileArgs>("--profile", &v)?;
         if let Some(obj) = v.as_object_mut() {
             if let Some(streams) = obj.get("streams").cloned() {

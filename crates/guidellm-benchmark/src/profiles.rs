@@ -1,7 +1,7 @@
 //! Profile strategy sequences: static lists, sweep, goodput search, and knee.
 
 use guidellm_config::{ProfileArgs, SweepStrategyType};
-use guidellm_scheduler::{ArrivalPlan, StrategyConfig, StrategyStopReason};
+use guidellm_scheduler::{ArrivalPlan, RampScope, StrategyConfig, StrategyStopReason};
 use guidellm_schemas::GenerativeMetrics;
 use serde_json::{json, Value};
 
@@ -227,6 +227,8 @@ fn concurrent_strategy(
         strategy_index: index,
         warmup: profile.warmup(),
         cooldown: profile.cooldown(),
+        session_limit: None,
+        ramp_scope: RampScope::Requests,
         arrival: ArrivalPlan::ClosedLoop {
             permits: Some(streams),
             rampup_duration: rampup,
@@ -259,6 +261,8 @@ fn sweep_next(
             strategy_index: index,
             warmup: profile.warmup(),
             cooldown: profile.cooldown(),
+            session_limit: None,
+            ramp_scope: RampScope::Requests,
             arrival: ArrivalPlan::ClosedLoop {
                 permits: Some(1),
                 rampup_duration: rampup,
@@ -270,6 +274,8 @@ fn sweep_next(
             strategy_index: index,
             warmup: profile.warmup(),
             cooldown: profile.cooldown(),
+            session_limit: None,
+            ramp_scope: RampScope::Requests,
             arrival: ArrivalPlan::ClosedLoop {
                 permits: *max_concurrency,
                 rampup_duration: rampup,
@@ -284,6 +290,8 @@ fn sweep_next(
                 strategy_index: index,
                 warmup: profile.warmup(),
                 cooldown: profile.cooldown(),
+                session_limit: None,
+                ramp_scope: RampScope::Requests,
                 arrival: ArrivalPlan::OpenLoop {
                     rate,
                     poisson,
@@ -587,5 +595,25 @@ mod tests {
         assert_eq!(next, Some(12));
         next = advance_goodput(Some(8), Some(9), 1024, 0.1);
         assert!(next.is_none());
+    }
+
+    /// The users profile fans out one users@N strategy per configured count.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn users_sweep_yields_one_strategy_per_count() {
+        let profile = ProfileArgs::Users(guidellm_config::UsersProfileArgs {
+            users: vec![2, 4, 8],
+            warmup: Default::default(),
+            cooldown: Default::default(),
+            rampup_duration: None,
+            min_prefetch: Default::default(),
+        });
+        let mut driver = ProfileDriver::new(&profile, 42);
+        let mut labels = Vec::new();
+        while let Some(strategy) = driver.next_strategy(labels.len()) {
+            labels.push(strategy.label());
+        }
+        assert_eq!(labels, vec!["users@2", "users@4", "users@8"]);
     }
 }

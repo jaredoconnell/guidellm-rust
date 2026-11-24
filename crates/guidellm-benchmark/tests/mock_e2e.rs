@@ -11,7 +11,9 @@ use guidellm_benchmark::{benchmark_with_deps, BenchmarkDeps, ConsoleOptions};
 use guidellm_config::{build_run_scenario, BackendArgs, RunSpec};
 use guidellm_mock_server::{serve_listener, MockServerConfig};
 use guidellm_report::GenerativeBenchmarksReport;
+use guidellm_schemas::GenerativeRequestStats;
 use guidellm_tokenizer::{Tokenizer, TokenizerError};
+use std::collections::HashMap;
 use tokio::net::TcpListener;
 
 struct WordTokenizer;
@@ -88,12 +90,29 @@ async fn run(
     constraints: Vec<String>,
     overrides: Vec<(String, String)>,
 ) -> GenerativeBenchmarksReport {
+    run_with_data(
+        base,
+        profile,
+        "kind=synthetic_text,prompt_tokens=8,output_tokens=4",
+        constraints,
+        overrides,
+    )
+    .await
+}
+
+async fn run_with_data(
+    base: &str,
+    profile: &str,
+    data: &str,
+    constraints: Vec<String>,
+    overrides: Vec<(String, String)>,
+) -> GenerativeBenchmarksReport {
     let scenario = build_run_scenario(&RunSpec {
         backend: Some(format!(
             "kind=openai_http,target={base},model=mock,validate_backend=false"
         )),
         profile: Some(profile.into()),
-        data: vec!["kind=synthetic_text,prompt_tokens=8,output_tokens=4".into()],
+        data: vec![data.into()],
         constraints,
         outputs: vec!["kind=console".into()],
         overrides,
@@ -225,4 +244,99 @@ async fn max_error_rate_stops_on_injected_failures() {
     assert_eq!(bench.requests.successful.len(), 2);
     assert_eq!(bench.requests.errored.len(), 2);
     assert!(bench.requests.incomplete.is_empty());
+}
+
+/// Users profile: the dataset delay gaps the second turn of each conversation.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn users_profile_applies_dataset_delay_between_turns() {
+    let base = spawn_server(fast_config(None)).await;
+    let report = run_with_data(
+        &base,
+        "kind=users,users=2",
+        "kind=synthetic_text,prompt_tokens=4,output_tokens=2,turns=2,delay=0.2",
+        vec!["kind=max_requests,count=6".into()],
+        Vec::new(),
+    )
+    .await;
+
+    assert_eq!(report.benchmarks.len(), 1);
+    let bench = &report.benchmarks[0];
+    assert_eq!(bench.requests.successful.len(), 6);
+    assert!(bench.requests.errored.is_empty());
+
+    // Group successful samples by conversation; each has a 2-turn chain whose
+    // second turn must wait out the 0.2s think time after the first response.
+    let mut by_conversation: HashMap<String, Vec<&GenerativeRequestStats>> = HashMap::new();
+    for sample in &bench.requests.successful {
+        let key = sample
+            .info
+            .conversation_id
+            .clone()
+            .unwrap_or_else(|| sample.request_id.clone());
+        by_conversation.entry(key).or_default().push(sample);
+    }
+    assert!(
+        by_conversation.len() >= 2,
+        "expected multiple conversations"
+    );
+    // The max_requests cap can truncate the sessions that were in flight when
+    // it fired, so only complete two-turn conversations carry the gap check.
+    let mut complete = 0;
+    for samples in by_conversation.values() {
+        assert!(
+            samples.len() <= 2,
+            "expected at most two turns per conversation, got {}",
+            samples.len()
+        );
+        if samples.len() < 2 {
+            continue;
+        }
+        complete += 1;
+        let first_end = samples[0].info.timings.request_end;
+        let second_start = samples[1].info.timings.resolve_start;
+        let (first_end, second_start) = match (first_end, second_start) {
+            (Some(a), Some(b)) => (a, b),
+            _ => panic!("expected request_end and resolve_start timings"),
+        };
+        let gap = second_start - first_end;
+        assert!(
+            gap >= 0.18,
+            "inter-turn gap {gap} is below the 0.2s dataset delay"
+        );
+    }
+    assert!(
+        complete >= 2,
+        "expected at least two complete conversations"
+    );
+
+    // The strategy JSON carries the users count/ramp and no think-time fields.
+    let value = serde_json::to_value(&report).unwrap();
+    let strategy = &value["benchmarks"][0]["config"]["strategy"];
+    assert_eq!(strategy["type_"], "users");
+    assert_eq!(strategy["users"], 2);
+    assert!(strategy.get("think_time").is_none());
+    assert!(strategy.get("streams").is_none());
+}
+
+/// Users profile with single-turn data behaves like concurrent.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn users_profile_single_turn_data() {
+    let base = spawn_server(fast_config(None)).await;
+    let report = run_with_data(
+        &base,
+        "kind=users,users=2",
+        "kind=synthetic_text,prompt_tokens=4,output_tokens=2",
+        vec!["kind=max_requests,count=4".into()],
+        Vec::new(),
+    )
+    .await;
+
+    assert_eq!(report.benchmarks.len(), 1);
+    let bench = &report.benchmarks[0];
+    assert_eq!(bench.requests.successful.len(), 4);
+    assert!(bench.requests.errored.is_empty());
 }
