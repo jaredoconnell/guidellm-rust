@@ -10,7 +10,7 @@ Prototype focused on:
 
 - `guidellm run` / `guidellm export`
 - Backends: `openai_http` (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/pooling`, `/v1/audio/transcriptions`, `/v1/audio/translations`)
-- Profiles: `synchronous`, `concurrent`, `throughput`, `constant`, `poisson`, `sweep` (adaptive knee-detection search)
+- Profiles: `synchronous`, `concurrent`, `users`, `throughput`, `constant`/`async`, `poisson`, `replay`, `sweep`, `goodput`, `knee`
 - Constraints: `max_requests`, `min_requests`, `max_duration`, `max_errors`, `max_error_rate`, `max_global_error_rate`, `over_saturation`
 - Data: `synthetic_text` conversation DAGs (including branches), `json_file`, `parquet_file`, `text_file`, `csv_file`, `arrow_file`, `tar_file`, `db_file`, `huggingface`, `trace_synthetic`
 - Outputs: JSON and YAML (Python schema v2 compatible)
@@ -52,6 +52,40 @@ cargo run --release --bin guidellm -- run \
 ```
 
 Logs use the `RUST_LOG` / `tracing` filter (default `info`). During a run, status lines are emitted about once per second at **info** level with cumulative and recent-window **req/s**, **out tok/s**, and **in tok/s**.
+
+### Users profile
+
+`--profile kind=users,users=N` simulates `N` users, each holding one dataset
+conversation (session) at a time. A user's slot stays bound to its session: it
+waits out the dataset's `requeue_delay` between turns and only starts a new
+conversation when the current one finishes. Use it to answer "how many
+concurrent users can this server support?".
+
+Think time comes from the data, not the profile. With synthetic data, the
+`delay*` options define it:
+
+```bash
+cargo run --release --bin guidellm -- run \
+  --backend "kind=openai_http,target=http://localhost:8000,request_format=/v1/chat/completions,validate_backend=false" \
+  --profile "kind=users,users=10,rampup_duration=10" \
+  --constraint "kind=max_requests,count=100" \
+  --data "kind=synthetic_text,prompt_tokens=256,output_tokens=128,turns=5,delay=5"
+```
+
+- `rampup_duration` staggers only the first turn of each new session; follow-up
+  turns are not ramped.
+- Delay gates turns *within* a conversation. Single-turn data has no between-turn
+  gap, so users behaves like `concurrent`; trace data carries no `requeue_delay`,
+  so a users run over a trace also behaves like `concurrent`.
+- Request slots are shared among sessions; a branched conversation can occupy
+  several request slots while holding one user slot.
+- Multiple counts use the same form as Python: `--profile kind=users` plus
+  `--override profile.users 10,20,30` runs one strategy per user count. A
+  `stopping_scope=all` constraint skips the remaining counts, so list them in
+  ascending order.
+- Aggregate dispatch-delay/scheduled-latency distributions are not applicable
+  to users (requests target the benchmark start), so they are omitted; think
+  time shows up as the gap between a response and the next turn's dispatch.
 
 ### Console output (Python comparison)
 

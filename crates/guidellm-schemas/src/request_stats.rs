@@ -146,11 +146,7 @@ impl GenerativeRequestStats {
 
         let first_token = result.info.timings.first_token_iteration;
         let last_token = result.info.timings.last_token_iteration;
-        let first_output = result
-            .info
-            .timings
-            .first_output_token_iteration
-            .or(first_token);
+        let first_output = result.info.timings.first_output_token_iteration;
         let token_iterations = result.info.timings.token_iterations;
 
         let time_to_first_token_ms = match (first_token, start) {
@@ -222,7 +218,10 @@ impl GenerativeRequestStats {
                 serde_json::to_string(&result.request.arguments).ok()
             }),
             output: result.response.as_ref().and_then(|r| r.text.clone()),
-            reasoning_output: None,
+            reasoning_output: result
+                .response
+                .as_ref()
+                .and_then(|r| r.reasoning_text.clone()),
             tool_calls: result.response.as_ref().and_then(|response| {
                 response.tool_calls.as_ref().and_then(|calls| {
                     if calls.is_empty() {

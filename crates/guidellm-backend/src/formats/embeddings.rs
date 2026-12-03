@@ -25,6 +25,7 @@ pub(crate) fn build_embeddings_body(
 pub(crate) fn decode(data: &Value) -> Decoded {
     Decoded {
         text: None,
+        reasoning: None,
         tool_calls: None,
         response_id: None,
         usage: data.get("usage").filter(|v| !v.is_null()).cloned(),

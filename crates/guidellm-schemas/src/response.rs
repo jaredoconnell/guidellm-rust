@@ -11,6 +11,9 @@ pub struct GenerationResponse {
     pub response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Reasoning/chain-of-thought text emitted before content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_text: Option<String>,
     #[serde(default)]
     pub input_metrics: UsageMetrics,
     #[serde(default)]

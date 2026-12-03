@@ -381,6 +381,14 @@ pub async fn benchmark_with_deps(
             &scenario.spec.constraints,
             &strategy,
             parent_cancel.child_token(),
+        )
+        .with_multiturn_reasoning(
+            scenario
+                .spec
+                .backend
+                .as_openai()
+                .multiturn_reasoning
+                .clone(),
         );
 
         let label = strategy_label.clone();

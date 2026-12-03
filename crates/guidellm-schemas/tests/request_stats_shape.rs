@@ -74,3 +74,38 @@ fn generative_request_stats_has_extractor_fields() {
         serde_json::from_str(value["request_args"].as_str().unwrap()).unwrap();
     assert!(!args["body"]["messages"].as_array().unwrap().is_empty());
 }
+
+/// Reasoning text is reported, and a reasoning-only stream has no TTFOT.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn reasoning_output_and_ttfot_without_content() {
+    let mut info = RequestInfo::new_for_node("main_0");
+    info.status = RequestStatus::Completed;
+    info.timings = RequestTimings {
+        request_start: Some(100.0),
+        request_end: Some(100.5),
+        first_token_iteration: Some(100.1),
+        first_output_token_iteration: None,
+        last_token_iteration: Some(100.4),
+        token_iterations: 2,
+        ..Default::default()
+    };
+    let result = RequestResult {
+        request: GenerationRequest::new("hello", 4, Some(2)),
+        response: Some(GenerationResponse {
+            request_id: Some("req-1".into()),
+            reasoning_text: Some("think".into()),
+            ..Default::default()
+        }),
+        info,
+        request_args: None,
+    };
+
+    let stats = GenerativeRequestStats::from_result(&result, true);
+    let value = serde_json::to_value(&stats).unwrap();
+
+    assert_eq!(value["reasoning_output"], "think");
+    assert!(value["time_to_first_token_ms"].is_number());
+    assert!(value.get("time_to_first_output_token_ms").is_none());
+}

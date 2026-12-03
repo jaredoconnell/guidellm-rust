@@ -8,9 +8,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 async fn spawn() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let config = MockServerConfig {
+    spawn_with(MockServerConfig {
         ttft_ms: 0.0,
         ttft_ms_std: 0.0,
         itl_ms: 0.0,
@@ -18,7 +16,13 @@ async fn spawn() -> String {
         output_tokens: 2,
         output_tokens_std: 0.0,
         ..MockServerConfig::default()
-    };
+    })
+    .await
+}
+
+async fn spawn_with(config: MockServerConfig) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         serve_listener(config, listener).await.unwrap();
     });
@@ -87,4 +91,32 @@ async fn mock_round_trip_each_format() {
     assert_eq!(outcome.info.status, RequestStatus::Completed);
     assert!(outcome.response.text.is_none());
     assert!(outcome.response.output_metrics.text_tokens.is_none());
+}
+
+/// The mock server's TTFT pacing is included in the measured TTFT.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn ttft_includes_mock_server_pacing() {
+    let base = spawn_with(MockServerConfig {
+        ttft_ms: 200.0,
+        ttft_ms_std: 0.0,
+        itl_ms: 0.0,
+        itl_ms_std: 0.0,
+        output_tokens: 2,
+        output_tokens_std: 0.0,
+        ..MockServerConfig::default()
+    })
+    .await;
+    let mut chat = backend(base, RequestFormat::ChatCompletions, true);
+    let outcome = resolve(&mut chat, &GenerationRequest::new("hello", 1, Some(2))).await;
+    assert_eq!(outcome.info.status, RequestStatus::Completed);
+    let start = outcome.info.timings.request_start.unwrap();
+    let first = outcome.info.timings.first_token_iteration.unwrap();
+    assert!(
+        first - start >= 0.15,
+        "expected mock-server TTFT pacing in TTFT, got {:.3}s",
+        first - start
+    );
+    assert!(start >= outcome.info.timings.resolve_start.unwrap());
 }

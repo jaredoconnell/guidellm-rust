@@ -1101,6 +1101,8 @@ name = "guidellm-schemas"
 version = "0.1.0"
 dependencies = [
  "indexmap",
+ "rand 0.8.7",
+ "rand_distr",
  "serde",
  "serde_json",
  "thiserror",

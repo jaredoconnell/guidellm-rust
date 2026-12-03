@@ -187,6 +187,42 @@ pub struct OpenaiHttpBackendArgs {
         skip_serializing_if = "is_default_tool_call_missing"
     )]
     pub tool_call_missing_behavior: String,
+    /// Include prior reasoning text in multi-turn history. `false` disables,
+    /// `true` wraps it in `<think>...</think>`, and a string is a template
+    /// that must contain `{reasoning}`.
+    #[serde(default, skip_serializing_if = "MultiturnReasoning::is_disabled")]
+    pub multiturn_reasoning: MultiturnReasoning,
+}
+
+/// How reasoning text from a previous turn is formatted into history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MultiturnReasoning {
+    Bool(bool),
+    Template(String),
+}
+
+impl Default for MultiturnReasoning {
+    fn default() -> Self {
+        Self::Bool(false)
+    }
+}
+
+impl MultiturnReasoning {
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, Self::Bool(false))
+    }
+
+    /// Apply the configured format to prior reasoning text. Returns `None`
+    /// when disabled or when there is no reasoning.
+    pub fn wrap(&self, reasoning: Option<&str>) -> Option<String> {
+        let text = reasoning.filter(|text| !text.is_empty())?;
+        match self {
+            Self::Bool(false) => None,
+            Self::Bool(true) => Some(format!(" thinking{text}</think>")),
+            Self::Template(template) => Some(template.replace("{reasoning}", text)),
+        }
+    }
 }
 
 /// OpenAI-compatible paths this port implements.
@@ -267,6 +303,7 @@ impl Default for OpenaiHttpBackendArgs {
             server_history: false,
             max_tokens: None,
             tool_call_missing_behavior: default_tool_call_missing(),
+            multiturn_reasoning: MultiturnReasoning::default(),
         }
     }
 }
@@ -2118,6 +2155,15 @@ impl BenchmarkArgs {
                 "server_history=true is only supported with request_format=/v1/responses. Current request_format: '{}'",
                 self.backend.as_openai().request_format
             ));
+        }
+        if let MultiturnReasoning::Template(template) =
+            &self.backend.as_openai().multiturn_reasoning
+        {
+            if !template.contains("{reasoning}") {
+                return Err(format!(
+                    "multiturn_reasoning string must contain '{{reasoning}}' placeholder, got: {template:?}"
+                ));
+            }
         }
         match self.data_column_mapper.as_deref() {
             Some(DataColumnMapperArgs::PoolingColumnMapper) => {

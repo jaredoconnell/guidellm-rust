@@ -680,3 +680,52 @@ fn users_profile_tolerates_python_prefetch_field() {
         _ => panic!("expected users"),
     }
 }
+
+/// `multiturn_reasoning` accepts bool/template values and validates the
+/// `{reasoning}` placeholder.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn multiturn_reasoning_parses_and_validates() {
+    use guidellm_config::MultiturnReasoning;
+
+    let mut fields = base_fields();
+    let (k, v) = cli_field(
+        "backend",
+        "kind=openai_http,target=http://localhost:8000,multiturn_reasoning=true",
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let scenario = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap();
+    assert_eq!(
+        scenario.spec.backend.as_openai().multiturn_reasoning,
+        MultiturnReasoning::Bool(true)
+    );
+
+    let mut fields = base_fields();
+    let (k, v) = cli_field(
+        "backend",
+        "kind=openai_http,target=http://localhost:8000,multiturn_reasoning=<r>{reasoning}</r>",
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let scenario = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap();
+    assert_eq!(
+        scenario.spec.backend.as_openai().multiturn_reasoning,
+        MultiturnReasoning::Template("<r>{reasoning}</r>".into())
+    );
+
+    let mut fields = base_fields();
+    let (k, v) = cli_field(
+        "backend",
+        "kind=openai_http,target=http://localhost:8000,multiturn_reasoning=no-placeholder",
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let err = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("multiturn_reasoning string must contain '{reasoning}' placeholder"),
+        "unexpected error: {msg}"
+    );
+}

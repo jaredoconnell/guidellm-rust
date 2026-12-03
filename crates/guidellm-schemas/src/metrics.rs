@@ -347,11 +347,10 @@ impl BucketAcc {
             self.ttft_sum_ms += ms;
             self.ttft_n += 1;
         }
-        let first_out = info
-            .timings
-            .first_output_token_iteration
-            .or(info.timings.first_token_iteration);
-        if let (Some(start), Some(first)) = (info.timings.request_start, first_out) {
+        if let (Some(start), Some(first)) = (
+            info.timings.request_start,
+            info.timings.first_output_token_iteration,
+        ) {
             self.ttfo_ms.push((first - start) * 1000.0);
         }
         if let (Some(first), Some(last)) = (
@@ -661,11 +660,7 @@ impl MetricsAccumulator {
         let ttfot = |stats: &GenerativeRequestStats| {
             event_overlaps(
                 stats.request_start_time,
-                stats
-                    .info
-                    .timings
-                    .first_output_token_iteration
-                    .or(stats.info.timings.first_token_iteration),
+                stats.info.timings.first_output_token_iteration,
                 window.measure_start,
                 window.measure_end,
             )

@@ -48,6 +48,96 @@ fn http_error(err: &dyn std::error::Error) -> BackendError {
     BackendError::Http(error_chain(err))
 }
 
+/// Bytes of an error response body kept in a status error.
+const ERROR_BODY_LIMIT: usize = 1000;
+
+/// Upstream's rejection message for a completion with more than one choice.
+const MULTIPLE_CHOICES: &str = "Multiple completion choices are not supported";
+
+/// Reject multi-choice or non-zero-index completion responses. Only the first
+/// index is inspected, matching upstream's constant-time check.
+fn ensure_single_choice(data: &Value) -> Result<(), &'static str> {
+    let Some(choices) = data.get("choices").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    if choices.is_empty() {
+        return Ok(());
+    }
+    let first_is_zero = choices[0]
+        .get("index")
+        .is_none_or(|value| value.as_i64() == Some(0));
+    if choices.len() > 1 || !first_is_zero {
+        Err(MULTIPLE_CHOICES)
+    } else {
+        Ok(())
+    }
+}
+
+/// Decode up to [`ERROR_BODY_LIMIT`] bytes as UTF-8, escaping invalid bytes as
+/// `\xNN`. An incomplete trailing sequence is dropped, matching upstream's
+/// unflushed incremental decoder.
+fn decode_error_body(raw: &[u8]) -> String {
+    let raw = &raw[..raw.len().min(ERROR_BODY_LIMIT)];
+    let mut out = String::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                out.push_str(text);
+                break;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if let Ok(text) = std::str::from_utf8(&rest[..valid]) {
+                    out.push_str(text);
+                }
+                let Some(bad_len) = err.error_len() else {
+                    break;
+                };
+                for byte in &rest[valid..valid + bad_len] {
+                    out.push_str(&format!("\\x{byte:02x}"));
+                }
+                rest = &rest[valid + bad_len..];
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Read at most [`ERROR_BODY_LIMIT`] bytes from a non-success response.
+async fn read_error_body(resp: &mut reqwest::Response) -> String {
+    let mut raw = Vec::with_capacity(ERROR_BODY_LIMIT);
+    while raw.len() < ERROR_BODY_LIMIT {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => raw.extend_from_slice(&chunk),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    decode_error_body(&raw)
+}
+
+/// Human-readable status error in the same shape as httpx's
+/// `HTTPStatusError` display text.
+fn status_error(status: reqwest::StatusCode, url: &str) -> String {
+    let kind = if status.is_redirection() {
+        "Redirect error"
+    } else if status.is_client_error() {
+        "Client error"
+    } else {
+        "Server error"
+    };
+    format!("{kind} '{status}' for url '{url}'")
+}
+
+fn status_error_with_body(status: reqwest::StatusCode, url: &str, body: &str) -> String {
+    let error = status_error(status, url);
+    if body.is_empty() {
+        error
+    } else {
+        format!("{error}\nResponse body: {body}")
+    }
+}
+
 /// Soft open-file target for a replay burst. One HTTP/1.1 request holds one
 /// socket, and macOS defaults the soft limit to 256.
 const NOFILE_TARGET: u64 = 65_536;
@@ -426,6 +516,7 @@ fn build_completions_body(
 #[derive(Default)]
 struct StreamState {
     text: String,
+    reasoning: String,
     usage: Option<Value>,
     response_metrics: Option<Value>,
     response_id: Option<String>,
@@ -439,11 +530,12 @@ struct StreamState {
 }
 
 impl StreamState {
-    /// Process one SSE `data:` line. Returns `true` once the stream is done
-    /// (`[DONE]` sentinel for chat/completions, or the Responses step `done` flag).
-    fn add_line(&mut self, line: &str, format: RequestFormat) -> bool {
+    /// Process one SSE `data:` line. Returns `Ok(true)` once the stream is done
+    /// (`[DONE]` sentinel for chat/completions, or the Responses step `done`
+    /// flag), and `Err` when the response violates the completion contract.
+    fn add_line(&mut self, line: &str, format: RequestFormat) -> Result<bool, &'static str> {
         if format == RequestFormat::Responses {
-            return self.add_responses_line(line);
+            return Ok(self.add_responses_line(line));
         }
         let is_chat = matches!(
             format,
@@ -451,18 +543,24 @@ impl StreamState {
         );
         let line = line.trim();
         if line.is_empty() {
-            return false;
+            return Ok(false);
         }
         if !line.starts_with("data:") {
-            return false;
+            return Ok(false);
         }
         let data = line.trim_start_matches("data:").trim();
         if data == "[DONE]" {
-            return true;
+            return Ok(true);
         }
         let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-            return false;
+            return Ok(false);
         };
+        if matches!(
+            format,
+            RequestFormat::ChatCompletions | RequestFormat::Completions
+        ) {
+            ensure_single_choice(&chunk)?;
+        }
         if self.response_id.is_none() {
             self.response_id = chunk.get("id").and_then(|v| v.as_str()).map(str::to_string);
         }
@@ -487,6 +585,12 @@ impl StreamState {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         };
+        if is_chat {
+            if let Some(reasoning) = reasoning_field(chunk.pointer("/choices/0/delta")) {
+                self.note_reasoning();
+                self.reasoning.push_str(&reasoning);
+            }
+        }
         if let Some(content) = content {
             if !content.is_empty() {
                 self.note_token();
@@ -506,7 +610,7 @@ impl StreamState {
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     /// Handle one `/v1/responses` SSE event, delegating parsing to
@@ -520,6 +624,10 @@ impl StreamState {
         }
         if let Some(usage) = step.usage {
             self.usage = Some(usage);
+        }
+        if let Some(delta) = step.reasoning_delta {
+            self.note_reasoning();
+            self.reasoning.push_str(&delta);
         }
         if let Some(delta) = step.text_delta {
             self.note_token();
@@ -564,7 +672,7 @@ impl StreamState {
         }
     }
 
-    /// Record a token-arrival timestamp for TTFT/TTFOT/ITL timings.
+    /// Record a content/tool token for TTFT, TTFOT, and ITL timings.
     fn note_token(&mut self) {
         let t = now();
         if self.first_token_at.is_none() {
@@ -572,6 +680,17 @@ impl StreamState {
         }
         if self.first_output_token_at.is_none() {
             self.first_output_token_at = Some(t);
+        }
+        self.last_token_at = Some(t);
+        self.token_iterations += 1;
+    }
+
+    /// Record a reasoning delta: it counts as an iteration for TTFT but is
+    /// not user-visible content, so it never sets the TTFOT timestamp.
+    fn note_reasoning(&mut self) {
+        let t = now();
+        if self.first_token_at.is_none() {
+            self.first_token_at = Some(t);
         }
         self.last_token_at = Some(t);
         self.token_iterations += 1;
@@ -632,8 +751,14 @@ impl StreamState {
         } else {
             Some(self.tool_calls.clone())
         };
+        let reasoning = if self.reasoning.is_empty() {
+            None
+        } else {
+            Some(self.reasoning.clone())
+        };
         let decoded = crate::formats::Decoded {
             text,
+            reasoning,
             tool_calls,
             response_id: self.response_id.clone(),
             usage: self.usage.clone(),
@@ -644,6 +769,19 @@ impl StreamState {
     }
 }
 
+/// Read `reasoning` (preferred) or `reasoning_content` from a chat message
+/// or delta, ignoring empty strings.
+fn reasoning_field(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    ["reasoning", "reasoning_content"].iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
 /// Decode a non-streamed `/v1/chat/completions` JSON response.
 fn decode_chat(data: &Value) -> crate::formats::Decoded {
     let raw_text = data
@@ -651,6 +789,7 @@ fn decode_chat(data: &Value) -> crate::formats::Decoded {
         .and_then(|v| v.as_str());
     crate::formats::Decoded {
         text: raw_text.filter(|text| !text.is_empty()).map(str::to_string),
+        reasoning: reasoning_field(data.pointer("/choices/0/message")),
         tool_calls: parse_tool_calls(data.pointer("/choices/0/message/tool_calls")),
         response_id: data.get("id").and_then(|v| v.as_str()).map(str::to_string),
         usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
@@ -664,6 +803,7 @@ fn decode_completions(data: &Value) -> crate::formats::Decoded {
     let raw_text = data.pointer("/choices/0/text").and_then(|v| v.as_str());
     crate::formats::Decoded {
         text: raw_text.filter(|text| !text.is_empty()).map(str::to_string),
+        reasoning: None,
         tool_calls: None,
         response_id: data.get("id").and_then(|v| v.as_str()).map(str::to_string),
         usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
@@ -707,6 +847,7 @@ fn finish_response(
         request_id: Some(request.request_id.clone()),
         response_id: decoded.response_id.clone(),
         text: decoded.text.clone(),
+        reasoning_text: decoded.reasoning.clone(),
         input_metrics: input,
         output_metrics: output,
         response_metrics: decoded.response_metrics.clone(),
@@ -868,14 +1009,15 @@ impl Backend for OpenaiHttpBackend {
         if let Some(key) = &self.args.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .map_err(|e| BackendError::Validation(error_chain(&e)))?;
         if !resp.status().is_success() {
-            return Err(BackendError::Validation(format!(
-                "models endpoint returned {}",
-                resp.status()
+            let status = resp.status();
+            let body = read_error_body(&mut resp).await;
+            return Err(BackendError::Validation(status_error_with_body(
+                status, &url, &body,
             )));
         }
         Ok(())
@@ -926,8 +1068,9 @@ impl Backend for OpenaiHttpBackend {
         };
 
         if !stream {
+            info.timings.request_start = Some(now());
             let send = req.send();
-            let resp = tokio::select! {
+            let mut resp = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     info.status = RequestStatus::Cancelled;
@@ -943,19 +1086,36 @@ impl Backend for OpenaiHttpBackend {
                 }
                 r = send => r.map_err(|e| http_error(&e))?,
             };
-            info.timings.request_start = Some(now());
             let status = resp.status();
-            let data: Value = resp.json().await.map_err(|e| http_error(&e))?;
-            info.timings.request_end = Some(now());
-            info.timings.resolve_end = Some(now());
             if !status.is_success() {
+                let body = read_error_body(&mut resp).await;
+                info.timings.request_end = Some(now());
+                info.timings.resolve_end = Some(now());
                 info.status = RequestStatus::Errored;
-                info.error = Some(format!("HTTP {status}: {data}"));
+                info.error = Some(status_error_with_body(status, &url, &body));
                 return Ok(ResolveOutcome {
                     response: GenerationResponse::default(),
                     info,
                     request_args: request_args.clone(),
                 });
+            }
+            let raw = resp.bytes().await.map_err(|e| http_error(&e))?;
+            info.timings.request_end = Some(now());
+            info.timings.resolve_end = Some(now());
+            let data: Value = serde_json::from_slice(&raw).map_err(|e| http_error(&e))?;
+            if matches!(
+                format,
+                RequestFormat::ChatCompletions | RequestFormat::Completions
+            ) {
+                if let Err(message) = ensure_single_choice(&data) {
+                    info.status = RequestStatus::Errored;
+                    info.error = Some(message.to_string());
+                    return Ok(ResolveOutcome {
+                        response: GenerationResponse::default(),
+                        info,
+                        request_args: request_args.clone(),
+                    });
+                }
             }
             let decoded = match format {
                 RequestFormat::Responses => decode_responses(&data),
@@ -986,8 +1146,9 @@ impl Backend for OpenaiHttpBackend {
         }
 
         // Streaming path with cancel-safe partial compile.
+        info.timings.request_start = Some(now());
         let send = req.send();
-        let resp = tokio::select! {
+        let mut resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 info.status = RequestStatus::Cancelled;
@@ -1004,12 +1165,11 @@ impl Backend for OpenaiHttpBackend {
             r = send => r.map_err(|e| http_error(&e))?,
         };
 
-        info.timings.request_start = Some(now());
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_body = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        if !status.is_success() {
+            let body = read_error_body(&mut resp).await;
             info.status = RequestStatus::Errored;
-            info.error = Some(format!("HTTP {status}: {err_body}"));
+            info.error = Some(status_error_with_body(status, &url, &body));
             info.timings.request_end = Some(now());
             info.timings.resolve_end = Some(now());
             return Ok(ResolveOutcome {
@@ -1043,8 +1203,28 @@ impl Backend for OpenaiHttpBackend {
                             let mut consumed = 0;
                             while let Some(idx) = buffer[consumed..].find('\n') {
                                 let line_end = consumed + idx;
-                                let completed =
-                                    state.add_line(&buffer[consumed..line_end], format);
+                                let completed = match state.add_line(
+                                    &buffer[consumed..line_end],
+                                    format,
+                                ) {
+                                    Ok(completed) => completed,
+                                    Err(message) => {
+                                        info.timings.request_end = Some(now());
+                                        info.timings.resolve_end = Some(now());
+                                        apply_stream_timings(&mut info, &state);
+                                        info.status = RequestStatus::Errored;
+                                        info.error = Some(message.to_string());
+                                        return Ok(ResolveOutcome {
+                                            response: state.compile(
+                                                request,
+                                                history,
+                                                usage_style,
+                                            ),
+                                            info,
+                                            request_args,
+                                        });
+                                    }
+                                };
                                 consumed = line_end + 1;
                                 if completed {
                                     // Stream completed normally; `buffer` is
@@ -1093,8 +1273,16 @@ impl Backend for OpenaiHttpBackend {
         }
 
         // Process any remaining buffered lines.
+        let mut contract_error = None;
         for line in buffer.lines() {
-            let _ = state.add_line(line, format);
+            match state.add_line(line, format) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(message) => {
+                    contract_error = Some(message);
+                    break;
+                }
+            }
         }
 
         apply_stream_timings(&mut info, &state);
@@ -1103,7 +1291,10 @@ impl Backend for OpenaiHttpBackend {
 
         // Critical: compile partial usage before surfacing cancel.
         let response = state.compile(request, history, usage_style);
-        if cancelled || cancel.is_cancelled() {
+        if let Some(message) = contract_error {
+            info.status = RequestStatus::Errored;
+            info.error = Some(message.to_string());
+        } else if cancelled || cancel.is_cancelled() {
             debug!(
                 tokens = ?response.output_metrics.text_tokens,
                 "compiled partial streaming response on cancel"
@@ -1226,14 +1417,18 @@ mod body_tests {
     #[test]
     fn stream_tool_calls_and_missing_behavior() {
         let mut state = StreamState::default();
-        assert!(!state.add_line(
-            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_data","arguments":""}}]}}]}"#,
-            RequestFormat::ChatCompletions,
-        ));
-        assert!(!state.add_line(
-            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#,
-            RequestFormat::ChatCompletions,
-        ));
+        assert!(!state
+            .add_line(
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_data","arguments":""}}]}}]}"#,
+                RequestFormat::ChatCompletions,
+            )
+            .unwrap());
+        assert!(!state
+            .add_line(
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#,
+                RequestFormat::ChatCompletions,
+            )
+            .unwrap());
         let request = GenerationRequest::new("ask", 1, None);
         let response = state.compile(&request, &[], UsageStyle::Chat);
         let calls = response.tool_calls.unwrap();
@@ -1377,5 +1572,199 @@ mod limit_tests {
             after.rlim_cur,
             saved.rlim_max
         );
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    /// Only a non-empty, index-0, single-choice response is accepted.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn choice_contract() {
+        assert!(ensure_single_choice(&json!({"choices": []})).is_ok());
+        assert!(ensure_single_choice(&json!({"choices": [{"delta": {}}]})).is_ok());
+        assert!(ensure_single_choice(&json!({"choices": [{"index": 0}]})).is_ok());
+        assert_eq!(
+            ensure_single_choice(&json!({"choices": [{"index": 0}, {"index": 1}]})),
+            Err(MULTIPLE_CHOICES)
+        );
+        assert_eq!(
+            ensure_single_choice(&json!({"choices": [{"index": 1}]})),
+            Err(MULTIPLE_CHOICES)
+        );
+    }
+
+    /// A chat reasoning delta advances TTFT but leaves TTFOT unset.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn chat_stream_reasoning_is_ttft_only() {
+        let mut state = StreamState::default();
+        state
+            .add_line(
+                r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"think"}}]}"#,
+                RequestFormat::ChatCompletions,
+            )
+            .unwrap();
+        assert!(state.first_token_at.is_some());
+        assert!(state.first_output_token_at.is_none());
+        assert_eq!(state.reasoning, "think");
+
+        state
+            .add_line(
+                r#"data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]}"#,
+                RequestFormat::ChatCompletions,
+            )
+            .unwrap();
+        assert!(state.first_output_token_at.is_some());
+
+        let response = state.compile(
+            &GenerationRequest::new("q", 1, Some(1)),
+            &[],
+            UsageStyle::Chat,
+        );
+        assert_eq!(response.text.as_deref(), Some("Hi"));
+        assert_eq!(response.reasoning_text.as_deref(), Some("think"));
+    }
+
+    /// A Responses reasoning delta advances TTFT but leaves TTFOT unset.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn responses_stream_reasoning_is_ttft_only() {
+        let mut state = StreamState::default();
+        state
+            .add_line(
+                r#"data: {"type":"response.reasoning_summary_text.delta","delta":"why"}"#,
+                RequestFormat::Responses,
+            )
+            .unwrap();
+        assert!(state.first_token_at.is_some());
+        assert!(state.first_output_token_at.is_none());
+        assert_eq!(state.reasoning, "why");
+
+        state
+            .add_line(
+                r#"data: {"type":"response.output_text.delta","delta":"Hi"}"#,
+                RequestFormat::Responses,
+            )
+            .unwrap();
+        assert!(state.first_output_token_at.is_some());
+    }
+
+    /// Chat decoding prefers `reasoning` and falls back to `reasoning_content`.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn chat_decode_reasoning_fields() {
+        let decoded = decode_chat(&json!({
+            "choices": [{"index": 0, "message": {"content": "a", "reasoning": "why"}}]
+        }));
+        assert_eq!(decoded.reasoning.as_deref(), Some("why"));
+
+        let decoded = decode_chat(&json!({
+            "choices": [{
+                "index": 0,
+                "message": {"content": "a", "reasoning": "", "reasoning_content": "fallback"}
+            }]
+        }));
+        assert_eq!(decoded.reasoning.as_deref(), Some("fallback"));
+    }
+
+    /// Responses decoding uses reasoning content parts and ignores summaries
+    /// when the full reasoning is present.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn responses_decode_reasoning_prefers_content() {
+        let decoded = decode_responses(&json!({
+            "output": [{
+                "type": "reasoning",
+                "content": [{"type": "reasoning_text", "text": "full"}],
+                "summary": [{"type": "summary_text", "text": "short"}]
+            }]
+        }));
+        assert_eq!(decoded.reasoning.as_deref(), Some("full"));
+
+        let decoded = decode_responses(&json!({
+            "output": [{
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "short"}]
+            }]
+        }));
+        assert_eq!(decoded.reasoning.as_deref(), Some("short"));
+    }
+
+    /// Responses `.done` replaces fragments only when `arguments` is present.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn responses_tool_done_arguments_semantics() {
+        let mut state = StreamState::default();
+        state
+            .add_line(
+                r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"f","arguments":""}}"#,
+                RequestFormat::Responses,
+            )
+            .unwrap();
+        state
+            .add_line(
+                r#"data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"a\":"}"#,
+                RequestFormat::Responses,
+            )
+            .unwrap();
+        state
+            .add_line(
+                r#"data: {"type":"response.function_call_arguments.done","output_index":0}"#,
+                RequestFormat::Responses,
+            )
+            .unwrap();
+        assert_eq!(state.tool_calls[0].function.arguments, "{\"a\":");
+
+        state
+            .add_line(
+                r#"data: {"type":"response.function_call_arguments.done","output_index":0,"arguments":""}"#,
+                RequestFormat::Responses,
+            )
+            .unwrap();
+        assert_eq!(state.tool_calls[0].function.arguments, "");
+
+        state
+            .add_line(
+                r#"data: {"type":"response.function_call_arguments.done","output_index":0,"arguments":"{\"a\":1}"}"#,
+                RequestFormat::Responses,
+            )
+            .unwrap();
+        assert_eq!(state.tool_calls[0].function.arguments, "{\"a\":1}");
+    }
+
+    /// Error bodies are capped, trimmed, and escape invalid UTF-8 bytes.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn error_body_decoding() {
+        assert_eq!(decode_error_body(b"  fail \n"), "fail");
+        assert_eq!(decode_error_body(b"ok\xffbad"), "ok\\xffbad");
+        assert_eq!(decode_error_body(&[b'a', 0xe2, 0x82]), "a");
+        assert_eq!(
+            decode_error_body(&vec![b'a'; ERROR_BODY_LIMIT + 20]).len(),
+            ERROR_BODY_LIMIT
+        );
+    }
+
+    /// Status errors keep the HTTP status text and response body.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn status_error_shape() {
+        let message =
+            status_error_with_body(reqwest::StatusCode::BAD_REQUEST, "http://host/v1", "boom");
+        assert!(message.contains("Client error '400 Bad Request' for url 'http://host/v1'"));
+        assert!(message.contains("\nResponse body: boom"));
+        let message = status_error_with_body(reqwest::StatusCode::BAD_GATEWAY, "http://host", "");
+        assert!(!message.contains("Response body"));
     }
 }

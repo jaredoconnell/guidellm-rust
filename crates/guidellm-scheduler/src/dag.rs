@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use guidellm_backend::HistoryMessage;
+use guidellm_config::MultiturnReasoning;
 use guidellm_schemas::{
     ConversationEdge, ConversationGraph, GenerationRequest, GenerationResponse, HistoryContext,
 };
@@ -226,6 +227,16 @@ impl DAGExecutionState {
     /// its incoming edges and replaying completed parent turns according to
     /// each edge's [`HistoryContext`] (none/last-turn-only/full-ancestry).
     pub fn assemble_history(&self, node_id: &str) -> Vec<HistoryMessage> {
+        self.assemble_history_with(node_id, &MultiturnReasoning::default())
+    }
+
+    /// Same as [`Self::assemble_history`], formatting prior reasoning text
+    /// according to `reasoning_mode`.
+    pub fn assemble_history_with(
+        &self,
+        node_id: &str,
+        reasoning_mode: &MultiturnReasoning,
+    ) -> Vec<HistoryMessage> {
         let mut messages = Vec::new();
 
         for edge in self.incoming.get(node_id).into_iter().flatten() {
@@ -235,7 +246,7 @@ impl DAGExecutionState {
                 }
                 HistoryContext::Last => {
                     if let Some(data) = self.completed.get(&edge.source_node_id) {
-                        append_pair(&mut messages, data);
+                        append_pair(&mut messages, data, reasoning_mode);
                     }
                 }
                 HistoryContext::Full => {
@@ -244,7 +255,7 @@ impl DAGExecutionState {
                     let ordered = topological_ancestors(self, &edge.source_node_id);
                     for nid in ordered {
                         if let Some(data) = self.completed.get(&nid) {
-                            append_pair(&mut messages, data);
+                            append_pair(&mut messages, data, reasoning_mode);
                         }
                     }
                     // Also append last-boundary parents of nodes on the path that aren't full-walked.
@@ -256,7 +267,7 @@ impl DAGExecutionState {
                     {
                         if parent_edge.history_context == HistoryContext::Last {
                             if let Some(data) = self.completed.get(&parent_edge.source_node_id) {
-                                append_pair(&mut messages, data);
+                                append_pair(&mut messages, data, reasoning_mode);
                             }
                         }
                     }
@@ -269,7 +280,11 @@ impl DAGExecutionState {
 
 /// Append one completed node's user turn, injected tool results, and
 /// assistant turn (in that order) onto a growing history list.
-fn append_pair(messages: &mut Vec<HistoryMessage>, data: &CompletedNodeData) {
+fn append_pair(
+    messages: &mut Vec<HistoryMessage>,
+    data: &CompletedNodeData,
+    reasoning_mode: &MultiturnReasoning,
+) {
     // Recorded transcripts already include the user side. `text` is the same
     // content in that case, so emitting both would duplicate the turn.
     if let Some(recorded) = &data.request.messages {
@@ -294,10 +309,20 @@ fn append_pair(messages: &mut Vec<HistoryMessage>, data: &CompletedNodeData) {
                 ..Default::default()
             });
         }
-        if resp.text.is_some() || resp.tool_calls.is_some() || resp.response_id.is_some() {
+        let wrapped = reasoning_mode.wrap(resp.reasoning_text.as_deref());
+        if resp.text.is_some()
+            || resp.tool_calls.is_some()
+            || resp.response_id.is_some()
+            || wrapped.is_some()
+        {
+            let text = resp.text.clone().unwrap_or_default();
+            let content = match wrapped {
+                Some(reasoning) => format!("{reasoning}{text}"),
+                None => text,
+            };
             messages.push(HistoryMessage {
                 role: "assistant".into(),
-                content: resp.text.clone().unwrap_or_default(),
+                content,
                 tool_calls: resp.tool_calls.clone(),
                 response_id: resp.response_id.clone(),
                 ..Default::default()

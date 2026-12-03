@@ -97,6 +97,7 @@ fn completed(in_tokens: u64, out_tokens: u64, status: RequestStatus) -> RequestR
             request_start: Some(10.0),
             request_end: Some(12.0),
             first_token_iteration: Some(10.2),
+            first_output_token_iteration: Some(10.2),
             last_token_iteration: Some(11.2),
             ..Default::default()
         },

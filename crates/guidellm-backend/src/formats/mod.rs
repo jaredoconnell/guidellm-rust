@@ -26,6 +26,7 @@ pub(crate) enum UsageStyle {
 #[derive(Debug, Clone)]
 pub(crate) struct Decoded {
     pub text: Option<String>,
+    pub reasoning: Option<String>,
     pub tool_calls: Option<Vec<ToolCall>>,
     pub response_id: Option<String>,
     pub usage: Option<Value>,
@@ -38,6 +39,7 @@ pub(crate) struct Decoded {
 pub(crate) struct SseStep {
     pub done: bool,
     pub text_delta: Option<String>,
+    pub reasoning_delta: Option<String>,
     pub tool_start: Option<ToolStart>,
     pub tool_arguments: Option<ToolArguments>,
     pub usage: Option<Value>,

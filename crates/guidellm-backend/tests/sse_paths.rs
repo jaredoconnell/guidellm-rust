@@ -1,31 +1,62 @@
 //! Full SSE success and HTTP error mapping.
 
+use std::time::Duration;
+
 use guidellm_backend::{Backend, OpenaiHttpBackend};
-use guidellm_config::OpenaiHttpBackendArgs;
+use guidellm_config::{OpenaiHttpBackendArgs, RequestFormat};
 use guidellm_schemas::{GenerationRequest, RequestInfo, RequestStatus};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 async fn serve(status_and_body: &'static str) -> String {
+    serve_after(Duration::ZERO, status_and_body).await
+}
+
+async fn serve_after(delay: Duration, status_and_body: &'static str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut buf = vec![0u8; 8192];
         let _ = socket.read(&mut buf).await;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let _ = socket.write_all(status_and_body.as_bytes()).await;
     });
     format!("http://{addr}")
 }
 
+fn leak(raw: String) -> &'static str {
+    Box::leak(raw.into_boxed_str())
+}
+
+fn http_sse(payload: &str) -> &'static str {
+    leak(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    ))
+}
+
+fn http_json(body: &str) -> &'static str {
+    leak(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ))
+}
+
 fn backend(target: String) -> OpenaiHttpBackend {
+    backend_with(target, RequestFormat::ChatCompletions, true)
+}
+
+fn backend_with(target: String, format: RequestFormat, stream: bool) -> OpenaiHttpBackend {
     let args = OpenaiHttpBackendArgs {
         target,
         model: "test".into(),
-        request_format: guidellm_config::RequestFormat::ChatCompletions,
+        request_format: format,
         validate_backend: false,
-        stream: true,
+        stream,
         http2: false,
         timeout: Some(5.0),
         ..Default::default()
@@ -33,27 +64,8 @@ fn backend(target: String) -> OpenaiHttpBackend {
     OpenaiHttpBackend::new(args)
 }
 
-/// A completed SSE stream yields Completed and usage tokens.
-///
-/// ## WRITTEN BY AI ##
-#[tokio::test]
-async fn sse_done_is_completed() {
-    let body = concat!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 180\r\n\r\n",
-        "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1}}\n\n",
-        "data: [DONE]\n\n",
-    );
-    // Content-Length must match; build it exactly.
-    let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
-    let raw = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{payload}",
-        payload.len()
-    );
-    let leaked: &'static str = Box::leak(raw.into_boxed_str());
-    let target = serve(leaked).await;
-    let mut backend = backend(target);
-    backend.process_startup().await.unwrap();
-    let outcome = backend
+async fn resolve(backend: &mut OpenaiHttpBackend) -> guidellm_backend::ResolveOutcome {
+    backend
         .resolve(
             &GenerationRequest::new("q", 2, Some(1)),
             RequestInfo::default(),
@@ -61,14 +73,25 @@ async fn sse_done_is_completed() {
             CancellationToken::new(),
         )
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// A completed SSE stream yields Completed and usage tokens.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn sse_done_is_completed() {
+    let payload = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+    let target = serve(http_sse(payload)).await;
+    let mut backend = backend(target);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
     assert_eq!(outcome.info.status, RequestStatus::Completed);
     assert_eq!(outcome.response.output_metrics.text_tokens, Some(1));
     assert_eq!(outcome.response.text.as_deref(), Some("Hi"));
-    let _ = body;
 }
 
-/// HTTP 500 becomes an errored backend result.
+/// HTTP 500 becomes an errored backend result and keeps the response body.
 ///
 /// ## WRITTEN BY AI ##
 #[tokio::test]
@@ -77,15 +100,142 @@ async fn http_500_is_error() {
     let target = serve(raw).await;
     let mut backend = backend(target);
     backend.process_startup().await.unwrap();
-    let outcome = backend
-        .resolve(
-            &GenerationRequest::new("q", 2, Some(1)),
-            RequestInfo::default(),
-            &[],
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    let outcome = resolve(&mut backend).await;
     assert_eq!(outcome.info.status, RequestStatus::Errored);
-    assert!(outcome.info.error.unwrap_or_default().contains("500"));
+    let error = outcome.info.error.unwrap_or_default();
+    assert!(error.contains("500"), "{error}");
+    assert!(error.contains("\nResponse body: fail"), "{error}");
+}
+
+/// A non-streamed status error keeps the response body.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn nonstream_http_500_keeps_response_body() {
+    let raw = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nboom";
+    let target = serve(raw).await;
+    let mut backend = backend_with(target, RequestFormat::ChatCompletions, false);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Errored);
+    let error = outcome.info.error.unwrap_or_default();
+    assert!(error.contains("500"), "{error}");
+    assert!(error.contains("\nResponse body: boom"), "{error}");
+}
+
+/// Backend validation failures keep the response body.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn validation_error_keeps_response_body() {
+    let raw = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\n\r\nnot ready";
+    let target = serve(raw).await;
+    let mut backend = OpenaiHttpBackend::new(OpenaiHttpBackendArgs {
+        target,
+        model: "test".into(),
+        validate_backend: true,
+        http2: false,
+        ..Default::default()
+    });
+    backend.process_startup().await.unwrap();
+    let error = backend.validate().await.unwrap_err().to_string();
+    assert!(error.contains("Service Unavailable"), "{error}");
+    assert!(error.contains("\nResponse body: not ready"), "{error}");
+}
+
+/// A streamed response with more than one choice is rejected.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn multiple_choices_stream_is_errored() {
+    let payload = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}},{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let target = serve(http_sse(payload)).await;
+    let mut backend = backend(target);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Errored);
+    assert_eq!(
+        outcome.info.error.as_deref(),
+        Some("Multiple completion choices are not supported")
+    );
+}
+
+/// A streamed choice with a non-zero index is rejected.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn choice_index_nonzero_stream_is_errored() {
+    let payload = concat!(
+        "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let target = serve(http_sse(payload)).await;
+    let mut backend = backend(target);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Errored);
+    assert_eq!(
+        outcome.info.error.as_deref(),
+        Some("Multiple completion choices are not supported")
+    );
+}
+
+/// A non-streamed chat response with two choices is rejected.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn multiple_choices_nonstream_chat_is_errored() {
+    let body = r#"{"choices":[{"index":0,"message":{"content":"a"}},{"index":1,"message":{"content":"b"}}]}"#;
+    let target = serve(http_json(body)).await;
+    let mut backend = backend_with(target, RequestFormat::ChatCompletions, false);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Errored);
+    assert_eq!(
+        outcome.info.error.as_deref(),
+        Some("Multiple completion choices are not supported")
+    );
+}
+
+/// A non-streamed legacy completion with a non-zero index is rejected.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn choice_index_nonzero_nonstream_completions_is_errored() {
+    let body = r#"{"choices":[{"index":1,"text":"a"}]}"#;
+    let target = serve(http_json(body)).await;
+    let mut backend = backend_with(target, RequestFormat::Completions, false);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Errored);
+    assert_eq!(
+        outcome.info.error.as_deref(),
+        Some("Multiple completion choices are not supported")
+    );
+}
+
+/// Request timing starts before response headers, so pre-header server think
+/// time is included in TTFT.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn delayed_headers_are_included_in_ttft() {
+    let payload =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n";
+    let target = serve_after(Duration::from_millis(200), http_sse(payload)).await;
+    let mut backend = backend(target);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Completed);
+    let start = outcome.info.timings.request_start.unwrap();
+    let first = outcome.info.timings.first_token_iteration.unwrap();
+    assert!(
+        first - start >= 0.15,
+        "expected header delay in TTFT, got {:.3}s",
+        first - start
+    );
+    assert!(start >= outcome.info.timings.resolve_start.unwrap());
 }

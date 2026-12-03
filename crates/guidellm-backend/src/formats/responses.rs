@@ -195,10 +195,44 @@ fn flatten_tool(tool: &Value) -> Value {
 /// `output_text` parts across `message` items and collects `function_call` items.
 pub(crate) fn decode(data: &Value) -> Decoded {
     let mut texts = String::new();
+    let mut reasoning_parts: Vec<String> = Vec::new();
+    let mut summary_parts: Vec<String> = Vec::new();
     let mut calls = Vec::new();
     let mut saw_message = false;
     if let Some(output) = data.get("output").and_then(Value::as_array) {
         for item in output {
+            if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                for content in item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if content.get("type").and_then(Value::as_str) == Some("reasoning_text") {
+                        if let Some(text) = content
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                        {
+                            reasoning_parts.push(text.to_string());
+                        }
+                    }
+                }
+                for summary in item
+                    .get("summary")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(text) = summary
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        summary_parts.push(text.to_string());
+                    }
+                }
+            }
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
                     saw_message = true;
@@ -244,8 +278,18 @@ pub(crate) fn decode(data: &Value) -> Decoded {
     } else {
         None
     };
+    // Prefer full reasoning content; use summaries only when there is none,
+    // so a response carrying both is never counted twice.
+    let reasoning = if !reasoning_parts.is_empty() {
+        Some(reasoning_parts.concat())
+    } else if !summary_parts.is_empty() {
+        Some(summary_parts.concat())
+    } else {
+        None
+    };
     Decoded {
         text,
+        reasoning,
         tool_calls,
         response_id: data.get("id").and_then(Value::as_str).map(str::to_string),
         usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
@@ -265,6 +309,7 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
         return Some(SseStep {
             done: true,
             text_delta: None,
+            reasoning_delta: None,
             tool_start: None,
             tool_arguments: None,
             usage: None,
@@ -275,6 +320,24 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
         return None;
     };
     let event_type = chunk.get("type").and_then(Value::as_str).unwrap_or("");
+    if matches!(
+        event_type,
+        "response.reasoning_text.delta" | "response.reasoning_summary_text.delta"
+    ) {
+        let delta = chunk.get("delta").and_then(Value::as_str).unwrap_or("");
+        if delta.is_empty() {
+            return None;
+        }
+        return Some(SseStep {
+            done: false,
+            text_delta: None,
+            reasoning_delta: Some(delta.to_string()),
+            tool_start: None,
+            tool_arguments: None,
+            usage: None,
+            response_id: None,
+        });
+    }
     if event_type == "response.output_text.delta" {
         let delta = chunk.get("delta").and_then(Value::as_str).unwrap_or("");
         if delta.is_empty() {
@@ -283,6 +346,7 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
         return Some(SseStep {
             done: false,
             text_delta: Some(delta.to_string()),
+            reasoning_delta: None,
             tool_start: None,
             tool_arguments: None,
             usage: None,
@@ -296,6 +360,7 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
         return Some(SseStep {
             done: false,
             text_delta: None,
+            reasoning_delta: None,
             tool_start: Some(ToolStart {
                 index: chunk
                     .get("output_index")
@@ -325,22 +390,35 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
     if event_type == "response.function_call_arguments.delta"
         || event_type == "response.function_call_arguments.done"
     {
-        let text = if event_type.ends_with(".done") {
-            chunk.get("arguments").and_then(Value::as_str).unwrap_or("")
+        // `.done` replaces accumulated fragments only when the event carries an
+        // `arguments` key; an absent key preserves what the deltas built.
+        let (replace, text) = if event_type.ends_with(".done") {
+            match chunk.get("arguments") {
+                Some(value) => (true, value.as_str().unwrap_or("").to_string()),
+                None => (false, String::new()),
+            }
         } else {
-            chunk.get("delta").and_then(Value::as_str).unwrap_or("")
+            (
+                false,
+                chunk
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )
         };
         return Some(SseStep {
             done: false,
             text_delta: None,
+            reasoning_delta: None,
             tool_start: None,
             tool_arguments: Some(ToolArguments {
                 index: chunk
                     .get("output_index")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize,
-                replace: event_type.ends_with(".done"),
-                text: text.to_string(),
+                replace,
+                text,
             }),
             usage: None,
             response_id: None,
@@ -354,6 +432,7 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
         return Some(SseStep {
             done: true,
             text_delta: None,
+            reasoning_delta: None,
             tool_start: None,
             tool_arguments: None,
             usage: resp.get("usage").filter(|v| !v.is_null()).cloned(),
@@ -364,6 +443,7 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
         return Some(SseStep {
             done: false,
             text_delta: None,
+            reasoning_delta: None,
             tool_start: None,
             tool_arguments: None,
             usage: None,

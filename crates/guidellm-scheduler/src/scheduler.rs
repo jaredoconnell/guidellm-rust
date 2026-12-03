@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use guidellm_backend::Backend;
-use guidellm_config::{ConstraintArgs, ProfileArgs, ScheduleTurn};
+use guidellm_config::{ConstraintArgs, MultiturnReasoning, ProfileArgs, ScheduleTurn};
 use guidellm_schemas::{ConversationGraph, RequestResult, RequestStatus};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, Semaphore};
@@ -402,6 +402,8 @@ pub struct Scheduler {
     end_queuing_time: Mutex<Option<f64>>,
     /// Unix time captured at the start of [`Scheduler::run`].
     run_start: Mutex<f64>,
+    /// How prior-turn reasoning is formatted into replayed history.
+    history_reasoning: MultiturnReasoning,
 }
 
 impl Scheduler {
@@ -425,7 +427,14 @@ impl Scheduler {
             generation_delays: Arc::new(Mutex::new(Vec::new())),
             end_queuing_time: Mutex::new(None),
             run_start: Mutex::new(0.0),
+            history_reasoning: MultiturnReasoning::default(),
         }
+    }
+
+    /// Configure how prior-turn reasoning is included in history.
+    pub fn with_multiturn_reasoning(mut self, mode: MultiturnReasoning) -> Self {
+        self.history_reasoning = mode;
+        self
     }
 
     /// One sample per conversation: time to materialize the next graph.
@@ -597,6 +606,7 @@ impl Scheduler {
             let arrival = self.arrival;
             let completions = Arc::clone(&completions);
             let open_clock = open_clock.clone();
+            let history_reasoning = self.history_reasoning.clone();
 
             join_set.spawn(async move {
                 // users: session slot; other profiles: graph admission slot.
@@ -618,6 +628,7 @@ impl Scheduler {
                     bench_start,
                     completions,
                     open_clock,
+                    history_reasoning,
                 )
                 .await;
             });
@@ -694,6 +705,7 @@ async fn execute_graph(
     bench_start: f64,
     completions: Arc<Mutex<HashMap<(String, String), TraceCompletion>>>,
     open_clock: Option<Arc<OpenLoopClock>>,
+    history_reasoning: MultiturnReasoning,
 ) {
     let ramp_root = ramp_root(&graph);
     let state = Arc::new(Mutex::new(DAGExecutionState::new(graph)));
@@ -796,6 +808,7 @@ async fn execute_graph(
         let stop_queuing_c = Arc::clone(&stop_queuing);
         let processing_c = Arc::clone(&processing_requests);
         let completions_c = Arc::clone(&completions);
+        let history_reasoning = history_reasoning.clone();
         // Take the open-loop slot when the node is claimed, not when the
         // graph was admitted, so later turns cannot share the first request's time.
         let open_target = open_clock.as_ref().map(|clock| clock.next_target());
@@ -815,7 +828,7 @@ async fn execute_graph(
                     .get(&node_id)
                     .expect("claim_node validated node_id above");
                 let request = node.request.clone();
-                let history = guard.assemble_history(&node_id);
+                let history = guard.assemble_history_with(&node_id, &history_reasoning);
                 let mut info = guard
                     .graph()
                     .request_infos

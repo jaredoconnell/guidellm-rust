@@ -38,6 +38,7 @@ pub(crate) fn build_pooling_body(
 pub(crate) fn decode(data: &Value) -> Decoded {
     Decoded {
         text: None,
+        reasoning: None,
         tool_calls: None,
         response_id: data.get("id").and_then(Value::as_str).map(str::to_string),
         usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
