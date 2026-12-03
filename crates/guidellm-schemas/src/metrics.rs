@@ -1,5 +1,6 @@
 //! Metric aggregates compatible with GuideLLM console / report nesting.
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -88,23 +89,246 @@ fn mean_of(sum: f64, n: u64) -> Option<f64> {
     }
 }
 
-/// Linear-interpolated percentile `p` (0-100) of an already-sorted slice.
+/// Percentile `p` (0-100) of an already-sorted sample slice.
+///
+/// Uses Python's `Percentiles.from_pdf` selection: walk the cumulative
+/// probability density and return the first value whose CDF reaches the
+/// target (numpy `searchsorted(..., side="left")`). A small tolerance absorbs
+/// the cumulative-sum rounding that would otherwise move a percentile one rank.
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
-    if sorted.len() == 1 {
-        return sorted[0];
+    let probability = 1.0 / sorted.len() as f64;
+    let tolerance = sorted.len() as f64 * f64::EPSILON;
+    let target = p / 100.0 - tolerance;
+    let mut cdf = 0.0;
+    for value in sorted {
+        cdf += probability;
+        if cdf >= target {
+            return *value;
+        }
     }
-    let rank = (p / 100.0) * (sorted.len() as f64 - 1.0);
-    let lo = rank.floor() as usize;
-    let hi = rank.ceil() as usize;
-    if lo == hi {
-        sorted[lo]
+    sorted[sorted.len() - 1]
+}
+
+/// Python `Percentiles.from_pdf` for one target probability `q` in `0.0..=1.0`.
+fn percentile_from_pdf(values: &[f64], probabilities: &[f64], q: f64) -> f64 {
+    if values.is_empty() || probabilities.is_empty() {
+        return 0.0;
+    }
+    let tolerance = probabilities.len() as f64 * f64::EPSILON;
+    let target = q - tolerance;
+    let mut cdf = 0.0;
+    for (value, probability) in values.iter().zip(probabilities) {
+        cdf += probability;
+        if cdf >= target {
+            return *value;
+        }
+    }
+    values[values.len() - 1]
+}
+
+/// Normalized value/probability PDF built from raw samples or weighted pairs.
+struct NormalizedPdf {
+    values: Vec<f64>,
+    probabilities: Vec<f64>,
+    /// `round(sum(weights))` from the unmerged input.
+    count: u64,
+    /// Sorted original values, present when every input weight was exactly 1.0.
+    ci_values: Option<Vec<f64>>,
+}
+
+/// Merge duplicate values, drop non-positive weights, and normalize.
+///
+/// Mirrors `DistributionSummary.from_values`: if the remaining total weight is
+/// at or below `1e-6`, the distinct values are treated as equally likely.
+fn normalize_weighted(
+    input: impl IntoIterator<Item = (f64, f64)>,
+    count: Option<u64>,
+) -> NormalizedPdf {
+    let mut raw: Vec<(f64, f64)> = input.into_iter().collect();
+    let weight_sum: f64 = raw.iter().map(|(_, weight)| *weight).sum();
+    let count = count.unwrap_or_else(|| weight_sum.round().max(0.0) as u64);
+    let all_unit = raw.iter().all(|(_, weight)| *weight == 1.0);
+    let ci_values = all_unit.then(|| {
+        let mut values: Vec<f64> = raw.iter().map(|(value, _)| *value).collect();
+        values.sort_by(f64::total_cmp);
+        values
+    });
+
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut values: Vec<f64> = Vec::with_capacity(raw.len());
+    let mut weights: Vec<f64> = Vec::with_capacity(raw.len());
+    for (value, weight) in raw {
+        match values.last_mut() {
+            Some(last) if *last == value => {
+                if let Some(total) = weights.last_mut() {
+                    *total += weight;
+                }
+            }
+            _ => {
+                values.push(value);
+                weights.push(weight);
+            }
+        }
+    }
+
+    let mut keep = Vec::with_capacity(values.len());
+    for (index, weight) in weights.iter().enumerate() {
+        if *weight > 0.0 {
+            keep.push(index);
+        }
+    }
+    values = keep.iter().map(|&index| values[index]).collect();
+    weights = keep.iter().map(|&index| weights[index]).collect();
+
+    let total: f64 = weights.iter().sum();
+    let probabilities = if values.is_empty() {
+        Vec::new()
+    } else if total <= 1e-6 {
+        let uniform = 1.0 / values.len() as f64;
+        vec![uniform; values.len()]
     } else {
-        let w = rank - lo as f64;
-        sorted[lo] * (1.0 - w) + sorted[hi] * w
+        weights.iter().map(|weight| weight / total).collect()
+    };
+
+    NormalizedPdf {
+        values,
+        probabilities,
+        count,
+        ci_values,
     }
+}
+
+/// Python `_merge_sorted_times_with_weights`: exact duplicates sum, then times
+/// within `threshold` of a group's first time collapse into that group.
+fn merge_sorted_times(weighted: Vec<(f64, f64)>, threshold: f64) -> Vec<(f64, f64)> {
+    let mut unique: Vec<(f64, f64)> = Vec::with_capacity(weighted.len());
+    for (time, weight) in weighted {
+        match unique.last_mut() {
+            Some(last) if last.0 == time => last.1 += weight,
+            _ => unique.push((time, weight)),
+        }
+    }
+    if threshold <= 0.0 || unique.len() <= 1 {
+        return unique;
+    }
+
+    let times: Vec<f64> = unique.iter().map(|(time, _)| *time).collect();
+    let weights: Vec<f64> = unique.iter().map(|(_, weight)| *weight).collect();
+    let n = times.len();
+    let within: Vec<bool> = (0..n - 1)
+        .map(|index| times[index + 1] - times[index] <= threshold)
+        .collect();
+    if !within.iter().any(|value| *value) {
+        return unique;
+    }
+
+    let mut run_starts = Vec::new();
+    for index in 0..n {
+        if index == 0 || !within[index - 1] {
+            run_starts.push(index);
+        }
+    }
+    let mut run_lengths = Vec::with_capacity(run_starts.len());
+    for (index, start) in run_starts.iter().enumerate() {
+        let end = run_starts.get(index + 1).copied().unwrap_or(n);
+        run_lengths.push(end - start);
+    }
+
+    let mut in_long_run = vec![false; n];
+    for (run, length) in run_lengths.iter().enumerate() {
+        if *length > 1 {
+            for offset in 0..*length {
+                in_long_run[run_starts[run] + offset] = true;
+            }
+        }
+    }
+    let long_indices: Vec<usize> = (0..n).filter(|index| in_long_run[*index]).collect();
+    let long_times: Vec<f64> = long_indices.iter().map(|index| times[*index]).collect();
+    let group_ends: Vec<usize> = long_times
+        .iter()
+        .map(|time| long_times.partition_point(|candidate| *candidate <= time + threshold))
+        .collect();
+
+    let mut group_starts = Vec::new();
+    let mut run_start = 0usize;
+    let mut cumulative = 0usize;
+    for length in run_lengths.iter() {
+        if *length <= 1 {
+            continue;
+        }
+        cumulative += length;
+        let run_end = cumulative;
+        let mut index = run_start;
+        while index < run_end {
+            group_starts.push(index);
+            let next = group_ends[index];
+            index = next.max(index + 1);
+        }
+        run_start = run_end;
+    }
+
+    let mut is_start = in_long_run.iter().map(|value| !*value).collect::<Vec<_>>();
+    for index in &group_starts {
+        is_start[long_indices[*index]] = true;
+    }
+    let starts: Vec<usize> = (0..n).filter(|index| is_start[*index]).collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(position, start)| {
+            let end = starts.get(position + 1).copied().unwrap_or(n);
+            let weight: f64 = weights[*start..end].iter().sum();
+            (times[*start], weight)
+        })
+        .collect()
+}
+
+/// Time-weighted per-second rate distribution from `(timestamp, weight)` events.
+///
+/// Mirrors Python `rate_distribution_from_timings`: events outside the window
+/// are dropped, zero-weight boundary points are inserted, nearby timestamps are
+/// merged, and each rate is weighted by the local interval duration.
+pub(crate) fn rate_distribution(events: &[(f64, f64)], start: f64, end: f64) -> PyDistribution {
+    let mut weighted: Vec<(f64, f64)> = events
+        .iter()
+        .copied()
+        .filter(|(time, _)| *time >= start)
+        .collect();
+    weighted.insert(0, (start, 0.0));
+    let mut weighted: Vec<(f64, f64)> = weighted
+        .into_iter()
+        .filter(|(time, _)| *time <= end)
+        .collect();
+    weighted.push((end, 0.0));
+    weighted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let weighted = merge_sorted_times(weighted, 1e-4);
+    if weighted.len() <= 1 {
+        return PyDistribution::from_weighted_values(std::iter::empty(), None, None);
+    }
+
+    let times: Vec<f64> = weighted.iter().map(|(time, _)| *time).collect();
+    let occurrences: Vec<f64> = weighted.iter().map(|(_, weight)| *weight).collect();
+    let n = times.len();
+    let mut rates = Vec::with_capacity(n);
+    let mut durations = Vec::with_capacity(n);
+    for index in 0..n {
+        let duration = if index == 0 {
+            (times[1] - times[0]) / 2.0
+        } else if index == n - 1 {
+            ((times[n - 1] - times[n - 2]) / 2.0).max(1e-6)
+        } else {
+            (times[index + 1] - times[index - 1]) / 2.0
+        };
+        rates.push(occurrences[index] / duration);
+        durations.push(duration);
+    }
+
+    let count = occurrences.iter().sum::<f64>().round().max(0.0) as u64;
+    PyDistribution::from_weighted_values(rates.into_iter().zip(durations), Some(count), None)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -170,6 +394,9 @@ pub struct GenerativeMetrics {
     pub turn_predecessor_delay: Option<StatusDistribution>,
     #[serde(default)]
     pub turn_scheduling_delay: Option<StatusDistribution>,
+    /// Dispatch delay of the first request in each conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_dispatch_delay: Option<PyDistribution>,
     /// Null when every request is turn 0.
     #[serde(default)]
     pub turns: Option<Vec<TurnMetrics>>,
@@ -250,7 +477,43 @@ pub struct GoodputSlo {
 impl GoodputSlo {
     /// Whether at least one objective is configured.
     pub fn is_active(&self) -> bool {
-        self.ttft_ms.is_some() || self.tpot_ms.is_some() || self.e2el_ms.is_some()
+        !self.objective_names().is_empty()
+    }
+
+    /// Configured objective names in Python field order.
+    pub fn objective_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.ttft_ms.is_some() {
+            names.push("ttft_ms");
+        }
+        if self.tpot_ms.is_some() {
+            names.push("tpot_ms");
+        }
+        if self.e2el_ms.is_some() {
+            names.push("e2el_ms");
+        }
+        names
+    }
+
+    /// Verdict per configured objective; a missing measurement yields `None`
+    /// for that objective only.
+    pub fn evaluate_objectives(
+        &self,
+        ttft_ms: Option<f64>,
+        tpot_ms: Option<f64>,
+        e2el_ms: Option<f64>,
+    ) -> Vec<(&'static str, Option<bool>)> {
+        let objectives = [
+            ("ttft_ms", ttft_ms, self.ttft_ms),
+            ("tpot_ms", tpot_ms, self.tpot_ms),
+            ("e2el_ms", e2el_ms, self.e2el_ms),
+        ];
+        objectives
+            .into_iter()
+            .filter_map(|(name, value, objective)| {
+                objective.map(|objective| (name, value.map(|value| !value.gt(&objective))))
+            })
+            .collect()
     }
 
     /// `Some(true)` conforming, `Some(false)` violating, `None` undetermined.
@@ -260,22 +523,115 @@ impl GoodputSlo {
         tpot_ms: Option<f64>,
         e2el_ms: Option<f64>,
     ) -> Option<bool> {
-        let pairs = [
-            (ttft_ms, self.ttft_ms),
-            (tpot_ms, self.tpot_ms),
-            (e2el_ms, self.e2el_ms),
-        ];
-        let mut conforming = true;
-        for (value, objective) in pairs {
-            let Some(objective) = objective else {
-                continue;
-            };
-            let value = value?;
-            if value > objective {
-                conforming = false;
+        let verdicts = self.evaluate_objectives(ttft_ms, tpot_ms, e2el_ms);
+        if verdicts.iter().any(|(_, verdict)| verdict.is_none()) {
+            None
+        } else {
+            Some(verdicts.iter().all(|(_, verdict)| *verdict == Some(true)))
+        }
+    }
+}
+
+/// Counts and attainment for one configured latency objective.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SloAttainmentSummary {
+    #[serde(default)]
+    pub conforming_requests: u64,
+    #[serde(default)]
+    pub determined_requests: u64,
+    #[serde(default)]
+    pub attainment: Option<f64>,
+}
+
+/// Result of evaluating every request against the configured objectives.
+pub struct GoodputOutcome<'a> {
+    pub conforming: Vec<&'a GenerativeRequestStats>,
+    pub attainment: Option<f64>,
+    pub determined: u64,
+    pub by_metric: Option<IndexMap<String, SloAttainmentSummary>>,
+}
+
+/// Split requests into conforming/undetermined and build per-objective counts.
+///
+/// Errored requests are non-conforming but always determined. Incomplete
+/// requests are excluded by the caller before evaluation.
+pub fn evaluate_goodput<'a>(
+    slo: Option<&GoodputSlo>,
+    successful: &'a [GenerativeRequestStats],
+    errored: &[GenerativeRequestStats],
+) -> GoodputOutcome<'a> {
+    let Some(slo) = slo.filter(|slo| slo.is_active()) else {
+        return GoodputOutcome {
+            conforming: Vec::new(),
+            attainment: None,
+            determined: 0,
+            by_metric: None,
+        };
+    };
+
+    let mut by_metric: IndexMap<String, SloAttainmentSummary> = slo
+        .objective_names()
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                SloAttainmentSummary {
+                    determined_requests: errored.len() as u64,
+                    ..SloAttainmentSummary::default()
+                },
+            )
+        })
+        .collect();
+
+    let mut conforming = Vec::new();
+    let mut determined = 0u64;
+    for stats in successful {
+        let verdicts = slo.evaluate_objectives(
+            stats.time_to_first_token_ms,
+            stats.inter_token_latency_ms,
+            stats.request_latency.map(|secs| secs * 1000.0),
+        );
+        for (name, verdict) in &verdicts {
+            if let Some(summary) = by_metric.get_mut(*name) {
+                if verdict.is_some() {
+                    summary.determined_requests += 1;
+                }
+                if *verdict == Some(true) {
+                    summary.conforming_requests += 1;
+                }
             }
         }
-        Some(conforming)
+        if verdicts.iter().any(|(_, verdict)| verdict.is_none()) {
+            continue;
+        }
+        determined += 1;
+        if verdicts.iter().all(|(_, verdict)| *verdict == Some(true)) {
+            conforming.push(stats);
+        }
+    }
+    determined += errored.len() as u64;
+    for summary in by_metric.values_mut() {
+        summary.attainment = if summary.determined_requests == 0 {
+            None
+        } else {
+            Some(summary.conforming_requests as f64 / summary.determined_requests as f64)
+        };
+    }
+
+    if determined == 0 {
+        return GoodputOutcome {
+            conforming,
+            attainment: None,
+            determined: 0,
+            by_metric: Some(by_metric),
+        };
+    }
+    let attainment = conforming.len() as f64 / determined as f64;
+    GoodputOutcome {
+        conforming,
+        attainment: Some(attainment),
+        determined,
+        by_metric: Some(by_metric),
     }
 }
 
@@ -772,7 +1128,7 @@ impl MetricsAccumulator {
             total: (successful.len() + incomplete.len() + errored.len()) as u64,
         };
         let (slo_attainment, slo_determined_requests, request_goodput) =
-            compile_goodput(slo, &successful, &errored, duration);
+            compile_goodput(slo, &successful, &errored, window);
 
         let overlapped: Vec<GenerativeRequestStats> = successful
             .iter()
@@ -781,6 +1137,20 @@ impl MetricsAccumulator {
             .chain(errored.iter().cloned())
             .collect();
         let samples = schedule_samples(&overlapped);
+        let root_dispatch_delay = if self.defines_arrival_schedule {
+            let delays: Vec<f64> = samples
+                .iter()
+                .filter(|sample| sample.preceding_nodes == 0)
+                .filter_map(|sample| sample.dispatch)
+                .collect();
+            if delays.is_empty() {
+                None
+            } else {
+                Some(PyDistribution::from_samples(&delays, None))
+            }
+        } else {
+            None
+        };
         let total = StatusMetrics {
             request_count: request_totals.total,
             input_tokens: successful_m.input_tokens
@@ -805,6 +1175,7 @@ impl MetricsAccumulator {
             request_scheduled_latency: None,
             turn_predecessor_delay: None,
             turn_scheduling_delay: None,
+            root_dispatch_delay,
             turns: compile_turns(&samples),
             request_totals,
             slo_attainment,
@@ -954,38 +1325,19 @@ fn compile_goodput(
     slo: Option<&GoodputSlo>,
     successful: &[GenerativeRequestStats],
     errored: &[GenerativeRequestStats],
-    duration: f64,
+    window: &MeasurementWindow,
 ) -> (Option<f64>, u64, Option<f64>) {
-    let Some(slo) = slo.filter(|slo| slo.is_active()) else {
-        return (None, 0, None);
-    };
-    let mut conforming = 0u64;
-    let mut determined = 0u64;
-    for stats in successful {
-        match slo.is_conforming(
-            stats.time_to_first_token_ms,
-            stats.inter_token_latency_ms,
-            stats.request_latency.map(|secs| secs * 1000.0),
-        ) {
-            None => {}
-            Some(true) => {
-                determined += 1;
-                conforming += 1;
-            }
-            Some(false) => determined += 1,
-        }
-    }
-    determined += errored.len() as u64;
-    if determined == 0 {
+    let outcome = evaluate_goodput(slo, successful, errored);
+    if outcome.determined == 0 {
         return (None, 0, None);
     }
-    let attainment = conforming as f64 / determined as f64;
-    let goodput = if duration > 0.0 {
-        Some(conforming as f64 / duration)
-    } else {
-        None
-    };
-    (Some(attainment), determined, goodput)
+    let events: Vec<(f64, f64)> = outcome
+        .conforming
+        .iter()
+        .filter_map(|stats| stats.request_end_time.map(|time| (time, 1.0)))
+        .collect();
+    let goodput = rate_distribution(&events, window.measure_start, window.measure_end).mean;
+    (outcome.attainment, outcome.determined, Some(goodput))
 }
 
 /// Flatten per-request stats into the lightweight [`ScheduleSample`] rows used
@@ -1002,10 +1354,14 @@ fn schedule_samples(stats: &[GenerativeRequestStats]) -> Vec<ScheduleSample> {
             predecessor: stats.turn_predecessor_delay,
             scheduling: stats.turn_scheduling_delay,
             turn_index: stats.info.turn_index,
+            preceding_nodes: stats.info.preceding_nodes,
             latency_ms: stats.request_latency.map(|secs| secs * 1000.0),
             prompt_tokens: stats.prompt_tokens.map(|n| n as f64),
+            output_tokens: stats.output_tokens.map(|n| n as f64),
             ttft_ms: stats.time_to_first_token_ms,
             itl_ms: stats.inter_token_latency_ms,
+            cached_tokens: stats.cached_tokens.map(|n| n as f64),
+            prefix_cache_hit_rate: stats.prefix_cache_hit_rate,
         })
         .collect()
 }
@@ -1020,10 +1376,14 @@ struct ScheduleSample {
     predecessor: Option<f64>,
     scheduling: Option<f64>,
     turn_index: u64,
+    preceding_nodes: u64,
     latency_ms: Option<f64>,
     prompt_tokens: Option<f64>,
+    output_tokens: Option<f64>,
     ttft_ms: Option<f64>,
     itl_ms: Option<f64>,
+    cached_tokens: Option<f64>,
+    prefix_cache_hit_rate: Option<f64>,
 }
 
 /// Python `DistributionSummary` shape for schedule-relative metrics.
@@ -1096,6 +1456,10 @@ pub struct TurnMetrics {
     pub prompt_token_count: StatusDistribution,
     pub time_to_first_token_ms: StatusDistribution,
     pub inter_token_latency_ms: StatusDistribution,
+    #[serde(default)]
+    pub cached_token_count: StatusDistribution,
+    #[serde(default)]
+    pub prefix_cache_hit_rate: StatusDistribution,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1142,68 +1506,58 @@ fn status_dist(
     }
 }
 
+/// Weighted counterpart of [`status_dist`]. Zero-weight samples are dropped,
+/// matching Python `from_values`' `combined_weights > 0` filter.
+fn status_dist_weighted(
+    samples: &[ScheduleSample],
+    confidence: Option<f64>,
+    pick: impl Fn(&ScheduleSample) -> Option<(f64, f64)>,
+) -> StatusDistribution {
+    let collect = |status: fn(&ScheduleSample) -> bool| -> Vec<(f64, f64)> {
+        samples
+            .iter()
+            .filter(|sample| status(sample))
+            .filter_map(&pick)
+            .filter(|(_, weight)| *weight > 0.0)
+            .collect()
+    };
+    let ok = collect(|sample| sample.successful);
+    let inc = collect(|sample| sample.incomplete);
+    let err = collect(|sample| sample.errored);
+    let all: Vec<(f64, f64)> = ok
+        .iter()
+        .chain(inc.iter())
+        .chain(err.iter())
+        .copied()
+        .collect();
+    StatusDistribution {
+        successful: Some(PyDistribution::from_weighted_values(
+            ok.iter().copied(),
+            None,
+            confidence,
+        )),
+        incomplete: Some(PyDistribution::from_weighted_values(
+            inc.iter().copied(),
+            None,
+            confidence,
+        )),
+        errored: Some(PyDistribution::from_weighted_values(
+            err.iter().copied(),
+            None,
+            confidence,
+        )),
+        total: Some(PyDistribution::from_weighted_values(
+            all.iter().copied(),
+            None,
+            confidence,
+        )),
+    }
+}
+
 /// Compute the full Python `DistributionSummary` shape (mean/median/mode/
 /// variance/percentiles, plus optional confidence intervals) from raw samples.
 fn py_distribution(values: &[f64], confidence: Option<f64>) -> PyDistribution {
-    if values.is_empty() {
-        return PyDistribution {
-            mean: 0.0,
-            median: 0.0,
-            mode: 0.0,
-            variance: 0.0,
-            std_dev: 0.0,
-            min: 0.0,
-            max: 0.0,
-            count: 0,
-            total_sum: 0.0,
-            percentiles: PyPercentiles::default(),
-            pdf: None,
-            mean_ci: None,
-            percentile_cis: None,
-        };
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let count = sorted.len() as u64;
-    let total_sum: f64 = sorted.iter().sum();
-    let mean = total_sum / count as f64;
-    let variance = sorted.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / count as f64;
-    let std_dev = variance.sqrt();
-    let percentiles = PyPercentiles {
-        p001: percentile_sorted(&sorted, 0.1),
-        p01: percentile_sorted(&sorted, 1.0),
-        p05: percentile_sorted(&sorted, 5.0),
-        p10: percentile_sorted(&sorted, 10.0),
-        p25: percentile_sorted(&sorted, 25.0),
-        p50: percentile_sorted(&sorted, 50.0),
-        p75: percentile_sorted(&sorted, 75.0),
-        p90: percentile_sorted(&sorted, 90.0),
-        p95: percentile_sorted(&sorted, 95.0),
-        p99: percentile_sorted(&sorted, 99.0),
-        p999: percentile_sorted(&sorted, 99.9),
-    };
-    let (mean_ci, percentile_cis) = match confidence {
-        Some(level) if count >= 2 => (
-            mean_confidence_interval(count, mean, std_dev, level),
-            Some(percentile_intervals(&sorted, level)),
-        ),
-        _ => (None, None),
-    };
-    PyDistribution {
-        mean,
-        median: percentiles.p50,
-        mode: mode_of(&sorted),
-        variance,
-        std_dev,
-        min: sorted[0],
-        max: *sorted.last().unwrap_or(&0.0),
-        count,
-        total_sum,
-        percentiles,
-        pdf: None,
-        mean_ci,
-        percentile_cis,
-    }
+    PyDistribution::from_weighted_values(values.iter().map(|value| (*value, 1.0)), None, confidence)
 }
 
 impl Default for PyDistribution {
@@ -1213,30 +1567,108 @@ impl Default for PyDistribution {
 }
 
 impl PyDistribution {
+    /// Unweighted samples, one observation per value.
     pub fn from_samples(values: &[f64], confidence: Option<f64>) -> Self {
         py_distribution(values, confidence)
     }
-}
 
-/// Most frequent value in a sorted slice (ties broken by first occurrence).
-fn mode_of(sorted: &[f64]) -> f64 {
-    let mut best = sorted[0];
-    let mut best_n = 0usize;
-    let mut current = sorted[0];
-    let mut current_n = 0usize;
-    for value in sorted {
-        if (*value - current).abs() <= f64::EPSILON {
-            current_n += 1;
-        } else {
-            current = *value;
-            current_n = 1;
+    /// Time-weighted rate distribution from `(timestamp, weight)` events.
+    pub fn from_rate_timings(events: &[(f64, f64)], start: f64, end: f64) -> Self {
+        rate_distribution(events, start, end)
+    }
+
+    /// Weighted samples, mirroring Python `DistributionSummary.from_values`.
+    ///
+    /// `count` overrides the default `round(sum(weights))`; rate distributions
+    /// pass their event count here. Confidence intervals are estimated only
+    /// when every original weight is exactly `1.0`, as Python's
+    /// `SampleUncertainty` does.
+    pub fn from_weighted_values(
+        input: impl IntoIterator<Item = (f64, f64)>,
+        count: Option<u64>,
+        confidence: Option<f64>,
+    ) -> Self {
+        let pdf = normalize_weighted(input, count);
+        if pdf.values.is_empty() {
+            return Self {
+                mean: 0.0,
+                median: 0.0,
+                mode: 0.0,
+                variance: 0.0,
+                std_dev: 0.0,
+                min: 0.0,
+                max: 0.0,
+                count: 0,
+                total_sum: 0.0,
+                percentiles: PyPercentiles::default(),
+                pdf: None,
+                mean_ci: None,
+                percentile_cis: None,
+            };
         }
-        if current_n > best_n {
-            best_n = current_n;
-            best = current;
+
+        let NormalizedPdf {
+            values,
+            probabilities,
+            count,
+            ci_values,
+        } = pdf;
+        let mean = values
+            .iter()
+            .zip(&probabilities)
+            .map(|(value, probability)| value * probability)
+            .sum::<f64>();
+        let variance = values
+            .iter()
+            .zip(&probabilities)
+            .map(|(value, probability)| (value - mean).powi(2) * probability)
+            .sum::<f64>();
+        let std_dev = variance.sqrt();
+        // numpy argmax: the first value with the largest probability.
+        let mut mode = values[0];
+        let mut best_probability = probabilities[0];
+        for (value, probability) in values.iter().zip(&probabilities).skip(1) {
+            if *probability > best_probability {
+                best_probability = *probability;
+                mode = *value;
+            }
+        }
+        let percentiles = PyPercentiles {
+            p001: percentile_from_pdf(&values, &probabilities, 0.001),
+            p01: percentile_from_pdf(&values, &probabilities, 0.01),
+            p05: percentile_from_pdf(&values, &probabilities, 0.05),
+            p10: percentile_from_pdf(&values, &probabilities, 0.10),
+            p25: percentile_from_pdf(&values, &probabilities, 0.25),
+            p50: percentile_from_pdf(&values, &probabilities, 0.50),
+            p75: percentile_from_pdf(&values, &probabilities, 0.75),
+            p90: percentile_from_pdf(&values, &probabilities, 0.90),
+            p95: percentile_from_pdf(&values, &probabilities, 0.95),
+            p99: percentile_from_pdf(&values, &probabilities, 0.99),
+            p999: percentile_from_pdf(&values, &probabilities, 0.999),
+        };
+        let (mean_ci, percentile_cis) = match (confidence, ci_values) {
+            (Some(level), Some(sorted)) if sorted.len() >= 2 => (
+                mean_confidence_interval(sorted.len() as u64, mean, std_dev, level),
+                Some(percentile_intervals(&sorted, level)),
+            ),
+            _ => (None, None),
+        };
+        Self {
+            mean,
+            median: percentiles.p50,
+            mode,
+            variance,
+            std_dev,
+            min: values[0],
+            max: values[values.len() - 1],
+            count,
+            total_sum: mean * count as f64,
+            percentiles,
+            pdf: None,
+            mean_ci,
+            percentile_cis,
         }
     }
-    best
 }
 
 /// Two-sided t-distribution confidence interval for the sample mean, matching
@@ -1391,9 +1823,141 @@ fn compile_turns(samples: &[ScheduleSample]) -> Option<Vec<TurnMetrics>> {
                     request_latency: status_dist(&at, None, |s| s.latency_ms),
                     prompt_token_count: status_dist(&at, None, |s| s.prompt_tokens),
                     time_to_first_token_ms: status_dist(&at, None, |s| s.ttft_ms),
-                    inter_token_latency_ms: status_dist(&at, None, |s| s.itl_ms),
+                    inter_token_latency_ms: status_dist_weighted(&at, None, |s| {
+                        s.itl_ms
+                            .zip(s.output_tokens)
+                            .map(|(itl, tokens)| (itl, (tokens - 1.0).max(0.0)))
+                    }),
+                    cached_token_count: status_dist(&at, None, |s| s.cached_tokens),
+                    prefix_cache_hit_rate: status_dist(&at, None, |s| s.prefix_cache_hit_rate),
                 }
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn approx(left: f64, right: f64) {
+        assert!((left - right).abs() < 1e-9, "expected {right}, got {left}");
+    }
+
+    fn stats(
+        ttft_ms: Option<f64>,
+        itl_ms: Option<f64>,
+        latency_s: Option<f64>,
+    ) -> GenerativeRequestStats {
+        let mut stats: GenerativeRequestStats = serde_json::from_value(json!({
+            "type_": "generative_request_stats",
+            "request_id": "r",
+            "info": {},
+            "input_metrics": {},
+            "output_metrics": {},
+        }))
+        .expect("minimal request stats deserialize");
+        stats.time_to_first_token_ms = ttft_ms;
+        stats.inter_token_latency_ms = itl_ms;
+        stats.request_latency = latency_s;
+        stats
+    }
+
+    /// Percentiles use Python's CDF nearest-rank selection, not interpolation.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn percentiles_select_from_the_cdf() {
+        let distribution = PyDistribution::from_samples(&[1.0, 2.0, 3.0, 4.0, 5.0], None);
+        assert_eq!(distribution.median, 3.0);
+        assert_eq!(distribution.percentiles.p10, 1.0);
+        assert_eq!(distribution.percentiles.p25, 2.0);
+        assert_eq!(distribution.percentiles.p50, 3.0);
+        assert_eq!(distribution.percentiles.p75, 4.0);
+        assert_eq!(distribution.percentiles.p90, 5.0);
+        assert_eq!(distribution.percentiles.p95, 5.0);
+        assert_eq!(distribution.percentiles.p99, 5.0);
+        assert_eq!(distribution.count, 5);
+        approx(distribution.total_sum, 15.0);
+
+        let flat = DistributionStats::from_samples(vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(flat.median, Some(3.0));
+        assert_eq!(flat.p95(), Some(5.0));
+    }
+
+    /// Weights merge duplicates, drop non-positive entries, and fall back to
+    /// uniform probabilities when the surviving total is negligible.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn weighted_pdf_matches_python_from_values() {
+        let weighted = PyDistribution::from_weighted_values([(1.0, 1.0), (2.0, 3.0)], None, None);
+        approx(weighted.mean, 1.75);
+        assert_eq!(weighted.mode, 2.0);
+        assert_eq!(weighted.median, 2.0);
+        assert_eq!(weighted.count, 4);
+        approx(weighted.total_sum, 7.0);
+
+        let duplicates =
+            PyDistribution::from_weighted_values([(1.0, 1.0), (1.0, 1.0), (2.0, 1.0)], None, None);
+        assert_eq!(duplicates.count, 3);
+        assert_eq!(duplicates.median, 1.0);
+        approx(duplicates.mean, 4.0 / 3.0);
+
+        let zero_weight =
+            PyDistribution::from_weighted_values([(1.0, 0.0), (2.0, 1.0)], None, None);
+        assert_eq!(zero_weight.count, 1);
+        assert_eq!(zero_weight.median, 2.0);
+
+        let uniform = PyDistribution::from_weighted_values([(1.0, 1e-7), (2.0, 1e-7)], None, None);
+        assert_eq!(uniform.percentiles.p50, 1.0);
+        assert_eq!(uniform.count, 0);
+    }
+
+    /// Rate samples carry duration weights and use midpoint interval lengths.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn rate_distribution_is_time_weighted() {
+        let rate = rate_distribution(&[(1.0, 1.0), (3.0, 1.0)], 0.0, 4.0);
+        assert_eq!(rate.count, 2);
+        approx(rate.mean, 0.5);
+        approx(rate.total_sum, 1.0);
+        approx(rate.median, 2.0 / 3.0);
+        approx(rate.min, 0.0);
+    }
+
+    /// Combined attainment needs every objective evaluable and true; errored
+    /// requests stay in each per-objective denominator.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn goodput_denominators_are_per_objective() {
+        let slo = GoodputSlo {
+            ttft_ms: Some(200.0),
+            tpot_ms: Some(100.0),
+            e2el_ms: Some(2000.0),
+        };
+        let conforming = stats(Some(100.0), Some(10.0), Some(1.0));
+        let undetermined = stats(None, Some(10.0), Some(1.0));
+        let errored = stats(None, None, None);
+
+        let successful = [conforming, undetermined];
+        let errored = [errored];
+        let outcome = evaluate_goodput(Some(&slo), &successful, &errored);
+        assert_eq!(outcome.conforming.len(), 1);
+        assert_eq!(outcome.determined, 2);
+        approx(outcome.attainment.expect("attainment"), 0.5);
+
+        let by_metric = outcome.by_metric.expect("by-metric summaries");
+        let ttft = &by_metric["ttft_ms"];
+        assert_eq!(ttft.conforming_requests, 1);
+        assert_eq!(ttft.determined_requests, 2);
+        approx(ttft.attainment.expect("ttft attainment"), 0.5);
+        let tpot = &by_metric["tpot_ms"];
+        assert_eq!(tpot.conforming_requests, 2);
+        assert_eq!(tpot.determined_requests, 3);
+        approx(tpot.attainment.expect("tpot attainment"), 2.0 / 3.0);
+    }
 }

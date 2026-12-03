@@ -261,7 +261,7 @@ fn request_transition_start(
     }
 }
 
-/// Completion time of the request after which `remaining == phase_requests + 1`.
+/// Completion time of the request after which `remaining == phase_requests`.
 fn request_transition_end(
     phase_requests: Option<u64>,
     max_requests: Option<u64>,
@@ -273,7 +273,9 @@ fn request_transition_end(
     let Some(total) = max_requests else {
         return (None, true);
     };
-    let processed = total.saturating_sub(n + 1);
+    // Python fires when `remaining_requests == phase_requests` on a terminal
+    // update, i.e. once `total - processed == n`.
+    let processed = total.saturating_sub(n);
     if processed >= 1 && spans.len() as u64 >= processed {
         (spans[(processed - 1) as usize].end, false)
     } else {
@@ -324,6 +326,41 @@ mod tests {
         assert_eq!(percent.value, None);
         let (duration, _) = percent.compute_limits(None, Some(200.0));
         assert_eq!(duration, Some(20.0));
+    }
+
+    /// Request-count cooldown ends after `total - phase` requests complete.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn request_count_cooldown_measures_six_of_ten() {
+        let spans: Vec<RequestSpan> = (0..10)
+            .map(|index| RequestSpan {
+                start: Some(index as f64),
+                end: Some(index as f64 + 0.5),
+            })
+            .collect();
+        let window = resolve_measurement_window(
+            0.0,
+            &TransientPhaseConfig::from_number(2.0),
+            &TransientPhaseConfig::from_number(2.0),
+            Some(10),
+            None,
+            &spans,
+        );
+        assert!((window.measure_start - 2.0).abs() < 1e-9);
+        assert!((window.measure_end - 7.5).abs() < 1e-9);
+        let measured = spans
+            .iter()
+            .filter(|span| {
+                event_overlaps(
+                    span.start,
+                    span.end,
+                    window.measure_start,
+                    window.measure_end,
+                )
+            })
+            .count();
+        assert_eq!(measured, 6);
     }
 
     /// Warmup and cooldown durations are the measured gaps, including zero.

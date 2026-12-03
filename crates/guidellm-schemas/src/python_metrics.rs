@@ -3,11 +3,16 @@
 //! The live run loop keeps the flat [`crate::GenerativeMetrics`] shape. This
 //! module is what `benchmarks.json` stores so Python `model_validate` accepts it.
 
+use indexmap::IndexMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
-use crate::{GenerativeRequestStats, PyDistribution, StatusDistribution, TurnMetrics, TurnTotals};
+use crate::metrics::rate_distribution;
+use crate::{
+    evaluate_goodput, GenerativeRequestStats, GoodputOutcome, GoodputSlo, PyDistribution,
+    SloAttainmentSummary, StatusDistribution, TurnMetrics, TurnTotals,
+};
 
 /// Input / output / total distributions inside a modality summary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,10 +43,14 @@ pub struct PythonGenerativeMetrics {
     pub turn_predecessor_delay: Option<StatusDistribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_scheduling_delay: Option<StatusDistribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_dispatch_delay: Option<PyDistribution>,
     pub request_streaming_iterations_count: StatusDistribution,
     pub prompt_token_count: StatusDistribution,
     pub output_token_count: StatusDistribution,
     pub total_token_count: StatusDistribution,
+    pub cached_token_count: StatusDistribution,
+    pub prefix_cache_hit_rate: StatusDistribution,
     pub time_to_first_token_ms: StatusDistribution,
     pub time_to_first_output_token_ms: StatusDistribution,
     pub time_per_output_token_ms: StatusDistribution,
@@ -66,6 +75,10 @@ pub struct PythonGenerativeMetrics {
     pub slo_determined_requests: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_goodput: Option<StatusDistribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_token_goodput: Option<StatusDistribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slo_attainment_by_metric: Option<IndexMap<String, SloAttainmentSummary>>,
 }
 
 impl<'de> Deserialize<'de> for PythonGenerativeMetrics {
@@ -87,10 +100,14 @@ fn from_metrics_value(value: &Value) -> Result<PythonGenerativeMetrics, String> 
         request_scheduled_latency: take_opt(value, "request_scheduled_latency")?,
         turn_predecessor_delay: take_opt(value, "turn_predecessor_delay")?,
         turn_scheduling_delay: take_opt(value, "turn_scheduling_delay")?,
+        root_dispatch_delay: take_opt(value, "root_dispatch_delay")?,
         request_streaming_iterations_count: take(value, "request_streaming_iterations_count")?,
         prompt_token_count: take(value, "prompt_token_count")?,
         output_token_count: take(value, "output_token_count")?,
         total_token_count: take(value, "total_token_count")?,
+        cached_token_count: take_opt(value, "cached_token_count")?.unwrap_or_else(zero_status),
+        prefix_cache_hit_rate: take_opt(value, "prefix_cache_hit_rate")?
+            .unwrap_or_else(zero_status),
         time_to_first_token_ms: take(value, "time_to_first_token_ms")?,
         time_to_first_output_token_ms: take(value, "time_to_first_output_token_ms")?,
         time_per_output_token_ms: take(value, "time_per_output_token_ms")?,
@@ -111,6 +128,8 @@ fn from_metrics_value(value: &Value) -> Result<PythonGenerativeMetrics, String> 
         slo_attainment: take_opt(value, "slo_attainment")?,
         slo_determined_requests: take_opt(value, "slo_determined_requests")?.unwrap_or(0),
         request_goodput: take_opt(value, "request_goodput")?,
+        output_token_goodput: take_opt(value, "output_token_goodput")?,
+        slo_attainment_by_metric: take_opt(value, "slo_attainment_by_metric")?,
     })
 }
 
@@ -139,9 +158,9 @@ impl Default for PythonGenerativeMetrics {
             measure_start: 0.0,
             measure_end: 0.0,
             confidence: None,
-            slo_attainment: None,
-            slo_determined_requests: 0,
-            goodput_per_second: None,
+            slo: None,
+            defines_arrival_schedule: false,
+            root_dispatch_delay: None,
             turns: None,
             schedule: None,
         })
@@ -156,9 +175,9 @@ pub struct PythonMetricSources<'a> {
     pub measure_start: f64,
     pub measure_end: f64,
     pub confidence: Option<f64>,
-    pub slo_attainment: Option<f64>,
-    pub slo_determined_requests: u64,
-    pub goodput_per_second: Option<f64>,
+    pub slo: Option<&'a GoodputSlo>,
+    pub defines_arrival_schedule: bool,
+    pub root_dispatch_delay: Option<PyDistribution>,
     pub turns: Option<Vec<TurnMetrics>>,
     pub schedule: Option<ScheduleDists>,
 }
@@ -172,32 +191,30 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
         measure_start,
         measure_end,
         confidence,
-        slo_attainment,
-        slo_determined_requests,
-        goodput_per_second,
+        slo,
+        defines_arrival_schedule,
+        root_dispatch_delay,
         turns,
         schedule,
     } = src;
-    let duration = (measure_end - measure_start).max(0.0);
     let request_totals = TurnTotals {
         successful: successful.len() as u64,
         incomplete: incomplete.len() as u64,
         errored: errored.len() as u64,
         total: (successful.len() + incomplete.len() + errored.len()) as u64,
     };
-    // One sample (count/duration), not a time-weighted PDF. Enough for the schema.
-    let rate = |items: &[GenerativeRequestStats]| {
-        if duration <= 0.0 {
-            Vec::new()
-        } else {
-            vec![items.len() as f64 / duration]
-        }
-    };
-    let requests_per_second = from_groups(
-        &rate(successful),
-        &rate(incomplete),
-        &rate(errored),
-        confidence,
+    let requests_per_second = rate_status(
+        successful.iter(),
+        incomplete.iter(),
+        errored.iter(),
+        measure_start,
+        measure_end,
+        |stats| {
+            stats
+                .request_end_time
+                .map(|time| vec![(time, 1.0)])
+                .unwrap_or_default()
+        },
     );
     let request_concurrency = concurrency_dist(
         successful,
@@ -210,9 +227,16 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
     let pick = |f: fn(&GenerativeRequestStats) -> Option<f64>| {
         status_from(successful, incomplete, errored, confidence, f)
     };
-    let prompt_token_count = pick(|s| s.prompt_tokens.map(|n| n as f64));
-    let output_token_count = pick(|s| s.output_tokens.map(|n| n as f64));
-    let total_token_count = pick(|s| s.total_tokens.map(|n| n as f64));
+    // Upstream coalesces missing token counts to zero; cache metrics below
+    // keep `None` because an unreported cached count is not a measured zero.
+    let prompt_token_count = pick(|s| Some(s.prompt_tokens.unwrap_or(0) as f64));
+    let output_token_count = pick(|s| Some(s.output_tokens.unwrap_or(0) as f64));
+    let total_token_count = pick(|s| Some(s.total_tokens.unwrap_or(0) as f64));
+    let cached_token_count = pick(|s| s.cached_tokens.map(|n| n as f64));
+    let prefix_cache_hit_rate = pick(|s| s.prefix_cache_hit_rate);
+    // E2E, TPOT, and ITL omit missing measurements rather than recording an
+    // invented zero. This is narrower than upstream's `or 0.0` coalescing and
+    // keeps counts honest when a request has no timing.
     let request_latency = pick(|s| s.request_latency);
     let text_tokens = summary_pair(&prompt_token_count, &output_token_count, &total_token_count);
     let text = json!({
@@ -231,6 +255,41 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
             s.output_metrics.tool_call_count.map(|n| n as f64)
         }),
     });
+
+    let GoodputOutcome {
+        conforming,
+        attainment,
+        determined,
+        by_metric,
+    } = evaluate_goodput(slo, successful, errored);
+    let request_goodput = (determined > 0).then(|| {
+        rate_status(
+            conforming.iter().copied(),
+            std::iter::empty(),
+            std::iter::empty(),
+            measure_start,
+            measure_end,
+            |stats| {
+                stats
+                    .request_end_time
+                    .map(|time| vec![(time, 1.0)])
+                    .unwrap_or_default()
+            },
+        )
+    });
+    // Missing usage becomes a zero-token timing, matching upstream, so the
+    // token goodput distribution is still emitted once attainment is known.
+    let output_token_goodput = (determined > 0).then(|| {
+        rate_status(
+            conforming.iter().copied(),
+            std::iter::empty(),
+            std::iter::empty(),
+            measure_start,
+            measure_end,
+            |stats| stats.output_tokens_timings(),
+        )
+    });
+
     PythonGenerativeMetrics {
         request_totals,
         requests_per_second,
@@ -240,28 +299,68 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
         request_scheduled_latency: schedule.as_ref().map(|s| s.scheduled.clone()),
         turn_predecessor_delay: schedule.as_ref().map(|s| s.predecessor.clone()),
         turn_scheduling_delay: schedule.as_ref().map(|s| s.scheduling.clone()),
+        root_dispatch_delay: if defines_arrival_schedule {
+            root_dispatch_delay
+        } else {
+            None
+        },
         request_streaming_iterations_count: pick(|s| Some(s.info.timings.token_iterations as f64)),
         prompt_token_count,
         output_token_count,
         total_token_count,
+        cached_token_count,
+        prefix_cache_hit_rate,
         time_to_first_token_ms: pick(|s| s.time_to_first_token_ms),
         time_to_first_output_token_ms: pick(|s| s.time_to_first_output_token_ms),
-        time_per_output_token_ms: pick(|s| s.time_per_output_token_ms),
-        inter_token_latency_ms: pick(|s| s.inter_token_latency_ms),
-        // Websocket RTT is unused. The keys are still required, so they are zeros.
+        time_per_output_token_ms: weighted_status(successful, incomplete, errored, |s| {
+            s.time_per_output_token_ms
+                .zip(s.output_tokens)
+                .map(|(tpot, tokens)| (tpot, tokens as f64))
+        }),
+        inter_token_latency_ms: weighted_status(successful, incomplete, errored, |s| {
+            s.inter_token_latency_ms
+                .zip(s.output_tokens)
+                .map(|(itl, tokens)| (itl, (tokens as f64 - 1.0).max(0.0)))
+        }),
+        // Websocket RTT is unused. The keys are still required, so they are empty.
         time_to_last_round_trip_ms: zero_status(),
         avg_round_trip_time_ms: zero_status(),
-        prompt_tokens_per_second: rate_status(successful, incomplete, errored, confidence, |s| {
-            token_rate(s.prompt_tokens, s.request_latency)
+        prompt_tokens_per_second: rate_status(
+            successful.iter(),
+            incomplete.iter(),
+            errored.iter(),
+            measure_start,
+            measure_end,
+            |stats| stats.prompt_tokens_timing().into_iter().collect(),
+        ),
+        output_tokens_per_second: rate_status(
+            successful.iter(),
+            incomplete.iter(),
+            errored.iter(),
+            measure_start,
+            measure_end,
+            |stats| stats.output_tokens_timings(),
+        ),
+        tokens_per_second: rate_status(
+            successful.iter(),
+            incomplete.iter(),
+            errored.iter(),
+            measure_start,
+            measure_end,
+            |stats| stats.total_tokens_timings(),
+        ),
+        output_tokens_per_iteration: flat_status(successful, incomplete, errored, None, |s| {
+            s.output_tokens_timings()
+                .into_iter()
+                .map(|(_, tokens)| tokens)
+                .collect()
         }),
-        output_tokens_per_second: rate_status(successful, incomplete, errored, confidence, |s| {
-            token_rate(s.output_tokens, s.request_latency)
+        iter_tokens_per_iteration: flat_status(successful, incomplete, errored, None, |s| {
+            s.iter_tokens_timings()
+                .into_iter()
+                .map(|(_, tokens)| tokens)
+                .collect()
         }),
-        tokens_per_second: rate_status(successful, incomplete, errored, confidence, |s| {
-            token_rate(s.total_tokens, s.request_latency)
-        }),
-        output_tokens_per_iteration: pick(|s| s.output_tokens_per_iteration),
-        iter_tokens_per_iteration: pick(|s| s.iter_tokens_per_iteration),
         text,
         // Modality blocks are raw JSON so unused inners stay null without extra types.
         image: json!({"tokens": null, "images": null, "pixels": null, "bytes": null}),
@@ -269,9 +368,11 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
         audio: json!({"tokens": null, "samples": null, "seconds": null, "bytes": null}),
         tool_call,
         turns,
-        slo_attainment,
-        slo_determined_requests,
-        request_goodput: goodput_per_second.map(point_status),
+        slo_attainment: attainment,
+        slo_determined_requests: determined,
+        request_goodput,
+        output_token_goodput,
+        slo_attainment_by_metric: by_metric,
     }
 }
 
@@ -282,14 +383,6 @@ pub struct ScheduleDists {
     pub scheduled: StatusDistribution,
     pub predecessor: StatusDistribution,
     pub scheduling: StatusDistribution,
-}
-
-/// `tokens / latency`, or `None` if either is missing/non-positive.
-fn token_rate(tokens: Option<u64>, latency: Option<f64>) -> Option<f64> {
-    match (tokens, latency) {
-        (Some(n), Some(lat)) if lat > 0.0 => Some(n as f64 / lat),
-        _ => None,
-    }
 }
 
 fn status_from(
@@ -305,14 +398,108 @@ fn status_from(
     from_groups(&s, &i, &e, confidence)
 }
 
-fn rate_status(
+/// Flatten a list of values per request into one distribution per status.
+fn flat_status(
     successful: &[GenerativeRequestStats],
     incomplete: &[GenerativeRequestStats],
     errored: &[GenerativeRequestStats],
     confidence: Option<f64>,
-    pick: impl Fn(&GenerativeRequestStats) -> Option<f64>,
+    values_of: impl Fn(&GenerativeRequestStats) -> Vec<f64>,
 ) -> StatusDistribution {
-    status_from(successful, incomplete, errored, confidence, pick)
+    let values_of = &values_of;
+    let collect = |items: &[GenerativeRequestStats]| -> Vec<f64> {
+        items.iter().flat_map(values_of).collect()
+    };
+    from_groups(
+        &collect(successful),
+        &collect(incomplete),
+        &collect(errored),
+        confidence,
+    )
+}
+
+/// Weighted per-request distribution (ITL/TPOT), excluding missing values.
+fn weighted_status(
+    successful: &[GenerativeRequestStats],
+    incomplete: &[GenerativeRequestStats],
+    errored: &[GenerativeRequestStats],
+    pick: impl Fn(&GenerativeRequestStats) -> Option<(f64, f64)>,
+) -> StatusDistribution {
+    let collect = |items: &[GenerativeRequestStats]| -> Vec<(f64, f64)> {
+        items
+            .iter()
+            .filter_map(&pick)
+            .filter(|(_, weight)| *weight > 0.0)
+            .collect()
+    };
+    from_groups_weighted(
+        &collect(successful),
+        &collect(incomplete),
+        &collect(errored),
+    )
+}
+
+fn from_groups_weighted(
+    s: &[(f64, f64)],
+    i: &[(f64, f64)],
+    e: &[(f64, f64)],
+) -> StatusDistribution {
+    let mut all = Vec::with_capacity(s.len() + i.len() + e.len());
+    all.extend_from_slice(s);
+    all.extend_from_slice(i);
+    all.extend_from_slice(e);
+    StatusDistribution {
+        successful: Some(PyDistribution::from_weighted_values(
+            s.iter().copied(),
+            None,
+            None,
+        )),
+        incomplete: Some(PyDistribution::from_weighted_values(
+            i.iter().copied(),
+            None,
+            None,
+        )),
+        errored: Some(PyDistribution::from_weighted_values(
+            e.iter().copied(),
+            None,
+            None,
+        )),
+        total: Some(PyDistribution::from_weighted_values(
+            all.iter().copied(),
+            None,
+            None,
+        )),
+    }
+}
+
+/// Time-weighted per-second distribution over extracted event timings.
+fn rate_status<'a>(
+    successful: impl IntoIterator<Item = &'a GenerativeRequestStats>,
+    incomplete: impl IntoIterator<Item = &'a GenerativeRequestStats>,
+    errored: impl IntoIterator<Item = &'a GenerativeRequestStats>,
+    start: f64,
+    end: f64,
+    extract: impl Fn(&GenerativeRequestStats) -> Vec<(f64, f64)>,
+) -> StatusDistribution {
+    let ok: Vec<&GenerativeRequestStats> = successful.into_iter().collect();
+    let inc: Vec<&GenerativeRequestStats> = incomplete.into_iter().collect();
+    let err: Vec<&GenerativeRequestStats> = errored.into_iter().collect();
+    let total: Vec<&GenerativeRequestStats> = ok
+        .iter()
+        .chain(inc.iter())
+        .chain(err.iter())
+        .copied()
+        .collect();
+    let build = |items: &[&GenerativeRequestStats]| {
+        let events: Vec<(f64, f64)> = items.iter().flat_map(|stats| extract(stats)).collect();
+        rate_distribution(&events, start, end)
+    };
+    StatusDistribution {
+        successful: Some(build(&ok)),
+        incomplete: Some(build(&inc)),
+        errored: Some(build(&err)),
+        total: Some(build(&total)),
+    }
 }
 
 fn values(
@@ -337,10 +524,6 @@ fn from_groups(s: &[f64], i: &[f64], e: &[f64], confidence: Option<f64>) -> Stat
 
 fn zero_status() -> StatusDistribution {
     from_groups(&[], &[], &[], None)
-}
-
-fn point_status(value: f64) -> StatusDistribution {
-    from_groups(&[value], &[], &[], None)
 }
 
 /// For each request starting inside the window, count how many requests

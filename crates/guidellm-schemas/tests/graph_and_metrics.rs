@@ -237,3 +237,231 @@ fn warmup_window_splits_request_and_token_events() {
     assert!((window.warmup_duration() - 20.0).abs() < 1e-9);
     assert_eq!(window.cooldown_duration(), 0.0);
 }
+
+/// Per-request cache fields and Python-shaped distributions: missing cached
+/// counts are skipped, prompt-zero hit rates are `None`, and weighted ITL
+/// counts follow `output_tokens - 1`.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn python_metrics_cache_and_weighted_itl() {
+    let mut first = completed(10, 5, RequestStatus::Completed);
+    if let Some(response) = &mut first.response {
+        response.input_metrics.cached_tokens = Some(4);
+    }
+    let first_stats = GenerativeRequestStats::from_result(&first, true);
+    assert_eq!(first_stats.cached_tokens, Some(4));
+    assert!((first_stats.prefix_cache_hit_rate.unwrap() - 0.4).abs() < 1e-9);
+
+    let second = completed(0, 1, RequestStatus::Completed);
+    let second_stats = GenerativeRequestStats::from_result(&second, true);
+    assert_eq!(second_stats.cached_tokens, None);
+    assert_eq!(second_stats.prefix_cache_hit_rate, None);
+
+    let mut errored = completed(3, 2, RequestStatus::Errored);
+    errored.response = None;
+    errored.info.timings.request_start = None;
+    errored.info.timings.request_end = None;
+    errored.info.timings.first_token_iteration = None;
+    errored.info.timings.last_token_iteration = None;
+    let errored_stats = GenerativeRequestStats::from_result(&errored, true);
+
+    let metrics = guidellm_schemas::compile_python_metrics(guidellm_schemas::PythonMetricSources {
+        successful: &[first_stats, second_stats],
+        incomplete: &[],
+        errored: std::slice::from_ref(&errored_stats),
+        measure_start: 10.0,
+        measure_end: 12.0,
+        confidence: None,
+        slo: None,
+        defines_arrival_schedule: false,
+        root_dispatch_delay: None,
+        turns: None,
+        schedule: None,
+    });
+
+    let cached = metrics
+        .cached_token_count
+        .successful
+        .expect("successful cache");
+    assert_eq!(cached.count, 1);
+    assert_eq!(cached.mean, 4.0);
+    let hit_rate = metrics
+        .prefix_cache_hit_rate
+        .successful
+        .expect("successful hit rate");
+    assert_eq!(hit_rate.count, 1);
+    assert!((hit_rate.mean - 0.4).abs() < 1e-9);
+
+    let itl = metrics
+        .inter_token_latency_ms
+        .successful
+        .expect("successful ITL");
+    assert_eq!(itl.count, 4);
+    assert!((itl.mean - 250.0).abs() < 1e-9);
+
+    let latency = metrics.request_latency.errored.expect("errored latency");
+    assert_eq!(latency.count, 0);
+    assert_eq!(
+        metrics
+            .time_per_output_token_ms
+            .errored
+            .expect("errored TPOT")
+            .count,
+        0
+    );
+    assert_eq!(
+        metrics
+            .inter_token_latency_ms
+            .errored
+            .expect("errored ITL")
+            .count,
+        0
+    );
+
+    let rps = metrics.requests_per_second.total.expect("total rps");
+    // The errored request still has a resolve_end timestamp, so it counts in
+    // the rate distribution even though its latency sample was excluded.
+    assert_eq!(rps.count, 3);
+    assert!((rps.mean - 1.5).abs() < 1e-9);
+
+    let otps = metrics
+        .output_tokens_per_second
+        .total
+        .expect("total output tokens/sec");
+    assert_eq!(otps.count, 6);
+    assert!((otps.mean - 3.0).abs() < 1e-9);
+}
+
+/// Root dispatch delay only includes first-turn requests with a delay.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn root_dispatch_delay_uses_preceding_nodes() {
+    let mut root = completed(4, 2, RequestStatus::Completed);
+    root.info.timings.targeted_start = Some(9.5);
+    root.info.preceding_nodes = 0;
+    let mut child = completed(4, 2, RequestStatus::Completed);
+    child.info.timings.targeted_start = Some(11.0);
+    child.info.preceding_nodes = 1;
+
+    let mut acc = MetricsAccumulator::new(true).with_schedule(true, None);
+    acc.update(&root);
+    acc.update(&child);
+    let (metrics, _) = acc.compile_window(
+        &MeasurementWindow {
+            request_start: 9.5,
+            request_end: 12.0,
+            measure_start: 9.5,
+            measure_end: 12.0,
+        },
+        None,
+    );
+    let delay = metrics.root_dispatch_delay.expect("root dispatch delay");
+    assert_eq!(delay.count, 1);
+    assert!((delay.mean - 0.5).abs() < 1e-9);
+}
+
+/// Per-turn metrics carry cache distributions alongside the existing fields.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn turn_metrics_include_cache_distributions() {
+    let mut first = completed(8, 2, RequestStatus::Completed);
+    first.info.turn_index = 0;
+    if let Some(response) = &mut first.response {
+        response.input_metrics.cached_tokens = Some(4);
+    }
+    let mut second = completed(8, 2, RequestStatus::Completed);
+    second.info.turn_index = 1;
+    second.info.timings.request_start = Some(20.0);
+    second.info.timings.request_end = Some(22.0);
+    if let Some(response) = &mut second.response {
+        response.input_metrics.cached_tokens = Some(2);
+    }
+
+    let mut acc = MetricsAccumulator::new(true);
+    acc.update(&first);
+    acc.update(&second);
+    let (metrics, _) = acc.compile();
+    let turns = metrics.turns.expect("multi-turn metrics");
+    assert_eq!(turns.len(), 2);
+
+    let turn_zero = turns[0]
+        .cached_token_count
+        .successful
+        .as_ref()
+        .expect("turn 0 cache");
+    assert_eq!(turn_zero.count, 1);
+    assert_eq!(turn_zero.mean, 4.0);
+    let hit_zero = turns[0]
+        .prefix_cache_hit_rate
+        .successful
+        .as_ref()
+        .expect("turn 0 hit rate");
+    assert!((hit_zero.mean - 0.5).abs() < 1e-9);
+
+    let turn_one = turns[1]
+        .cached_token_count
+        .successful
+        .as_ref()
+        .expect("turn 1 cache");
+    assert_eq!(turn_one.mean, 2.0);
+    let hit_one = turns[1]
+        .prefix_cache_hit_rate
+        .successful
+        .as_ref()
+        .expect("turn 1 hit rate");
+    assert!((hit_one.mean - 0.25).abs() < 1e-9);
+}
+
+/// Python-shaped goodput uses time-weighted rates and per-objective counts.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn python_metrics_goodput_and_slo() {
+    let successful =
+        GenerativeRequestStats::from_result(&completed(8, 2, RequestStatus::Completed), true);
+    let mut errored = completed(3, 0, RequestStatus::Errored);
+    errored.response = None;
+    let errored = GenerativeRequestStats::from_result(&errored, true);
+
+    let slo = guidellm_schemas::GoodputSlo {
+        ttft_ms: Some(300.0),
+        tpot_ms: Some(2000.0),
+        e2el_ms: Some(3000.0),
+    };
+    let metrics = guidellm_schemas::compile_python_metrics(guidellm_schemas::PythonMetricSources {
+        successful: std::slice::from_ref(&successful),
+        incomplete: &[],
+        errored: std::slice::from_ref(&errored),
+        measure_start: 10.0,
+        measure_end: 12.0,
+        confidence: None,
+        slo: Some(&slo),
+        defines_arrival_schedule: false,
+        root_dispatch_delay: None,
+        turns: None,
+        schedule: None,
+    });
+
+    assert!((metrics.slo_attainment.expect("attainment") - 0.5).abs() < 1e-9);
+    assert_eq!(metrics.slo_determined_requests, 2);
+
+    let request = metrics.request_goodput.expect("request goodput");
+    let request_success = request.successful.expect("successful goodput");
+    assert_eq!(request_success.count, 1);
+    assert!((request_success.mean - 0.5).abs() < 1e-9);
+
+    let token = metrics.output_token_goodput.expect("output token goodput");
+    let token_success = token.successful.expect("successful token goodput");
+    assert_eq!(token_success.count, 2);
+    assert!((token_success.mean - 1.0).abs() < 1e-9);
+
+    let by_metric = metrics
+        .slo_attainment_by_metric
+        .expect("per-objective attainment");
+    assert_eq!(by_metric.len(), 3);
+    assert_eq!(by_metric["ttft_ms"].determined_requests, 2);
+    assert!((by_metric["e2el_ms"].attainment.expect("e2el") - 0.5).abs() < 1e-9);
+}

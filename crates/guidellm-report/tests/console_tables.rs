@@ -198,3 +198,55 @@ fn console_labels_users_strategy() {
     );
     assert!(!text.contains("concurrent@1"));
 }
+
+/// Prefix-cache, goodput, and per-objective SLO columns render when present.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn console_shows_cache_and_slo_tables() {
+    let report = serde_json::json!({
+        "benchmarks": [{
+            "type_": "generative_benchmark",
+            "config": {
+                "strategy": {"type_": "concurrent", "streams": 1},
+                "slo": {"ttft_ms": 200.0, "tpot_ms": 100.0}
+            },
+            "metrics": {
+                "request_totals": {"successful": 1, "incomplete": 0, "errored": 0, "total": 1},
+                "prompt_token_count": {
+                    "successful": {"mean": 8.0, "median": 8.0, "count": 1, "total_sum": 8.0,
+                        "percentiles": {"p95": 8.0}}
+                },
+                "output_token_count": {
+                    "successful": {"mean": 4.0, "median": 4.0, "count": 1, "total_sum": 4.0,
+                        "percentiles": {"p95": 4.0}}
+                },
+                "total_token_count": {
+                    "successful": {"mean": 12.0, "median": 12.0, "count": 1, "total_sum": 12.0,
+                        "percentiles": {"p95": 12.0}}
+                },
+                "prefix_cache_hit_rate": {
+                    "successful": {"mean": 0.5, "median": 0.5, "count": 1, "total_sum": 0.5,
+                        "percentiles": {"p95": 0.5}}
+                },
+                "slo_attainment": 0.75,
+                "request_goodput": {"total": {"mean": 1.5, "count": 2}},
+                "output_token_goodput": {"successful": {"mean": 3.0, "count": 4}},
+                "slo_attainment_by_metric": {
+                    "ttft_ms": {"conforming_requests": 3, "determined_requests": 4, "attainment": 0.75},
+                    "tpot_ms": {"conforming_requests": 1, "determined_requests": 2, "attainment": 0.5}
+                }
+            }
+        }]
+    });
+    let mut buf = Vec::new();
+    guidellm_report::print_console_from_json_value_to(&mut buf, &report).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.contains("Prefix Cache"));
+    assert!(text.contains("Hit Rate"));
+    assert!(text.contains("Per-Objective SLO Attainment"));
+    assert!(text.contains("Goodput"));
+    assert!(text.contains("TTFT"));
+    assert!(text.contains("TPOT"));
+    assert!(text.contains("ms/token"));
+}

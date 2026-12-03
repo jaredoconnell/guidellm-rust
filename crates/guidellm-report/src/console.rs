@@ -197,7 +197,10 @@ fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io:
     print_python_latency(out, benches, color)?;
     writeln!(out)?;
     print_python_throughput(out, benches, color)?;
-    writeln!(out)?;
+    if python_has_slo(benches) {
+        writeln!(out)?;
+        print_python_slo_attainment(out, benches, color)?;
+    }
     Ok(())
 }
 
@@ -870,6 +873,31 @@ fn py_mean(dist: Option<&Value>) -> Option<f64> {
     dist.and_then(|d| py_f64(d.get("mean")))
 }
 
+fn py_count(dist: Option<&Value>) -> u64 {
+    dist.and_then(|d| d.get("count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// Whether any benchmark has a measured prefix-cache hit-rate distribution.
+fn python_has_cache_stats(benches: &[Value]) -> bool {
+    benches.iter().any(|bench| {
+        let metrics = bench.get("metrics").unwrap_or(&Value::Null);
+        py_count(py_status_dist(
+            metrics,
+            "prefix_cache_hit_rate",
+            "successful",
+        )) > 0
+    })
+}
+
+/// Whether any benchmark configured latency objectives.
+fn python_has_slo(benches: &[Value]) -> bool {
+    benches
+        .iter()
+        .any(|bench| bench.pointer("/config/slo").is_some_and(Value::is_object))
+}
+
 /// `Run Summary Info` table, reading directly from raw Python-shaped JSON
 /// (used when rendering a `benchmarks.json` without the typed Rust schema).
 fn print_python_run_summary(
@@ -1012,30 +1040,52 @@ fn print_python_request_counts(
     benches: &[Value],
     color: bool,
 ) -> io::Result<()> {
-    let headers = vec![
+    let show_cache = python_has_cache_stats(benches);
+    let mut headers = vec![
         vec!["Benchmark", "Strategy", ""],
         vec!["Input Tok", "Per Req", "Mdn"],
         vec!["", "", "p95"],
+    ];
+    if show_cache {
+        headers.extend([
+            vec!["Prefix Cache", "Hit Rate", "Mean"],
+            vec!["", "", "Mdn"],
+            vec!["", "", "p95"],
+        ]);
+    }
+    headers.extend([
         vec!["Output Tok", "Per Req", "Mdn"],
         vec!["", "", "p95"],
         vec!["Total Tok", "Per Req", "Mdn"],
         vec!["", "", "p95"],
-    ];
+    ]);
     let mut rows = Vec::new();
     for b in benches {
         let m = b.get("metrics").unwrap_or(&Value::Null);
         let inp = py_status_dist(m, "prompt_token_count", "successful");
         let outp = py_status_dist(m, "output_token_count", "successful");
         let tot = py_status_dist(m, "total_token_count", "successful");
-        rows.push(vec![
+        let mut row = vec![
             strategy_from_value(b),
             fmt_num(py_median(inp), 1),
             fmt_num(py_p95(inp), 1),
+        ];
+        if show_cache {
+            let hit = py_status_dist(m, "prefix_cache_hit_rate", "successful")
+                .filter(|dist| py_count(Some(*dist)) > 0);
+            row.extend([
+                fmt_num(py_mean(hit), 3),
+                fmt_num(py_median(hit), 3),
+                fmt_num(py_p95(hit), 3),
+            ]);
+        }
+        row.extend([
             fmt_num(py_median(outp), 1),
             fmt_num(py_p95(outp), 1),
             fmt_num(py_median(tot), 1),
             fmt_num(py_p95(tot), 1),
         ]);
+        rows.push(row);
     }
     print_table(
         out,
@@ -1094,7 +1144,8 @@ fn print_python_latency(out: &mut impl Write, benches: &[Value], color: bool) ->
 
 /// `Server Throughput Statistics` table from raw Python-shaped JSON.
 fn print_python_throughput(out: &mut impl Write, benches: &[Value], color: bool) -> io::Result<()> {
-    let headers = vec![
+    let show_goodput = python_has_slo(benches);
+    let mut headers = vec![
         vec!["Benchmark", "Strategy", ""],
         vec!["Requests", "Concurrency", "Mdn"],
         vec!["", "", "Mean"],
@@ -1103,6 +1154,13 @@ fn print_python_throughput(out: &mut impl Write, benches: &[Value], color: bool)
         vec!["Output Tokens", "Per Sec", "Mean"],
         vec!["Total Tokens", "Per Sec", "Mean"],
     ];
+    if show_goodput {
+        headers.extend([
+            vec!["Goodput", "Attainment", "%"],
+            vec!["", "Per Sec", "Mean"],
+            vec!["", "Output Tok/Sec", "Mean"],
+        ]);
+    }
     let mut rows = Vec::new();
     for b in benches {
         let m = b.get("metrics").unwrap_or(&Value::Null);
@@ -1116,7 +1174,7 @@ fn print_python_throughput(out: &mut impl Write, benches: &[Value], color: bool)
             .or_else(|| py_status_dist(m, "output_tokens_per_second", "successful"));
         let tps = py_status_dist(m, "tokens_per_second", "total")
             .or_else(|| py_status_dist(m, "tokens_per_second", "successful"));
-        rows.push(vec![
+        let mut row = vec![
             strategy_from_value(b),
             fmt_num(py_median(conc), 1),
             fmt_num(py_mean(conc), 1),
@@ -1124,7 +1182,19 @@ fn print_python_throughput(out: &mut impl Write, benches: &[Value], color: bool)
             fmt_num(py_mean(ips), 1),
             fmt_num(py_mean(ops), 1),
             fmt_num(py_mean(tps), 1),
-        ]);
+        ];
+        if show_goodput {
+            let attainment = py_f64(m.get("slo_attainment")).map(|value| value * 100.0);
+            let goodput = py_status_dist(m, "request_goodput", "total")
+                .or_else(|| py_status_dist(m, "request_goodput", "successful"));
+            let token_goodput = py_status_dist(m, "output_token_goodput", "successful");
+            row.extend([
+                fmt_num(attainment, 1),
+                fmt_num(py_mean(goodput), 2),
+                fmt_num(py_mean(token_goodput), 1),
+            ]);
+        }
+        rows.push(row);
     }
     print_table(
         out,
@@ -1133,6 +1203,69 @@ fn print_python_throughput(out: &mut impl Write, benches: &[Value], color: bool)
         &rows,
         color,
     )
+}
+
+/// `Per-Objective SLO Attainment` table from raw Python-shaped JSON.
+fn print_python_slo_attainment(
+    out: &mut impl Write,
+    benches: &[Value],
+    color: bool,
+) -> io::Result<()> {
+    let headers = vec![
+        vec!["Benchmark", "Strategy", ""],
+        vec!["SLO", "Objective", ""],
+        vec!["", "Limit", ""],
+        vec!["", "Units", ""],
+        vec!["Requests", "Passing", ""],
+        vec!["", "Evaluated", ""],
+        vec!["", "Attainment", "%"],
+    ];
+    let mut rows = Vec::new();
+    for bench in benches {
+        let Some(slo) = bench.pointer("/config/slo").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let metrics = bench.get("metrics").unwrap_or(&Value::Null);
+        let by_metric = metrics.get("slo_attainment_by_metric");
+        let mut first = true;
+        for name in ["ttft_ms", "tpot_ms", "e2el_ms"] {
+            let Some(threshold) = slo.get(name) else {
+                continue;
+            };
+            let summary = by_metric.and_then(|value| value.get(name));
+            let attainment = summary
+                .and_then(|value| py_f64(value.get("attainment")))
+                .map(|value| value * 100.0);
+            rows.push(vec![
+                if first {
+                    first = false;
+                    strategy_from_value(bench)
+                } else {
+                    String::new()
+                },
+                name.trim_end_matches("_ms").to_uppercase(),
+                fmt_num(py_f64(Some(threshold)), 0),
+                if name == "tpot_ms" {
+                    "ms/token".to_string()
+                } else {
+                    "ms".to_string()
+                },
+                fmt_num(
+                    summary.and_then(|value| py_f64(value.get("conforming_requests"))),
+                    0,
+                ),
+                fmt_num(
+                    summary.and_then(|value| py_f64(value.get("determined_requests"))),
+                    0,
+                ),
+                fmt_num(attainment, 1),
+            ]);
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    print_table(out, "Per-Objective SLO Attainment", &headers, &rows, color)
 }
 
 #[cfg(test)]

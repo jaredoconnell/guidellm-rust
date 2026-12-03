@@ -90,6 +90,48 @@ impl ConversationGraph {
             .collect()
     }
 
+    /// Kahn topological order, matching upstream `preceding_nodes` indices.
+    ///
+    /// Roots are visited in node insertion order; callers must have validated
+    /// the graph is acyclic first.
+    pub fn topological_order(&self) -> Vec<String> {
+        let mut in_degree: IndexMap<&str, usize> =
+            self.nodes.keys().map(|key| (key.as_str(), 0)).collect();
+        let mut children: IndexMap<&str, Vec<&str>> = self
+            .nodes
+            .keys()
+            .map(|key| (key.as_str(), Vec::new()))
+            .collect();
+        for edge in &self.edges {
+            if let Some(degree) = in_degree.get_mut(edge.target_node_id.as_str()) {
+                *degree += 1;
+            }
+            if let Some(list) = children.get_mut(edge.source_node_id.as_str()) {
+                list.push(edge.target_node_id.as_str());
+            }
+        }
+        let mut queue: std::collections::VecDeque<&str> = in_degree
+            .iter()
+            .filter(|(_, degree)| **degree == 0)
+            .map(|(node, _)| *node)
+            .collect();
+        let mut order = Vec::with_capacity(self.nodes.len());
+        while let Some(node) = queue.pop_front() {
+            order.push(node.to_string());
+            if let Some(list) = children.get(node) {
+                for child in list {
+                    if let Some(degree) = in_degree.get_mut(child) {
+                        *degree -= 1;
+                        if *degree == 0 {
+                            queue.push_back(child);
+                        }
+                    }
+                }
+            }
+        }
+        order
+    }
+
     /// Check edge endpoints exist, each node has at most one `Full`-history
     /// parent (a branch/merge invariant), and the graph is acyclic (via Kahn's
     /// algorithm) so turns can be scheduled in dependency order.
@@ -200,26 +242,34 @@ impl ConversationGraph {
 
         let graph_id = graph_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
+        let mut graph = Self {
+            graph_id,
+            nodes,
+            edges,
+            request_infos: IndexMap::new(),
+        };
+        graph.validate()?;
+
+        let preceding: IndexMap<String, u64> = graph
+            .topological_order()
+            .into_iter()
+            .enumerate()
+            .map(|(index, node_id)| (node_id, index as u64))
+            .collect();
         let mut request_infos = IndexMap::new();
-        for (nid, node) in &nodes {
+        for (nid, node) in &graph.nodes {
             let mut info = RequestInfo::new_for_node(nid);
             info.request_id = node.request.request_id.clone();
-            info.conversation_id = Some(graph_id.clone());
+            info.conversation_id = Some(graph.graph_id.clone());
             info.node_id = Some(nid.clone());
             info.agent_id = Some(node.agent_id.clone());
             info.parent_node_ids = parent_map.get(nid).cloned().unwrap_or_default();
+            info.preceding_nodes = preceding.get(nid).copied().unwrap_or(0);
             info.settings = node.settings.clone();
             info.status = crate::RequestStatus::Queued;
             request_infos.insert(nid.clone(), info);
         }
-
-        let graph = Self {
-            graph_id,
-            nodes,
-            edges,
-            request_infos,
-        };
-        graph.validate()?;
+        graph.request_infos = request_infos;
         Ok(graph)
     }
 }

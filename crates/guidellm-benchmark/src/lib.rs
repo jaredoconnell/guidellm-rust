@@ -473,6 +473,17 @@ pub async fn benchmark_with_deps(
         );
 
         let strategy_value = strategy_report_value(&strategy);
+        let schedule = metrics
+            .request_dispatch_delay
+            .as_ref()
+            .and_then(|dispatch| {
+                Some(guidellm_schemas::ScheduleDists {
+                    dispatch: dispatch.clone(),
+                    scheduled: metrics.request_scheduled_latency.clone()?,
+                    predecessor: metrics.turn_predecessor_delay.clone()?,
+                    scheduling: metrics.turn_scheduling_delay.clone()?,
+                })
+            });
         let python_metrics =
             guidellm_schemas::compile_python_metrics(guidellm_schemas::PythonMetricSources {
                 successful: &requests.successful,
@@ -481,11 +492,11 @@ pub async fn benchmark_with_deps(
                 measure_start: window.measure_start,
                 measure_end: window.measure_end,
                 confidence: scenario.spec.metrics.confidence,
-                slo_attainment: metrics.slo_attainment,
-                slo_determined_requests: metrics.slo_determined_requests,
-                goodput_per_second: metrics.request_goodput,
+                slo: scenario.spec.metrics.slo.as_ref(),
+                defines_arrival_schedule: strategy.arrival.defines_arrival_schedule(),
+                root_dispatch_delay: metrics.root_dispatch_delay.clone(),
                 turns: metrics.turns.clone(),
-                schedule: None,
+                schedule,
             });
         let end_time = strategy_metrics.end_time.unwrap_or(window.request_end);
         let warnings = match strategy.arrival {

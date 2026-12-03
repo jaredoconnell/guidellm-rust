@@ -41,6 +41,10 @@ pub struct GenerativeRequestStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_cache_hit_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_to_first_token_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_per_output_token_ms: Option<f64>,
@@ -133,6 +137,11 @@ impl GenerativeRequestStats {
         let total_tokens = match (prompt_tokens, output_tokens) {
             (None, None) => None,
             (p, o) => Some(p.unwrap_or(0) + o.unwrap_or(0)),
+        };
+        let cached_tokens = input.cached_tokens;
+        let prefix_cache_hit_rate = match (cached_tokens, prompt_tokens) {
+            (Some(cached), Some(prompt)) if prompt > 0 => Some(cached as f64 / prompt as f64),
+            _ => None,
         };
 
         let start = result.info.timings.request_start;
@@ -244,6 +253,8 @@ impl GenerativeRequestStats {
             prompt_tokens,
             output_tokens,
             total_tokens,
+            cached_tokens,
+            prefix_cache_hit_rate,
             time_to_first_token_ms,
             time_per_output_token_ms,
             inter_token_latency_ms,
@@ -257,5 +268,76 @@ impl GenerativeRequestStats {
             turn_scheduling_delay,
             request_scheduled_latency,
         }
+    }
+
+    /// `(timestamp, token_count)` for prompt processing, or `None` when no
+    /// timestamp is available.
+    pub fn prompt_tokens_timing(&self) -> Option<(f64, f64)> {
+        let at = self
+            .info
+            .timings
+            .first_token_iteration
+            .or(self.request_end_time)?;
+        Some((at, self.prompt_tokens.unwrap_or(0) as f64))
+    }
+
+    /// `(timestamp, token_count)` for streamed iterations after the first.
+    pub fn iter_tokens_timings(&self) -> Vec<(f64, f64)> {
+        let (Some(first), Some(last)) = (
+            self.info.timings.first_token_iteration,
+            self.info.timings.last_token_iteration,
+        ) else {
+            return Vec::new();
+        };
+        let iterations = self.info.timings.token_iterations;
+        let Some(per_iteration) = self.iter_tokens_per_iteration else {
+            return Vec::new();
+        };
+        if iterations <= 1 {
+            return Vec::new();
+        }
+        (1..iterations)
+            .map(|index| {
+                (
+                    first + (last - first) * index as f64 / (iterations - 1) as f64,
+                    per_iteration,
+                )
+            })
+            .collect()
+    }
+
+    /// `(timestamp, token_count)` for output generation, matching Python's
+    /// `output_tokens_timings` fallback when iteration timing is unavailable.
+    pub fn output_tokens_timings(&self) -> Vec<(f64, f64)> {
+        let first = self.info.timings.first_token_iteration;
+        let last = self.info.timings.last_token_iteration;
+        let iterations = self.info.timings.token_iterations;
+        match (first, last) {
+            (Some(first), Some(_)) if iterations > 1 => {
+                let mut timings = vec![(
+                    first,
+                    if self.output_tokens.unwrap_or(0) > 0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                )];
+                timings.extend(self.iter_tokens_timings());
+                timings
+            }
+            (_, last) => {
+                let Some(at) = last.or(self.request_end_time) else {
+                    return Vec::new();
+                };
+                vec![(at, self.output_tokens.unwrap_or(0) as f64)]
+            }
+        }
+    }
+
+    /// Prompt timing followed by output timings.
+    pub fn total_tokens_timings(&self) -> Vec<(f64, f64)> {
+        let mut timings: Vec<(f64, f64)> = self.prompt_tokens_timing().into_iter().collect();
+        timings.extend(self.output_tokens_timings());
+        timings
     }
 }

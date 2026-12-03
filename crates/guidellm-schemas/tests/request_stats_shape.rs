@@ -109,3 +109,62 @@ fn reasoning_output_and_ttfot_without_content() {
     assert!(value["time_to_first_token_ms"].is_number());
     assert!(value.get("time_to_first_output_token_ms").is_none());
 }
+
+/// Cache counters become a per-request hit rate, and token timings mirror the
+/// Python `output_tokens_timings` / `total_tokens_timings` helpers.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn cache_and_token_timing_helpers() {
+    let mut info = RequestInfo::new_for_node("main_0");
+    info.status = RequestStatus::Completed;
+    info.timings = RequestTimings {
+        request_start: Some(100.0),
+        request_end: Some(100.5),
+        first_token_iteration: Some(100.1),
+        last_token_iteration: Some(100.4),
+        token_iterations: 4,
+        ..Default::default()
+    };
+    let mut input = UsageMetrics::from_text_tokens(8);
+    input.cached_tokens = Some(6);
+    let result = RequestResult {
+        request: GenerationRequest::new("hello", 8, Some(4)),
+        response: Some(GenerationResponse {
+            input_metrics: input,
+            output_metrics: UsageMetrics::from_text_tokens(4),
+            ..Default::default()
+        }),
+        info,
+        request_args: None,
+    };
+
+    let stats = GenerativeRequestStats::from_result(&result, true);
+    assert_eq!(stats.cached_tokens, Some(6));
+    assert!((stats.prefix_cache_hit_rate.unwrap() - 0.75).abs() < 1e-9);
+
+    let output = stats.output_tokens_timings();
+    assert_eq!(output.len(), 4);
+    assert!((output[0].0 - 100.1).abs() < 1e-9);
+    assert_eq!(output[0].1, 1.0);
+    assert_eq!(output.iter().map(|(_, tokens)| tokens).sum::<f64>(), 4.0);
+    assert!((output[3].0 - 100.4).abs() < 1e-9);
+
+    let total = stats.total_tokens_timings();
+    assert_eq!(total.len(), 5);
+    assert_eq!(total[0].1, 8.0);
+
+    let prompt = stats.prompt_tokens_timing().expect("prompt timing");
+    assert!((prompt.0 - 100.1).abs() < 1e-9);
+    assert_eq!(prompt.1, 8.0);
+
+    let mut missing = stats;
+    missing.prompt_tokens = Some(0);
+    missing.cached_tokens = None;
+    missing.prefix_cache_hit_rate = None;
+    missing.output_tokens = None;
+    missing.info.timings.token_iterations = 0;
+    let fallback = missing.output_tokens_timings();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].1, 0.0);
+}

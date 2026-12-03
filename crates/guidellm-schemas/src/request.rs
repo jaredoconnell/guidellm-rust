@@ -306,6 +306,9 @@ pub struct RequestInfo {
     pub history_len: u64,
     #[serde(default)]
     pub turn_index: u64,
+    /// Index of this node in the conversation graph's topological order.
+    #[serde(default)]
+    pub preceding_nodes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,6 +356,7 @@ impl Default for RequestInfo {
             conversation_id: None,
             history_len: 0,
             turn_index: 0,
+            preceding_nodes: 0,
             node_id: None,
             agent_id: None,
             parent_node_ids: Vec::new(),

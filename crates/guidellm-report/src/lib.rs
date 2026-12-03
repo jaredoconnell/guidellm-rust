@@ -561,6 +561,9 @@ fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, Re
             ("Prompt Tokens", "prompt_token_count"),
             ("Output Tokens", "output_token_count"),
         ] {
+            // Presence is decided by count, not by the value: a measured zero
+            // keeps its statistics, while an unobserved status stays blank.
+            let present = dist_count(metrics, key, "successful") > 0;
             for stat in ["mean", "median", "p50", "p95"] {
                 let pointer = if stat.starts_with('p') {
                     format!("/{key}/successful/percentiles/{stat}")
@@ -572,7 +575,11 @@ fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, Re
                     group,
                     "Successful",
                     stat,
-                    json_string(metrics.and_then(|m| m.pointer(&pointer))),
+                    if present {
+                        json_string(metrics.and_then(|m| m.pointer(&pointer)))
+                    } else {
+                        String::new()
+                    },
                 );
             }
         }
@@ -581,13 +588,67 @@ fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, Re
             ("Output Tokens Per Second", "output_tokens_per_second"),
             ("Tokens Per Second", "tokens_per_second"),
         ] {
+            let present = dist_count(metrics, key, "total") > 0;
             add(
                 &mut cols,
                 group,
                 "Total Mean",
                 "",
-                json_string(metrics.and_then(|m| m.pointer(&format!("/{key}/total/mean")))),
+                if present {
+                    json_string(metrics.and_then(|m| m.pointer(&format!("/{key}/total/mean"))))
+                } else {
+                    String::new()
+                },
             );
+        }
+        if let Some(slo) = config.get("slo").filter(|value| value.is_object()) {
+            add(
+                &mut cols,
+                "Server Throughput",
+                "Successful Goodput/Sec",
+                "mean",
+                json_string(metrics.and_then(|m| m.pointer("/request_goodput/successful/mean"))),
+            );
+            add(
+                &mut cols,
+                "Server Throughput",
+                "SLO Attainment",
+                "",
+                json_string(metrics.and_then(|m| m.get("slo_attainment"))),
+            );
+            add(
+                &mut cols,
+                "Server Throughput",
+                "Output Token Goodput/Sec",
+                "mean",
+                json_string(
+                    metrics.and_then(|m| m.pointer("/output_token_goodput/successful/mean")),
+                ),
+            );
+            let by_metric = metrics.and_then(|m| m.get("slo_attainment_by_metric"));
+            for name in ["ttft_ms", "tpot_ms", "e2el_ms"] {
+                let Some(threshold) = slo.get(name) else {
+                    continue;
+                };
+                let summary = by_metric.and_then(|value| value.get(name));
+                for (label, value) in [
+                    ("Threshold", json_string(Some(threshold))),
+                    (
+                        "Conforming Requests",
+                        json_string(summary.and_then(|value| value.get("conforming_requests"))),
+                    ),
+                    (
+                        "Determined Requests",
+                        json_string(summary.and_then(|value| value.get("determined_requests"))),
+                    ),
+                    (
+                        "Attainment",
+                        json_string(summary.and_then(|value| value.get("attainment"))),
+                    ),
+                ] {
+                    add(&mut cols, "SLO Attainment", name, label, value);
+                }
+            }
         }
         if headers.is_empty() {
             headers = cols.iter().map(|(h, _)| h.clone()).collect();
@@ -611,6 +672,14 @@ fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, Re
     }
     std::fs::write(&file_path, text)?;
     Ok(file_path)
+}
+
+/// Observation count for `metrics.<key>.<status>`; zero when absent.
+fn dist_count(metrics: Option<&serde_json::Value>, key: &str, status: &str) -> u64 {
+    metrics
+        .and_then(|metrics| metrics.pointer(&format!("/{key}/{status}/count")))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
 }
 
 fn json_string(value: Option<&serde_json::Value>) -> String {
@@ -834,5 +903,80 @@ mod csv_tests {
             "missing concurrent@4 in {text}"
         );
         assert!(text.contains("users@8"), "missing users@8 in {text}");
+    }
+
+    /// Distribution columns follow observation count, not value magnitude, and
+    /// SLO columns are emitted when objectives are configured.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn csv_gates_on_count_and_adds_slo_columns() {
+        let report = json!({
+            "benchmarks": [{
+                "type_": "generative_benchmark",
+                "config": {
+                    "run_id": "r1",
+                    "run_index": 0,
+                    "id_": "b1",
+                    "strategy": {"type_": "concurrent", "streams": 1},
+                    "slo": {"ttft_ms": 200.0}
+                },
+                "metrics": {
+                    // Empty distribution: no observations, so no statistics.
+                    "request_latency": {
+                        "successful": {"mean": 0.0, "median": 0.0, "count": 0}
+                    },
+                    // Measured zero: count > 0 keeps the statistics.
+                    "prompt_token_count": {
+                        "successful": {"mean": 0.0, "median": 0.0, "count": 1}
+                    },
+                    "slo_attainment": 0.75,
+                    "request_goodput": {"successful": {"mean": 1.5}},
+                    "output_token_goodput": {"successful": {"mean": 3.0}},
+                    "slo_attainment_by_metric": {
+                        "ttft_ms": {
+                            "conforming_requests": 3,
+                            "determined_requests": 4,
+                            "attainment": 0.75
+                        }
+                    }
+                }
+            }]
+        });
+        let dir = std::env::temp_dir().join("guidellm_report_csv_slo_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("metrics.csv");
+        write_csv_file(&report, Path::new(path.to_str().unwrap())).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines.len() >= 4,
+            "expected three header rows and data: {text}"
+        );
+        let header: Vec<(&str, &str, &str)> = (0..lines[0].split(',').count())
+            .map(|index| {
+                (
+                    lines[0].split(',').nth(index).unwrap_or(""),
+                    lines[1].split(',').nth(index).unwrap_or(""),
+                    lines[2].split(',').nth(index).unwrap_or(""),
+                )
+            })
+            .collect();
+        let cell = |group: &str, field: &str, units: &str| -> String {
+            let index = header
+                .iter()
+                .position(|entry| *entry == (group, field, units))
+                .unwrap_or_else(|| panic!("missing column {group}/{field}/{units}"));
+            lines[3].split(',').nth(index).unwrap_or("").to_string()
+        };
+
+        assert_eq!(cell("Request Latency", "Successful", "mean"), "");
+        assert_eq!(cell("Prompt Tokens", "Successful", "mean"), "0.0");
+        assert_eq!(cell("Server Throughput", "SLO Attainment", ""), "0.75");
+        assert_eq!(
+            cell("Server Throughput", "Output Token Goodput/Sec", "mean"),
+            "3.0"
+        );
+        assert_eq!(cell("SLO Attainment", "ttft_ms", "Attainment"), "0.75");
     }
 }

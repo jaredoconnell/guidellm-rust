@@ -11,8 +11,9 @@ mod window;
 
 pub use conversation::*;
 pub use metrics::{
-    DistributionStats, GenerativeMetrics, GoodputSlo, MetricsAccumulator, ProgressSnapshot,
-    PyDistribution, StatusDistribution, StatusMetrics, ToolCallMetrics, TurnMetrics, TurnTotals,
+    evaluate_goodput, DistributionStats, GenerativeMetrics, GoodputOutcome, GoodputSlo,
+    MetricsAccumulator, ProgressSnapshot, PyDistribution, SloAttainmentSummary, StatusDistribution,
+    StatusMetrics, ToolCallMetrics, TurnMetrics, TurnTotals,
 };
 pub use python_metrics::{
     compile_python_metrics, PythonGenerativeMetrics, PythonMetricSources, ScheduleDists,
