@@ -4,12 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use guidellm_config::{OpenaiHttpBackendArgs, RequestFormat};
+use guidellm_config::{OpenaiHttpBackendArgs, RequestFormat, BLANK};
 use guidellm_schemas::{
-    GenerationRequest, GenerationResponse, RequestInfo, RequestStatus, ToolCall, ToolCallFunction,
-    ToolResultMessage, TurnType, UsageMetrics, DEFAULT_SYNTHETIC_TOOL_RESPONSE,
-    TOOL_CALL_MISSING_STOP,
+    GenerationRequest, GenerationRequestArguments, GenerationResponse, RequestInfo, RequestStatus,
+    ToolCall, ToolCallFunction, ToolResultMessage, TurnType, UsageMetrics,
+    DEFAULT_SYNTHETIC_TOOL_RESPONSE, TOOL_CALL_MISSING_STOP,
 };
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use reqwest::Client;
 use serde_json::{json, Map, Value};
 use tracing::{debug, info, warn};
@@ -193,6 +194,26 @@ fn raise_nofile_limit() {
     }
 }
 
+/// A generation request after applying `extras` (method/stream/headers/params/
+/// body/files/content), ready to send and record in `request_args`.
+struct PreparedRequest {
+    body: Value,
+    stream: bool,
+    method: Option<String>,
+    headers: Option<Map<String, Value>>,
+    params: Option<Map<String, Value>>,
+    files: Option<Map<String, Value>>,
+    content: Option<Map<String, Value>>,
+}
+
+/// Effective streaming flag: `extras.stream` overrides `args.stream`.
+pub(crate) fn effective_stream(args: &OpenaiHttpBackendArgs) -> bool {
+    args.extras
+        .as_ref()
+        .and_then(|extras| extras.stream)
+        .unwrap_or(args.stream)
+}
+
 /// HTTP backend for any OpenAI-compatible server. One instance per benchmark
 /// run; `client` is built in `process_startup` and torn down in `process_shutdown`.
 #[derive(Clone)]
@@ -209,11 +230,70 @@ impl OpenaiHttpBackend {
         }
     }
 
-    /// Full URL for `request_format`, e.g. `{target}/v1/chat/completions`.
+    /// Full URL for `request_format`, resolved through `api_routes`.
     fn endpoint(&self) -> String {
+        self.url_for(self.args.request_format.as_str())
+    }
+
+    /// Full URL for a logical route, using `api_routes` when present.
+    fn url_for(&self, route: &str) -> String {
         let base = self.args.target.trim_end_matches('/');
-        let path = self.args.request_format.as_str().trim_start_matches('/');
+        let path = self
+            .args
+            .api_routes
+            .get(route)
+            .map(String::as_str)
+            .unwrap_or_else(|| route.trim_start_matches('/'));
         format!("{base}/{path}")
+    }
+
+    /// Merge bearer auth with user/extras headers. User headers override the
+    /// bearer `Authorization` value (upstream `_build_headers`).
+    fn build_headers(
+        &self,
+        existing: Option<&Map<String, Value>>,
+    ) -> Result<HeaderMap, BackendError> {
+        let mut headers = HeaderMap::new();
+        if let Some(key) = &self.args.api_key {
+            let value = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|e| BackendError::Other(format!("invalid api key header: {e}")))?;
+            headers.insert(AUTHORIZATION, value);
+        }
+        if let Some(existing) = existing {
+            for (name, value) in existing {
+                let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                    BackendError::Other(format!("invalid header name '{name}': {e}"))
+                })?;
+                let text = value_to_text(value);
+                let header_value = HeaderValue::from_str(&text).map_err(|e| {
+                    BackendError::Other(format!("invalid header value for '{name}': {e}"))
+                })?;
+                headers.insert(header_name, header_value);
+            }
+        }
+        Ok(headers)
+    }
+
+    /// Build the body and collect `extras` request arguments.
+    fn prepare_request(
+        &self,
+        request: &GenerationRequest,
+        history: &[HistoryMessage],
+    ) -> Result<PreparedRequest, BackendError> {
+        let (body, mut stream) = self.build_body(request, history)?;
+        let extras = self.args.extras.as_ref();
+        if let Some(extra_stream) = extras.and_then(|extras| extras.stream) {
+            stream = extra_stream;
+        }
+        Ok(PreparedRequest {
+            body,
+            stream,
+            method: extras.and_then(|extras| extras.method.clone()),
+            headers: extras.and_then(|extras| extras.headers.clone()),
+            params: extras.and_then(|extras| extras.params.clone()),
+            files: extras.and_then(|extras| extras.files.clone()),
+            content: extras.and_then(|extras| extras.content.clone()),
+        })
     }
 
     /// Body plus whether this call should read an SSE stream.
@@ -226,7 +306,7 @@ impl OpenaiHttpBackend {
         match self.args.request_format {
             RequestFormat::ChatCompletions => Ok((
                 build_chat_body(&self.args, request, history),
-                self.args.stream,
+                effective_stream(&self.args),
             )),
             RequestFormat::Completions => {
                 if matches!(
@@ -240,17 +320,18 @@ impl OpenaiHttpBackend {
                 }
                 Ok((
                     build_completions_body(&self.args, request, history),
-                    self.args.stream,
+                    effective_stream(&self.args),
                 ))
             }
             RequestFormat::Responses => Ok((
                 build_responses_body(&self.args, request, history),
-                self.args.stream,
+                effective_stream(&self.args),
             )),
             RequestFormat::Embeddings => Ok((build_embeddings_body(&self.args, request), false)),
-            RequestFormat::Pooling => {
-                Ok((build_pooling_body(&self.args, request), self.args.stream))
-            }
+            RequestFormat::Pooling => Ok((
+                build_pooling_body(&self.args, request),
+                effective_stream(&self.args),
+            )),
             RequestFormat::AudioTranscriptions | RequestFormat::AudioTranslations => {
                 Err(BackendError::UnsupportedFormat(
                     "audio request formats are accepted in saved configs but not executed by this port"
@@ -268,10 +349,12 @@ impl OpenaiHttpBackend {
             return Ok(Some(self.args.model.clone()));
         }
         let client = self.client.as_ref().ok_or(BackendError::NotStarted)?;
-        let url = format!("{}/v1/models", self.args.target.trim_end_matches('/'));
-        let mut req = client.get(&url);
-        if let Some(key) = &self.args.api_key {
-            req = req.bearer_auth(key);
+        let url = self.url_for("/v1/models");
+        let extras = self.args.extras.as_ref();
+        let headers = self.build_headers(extras.and_then(|extras| extras.headers.as_ref()))?;
+        let mut req = client.get(&url).headers(headers);
+        if let Some(params) = extras.and_then(|extras| extras.params.as_ref()) {
+            req = req.query(&query_pairs(params));
         }
         let resp = req.send().await.map_err(|e| http_error(&e))?;
         if !resp.status().is_success() {
@@ -297,29 +380,156 @@ fn normalize_args(mut args: OpenaiHttpBackendArgs) -> OpenaiHttpBackendArgs {
     args
 }
 
-/// Wrap plain text in the chat-completions content-parts array shape.
-fn text_content_parts(text: &str) -> Value {
-    // Match Python GuideLLM chat message content shape for extract scripts.
-    json!([{ "type": "text", "text": text }])
+/// Wrap plain text in the chat-completions content-parts array shape, merging
+/// any `extras.content` keys into the text part.
+pub(crate) fn text_content_parts(text: &str, extras: Option<&Map<String, Value>>) -> Value {
+    let mut part = Map::new();
+    part.insert("type".into(), json!("text"));
+    part.insert("text".into(), json!(text));
+    if let Some(extras) = extras {
+        for (key, value) in extras {
+            part.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Array(vec![Value::Object(part)])
 }
 
 /// Serialize the outbound request shape for `GenerativeRequestStats.request_args`
 /// (Python-compatible wire record of what was sent, for report round-tripping).
-fn encode_request_args(body: &Value, stream: bool) -> String {
+fn encode_request_args(prepared: &PreparedRequest) -> String {
     serde_json::to_string(&json!({
-        "method": null,
-        "stream": stream,
-        "headers": null,
-        "params": null,
-        "body": body,
-        "files": null,
-        "content": null,
+        "method": prepared.method,
+        "stream": prepared.stream,
+        "headers": prepared.headers,
+        "params": prepared.params,
+        "body": prepared.body,
+        "files": prepared.files,
+        "content": prepared.content,
     }))
     .unwrap_or_else(|_| "{}".into())
 }
 
+/// Stringify a JSON value for a header/query/form field.
+fn value_to_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Flatten query params, repeating arrays and skipping nulls.
+fn query_pairs(params: &Map<String, Value>) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for (key, value) in params {
+        match value {
+            Value::Null => {}
+            Value::Array(items) => {
+                for item in items {
+                    if !item.is_null() {
+                        pairs.push((key.clone(), value_to_text(item)));
+                    }
+                }
+            }
+            other => pairs.push((key.clone(), value_to_text(other))),
+        }
+    }
+    pairs
+}
+
+/// Recursively merge `overlay` into `base`, skipping `BLANK` sentinels.
+fn deep_update_map(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
+    for (key, value) in overlay {
+        if value.as_str() == Some(BLANK) {
+            continue;
+        }
+        match (base.get_mut(key), value) {
+            (Some(Value::Object(base_map)), Value::Object(overlay_map)) => {
+                deep_update_map(base_map, overlay_map);
+            }
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Apply `extras.body` at the caller-specified point.
+pub(crate) fn apply_extras_body(
+    body: &mut Map<String, Value>,
+    extras: Option<&GenerationRequestArguments>,
+) {
+    if let Some(extra_body) = extras.and_then(|extras| extras.body.as_ref()) {
+        deep_update_map(body, extra_body);
+    }
+}
+
+/// Build a multipart form from the JSON body plus `files` entries.
+fn build_multipart(
+    body: &Value,
+    files: &Map<String, Value>,
+) -> Result<reqwest::multipart::Form, BackendError> {
+    let mut form = reqwest::multipart::Form::new();
+    if let Some(body) = body.as_object() {
+        for (key, value) in body {
+            match value {
+                Value::Null => {}
+                Value::Array(items) => {
+                    for item in items {
+                        if !item.is_null() {
+                            form = form.text(key.clone(), value_to_text(item));
+                        }
+                    }
+                }
+                other => {
+                    form = form.text(key.clone(), value_to_text(other));
+                }
+            }
+        }
+    }
+    for (key, value) in files {
+        match value {
+            Value::String(text) => {
+                form = form.text(key.clone(), text.clone());
+            }
+            Value::Object(spec) => {
+                if let Some(path) = spec.get("path").and_then(Value::as_str) {
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| BackendError::Other(format!("read file '{path}': {e}")))?;
+                    let file_name = spec
+                        .get("file_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(path)
+                        .to_string();
+                    let mut part = reqwest::multipart::Part::bytes(bytes).file_name(file_name);
+                    if let Some(content_type) = spec.get("content_type").and_then(Value::as_str) {
+                        part = part.mime_str(content_type).map_err(|e| {
+                            BackendError::Other(format!("invalid content type: {e}"))
+                        })?;
+                    }
+                    form = form.part(key.clone(), part);
+                } else if let Some(data) = spec.get("data").and_then(Value::as_str) {
+                    form = form.part(
+                        key.clone(),
+                        reqwest::multipart::Part::text(data.to_string()),
+                    );
+                } else {
+                    return Err(BackendError::UnsupportedFormat(format!(
+                        "files['{key}'] must be a string or an object with 'path' or 'data'"
+                    )));
+                }
+            }
+            _ => {
+                return Err(BackendError::UnsupportedFormat(format!(
+                    "files['{key}'] must be a string or an object"
+                )));
+            }
+        }
+    }
+    Ok(form)
+}
+
 /// Render one replayed history turn into chat-completions message JSON.
-fn history_message_json(message: &HistoryMessage) -> Value {
+fn history_message_json(message: &HistoryMessage, extras: Option<&Map<String, Value>>) -> Value {
     if message.role == "tool" {
         return json!({
             "role": "tool",
@@ -332,7 +542,7 @@ fn history_message_json(message: &HistoryMessage) -> Value {
             let content = if message.content.is_empty() {
                 Value::Null
             } else {
-                text_content_parts(&message.content)
+                text_content_parts(&message.content, extras)
             };
             return json!({
                 "role": "assistant",
@@ -341,7 +551,7 @@ fn history_message_json(message: &HistoryMessage) -> Value {
             });
         }
     }
-    json!({"role": message.role, "content": text_content_parts(&message.content)})
+    json!({"role": message.role, "content": text_content_parts(&message.content, extras)})
 }
 
 /// Live tool-call ids from the previous assistant turn, not ids stored in a trace.
@@ -386,6 +596,10 @@ fn build_chat_body(
     request: &GenerationRequest,
     history: &[HistoryMessage],
 ) -> Value {
+    let content_extras = args
+        .extras
+        .as_ref()
+        .and_then(|extras| extras.content.as_ref());
     let injected = injection_tool_messages(request, history);
     let mut messages = if let Some(recorded) = &request.messages {
         recorded.clone()
@@ -393,14 +607,20 @@ fn build_chat_body(
         let mut messages = Vec::new();
         if let Some(prefix) = &request.prefix {
             if history.is_empty() {
-                messages.push(json!({"role": "system", "content": text_content_parts(prefix)}));
+                messages.push(json!({
+                    "role": "system",
+                    "content": text_content_parts(prefix, content_extras),
+                }));
             }
         }
         for message in history {
-            messages.push(history_message_json(message));
+            messages.push(history_message_json(message, content_extras));
         }
         if let Some(text) = &request.text {
-            messages.push(json!({"role": "user", "content": text_content_parts(text)}));
+            messages.push(json!({
+                "role": "user",
+                "content": text_content_parts(text, content_extras),
+            }));
         }
         messages
     };
@@ -416,9 +636,9 @@ fn build_chat_body(
     if !args.model.is_empty() {
         body.insert("model".into(), json!(args.model));
     }
-    body.insert("messages".into(), Value::Array(messages));
-    body.insert("stream".into(), json!(args.stream));
-    if args.stream {
+    let stream = effective_stream(args);
+    body.insert("stream".into(), json!(stream));
+    if stream {
         body.insert(
             "stream_options".into(),
             json!({
@@ -432,12 +652,26 @@ fn build_chat_body(
     if !constrain {
         if let Some(max) = request.output_metrics.text_tokens.or(args.max_tokens) {
             body.insert("max_completion_tokens".into(), json!(max));
-            body.insert("max_tokens".into(), json!(max));
             // Match Python synthetic fixed-output behavior on vLLM.
             body.insert("ignore_eos".into(), json!(true));
             body.insert("stop".into(), Value::Null);
         }
     }
+    // Extras merge after model/stream/limits but before generated messages.
+    apply_extras_body(&mut body, args.extras.as_ref());
+    if constrain {
+        // Tool-call turns must not carry length caps, even via extras.
+        for key in [
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "stop",
+            "ignore_eos",
+        ] {
+            body.remove(key);
+        }
+    }
+    body.insert("messages".into(), Value::Array(messages));
     apply_tool_fields(&mut body, request);
     Value::Object(body)
 }
@@ -491,9 +725,9 @@ fn build_completions_body(
     if !args.model.is_empty() {
         body.insert("model".into(), json!(args.model));
     }
-    body.insert("prompt".into(), json!(prompt));
-    body.insert("stream".into(), json!(args.stream));
-    if args.stream {
+    let stream = effective_stream(args);
+    body.insert("stream".into(), json!(stream));
+    if stream {
         body.insert(
             "stream_options".into(),
             json!({
@@ -507,6 +741,9 @@ fn build_completions_body(
         body.insert("ignore_eos".into(), json!(true));
         body.insert("stop".into(), Value::Null);
     }
+    // Extras merge after model/stream/limits but before the generated prompt.
+    apply_extras_body(&mut body, args.extras.as_ref());
+    body.insert("prompt".into(), json!(prompt));
     Value::Object(body)
 }
 
@@ -1004,21 +1241,27 @@ impl Backend for OpenaiHttpBackend {
             return Ok(());
         }
         let client = self.client.as_ref().ok_or(BackendError::NotStarted)?;
-        let url = format!("{}/v1/models", self.args.target.trim_end_matches('/'));
-        let mut req = client.get(&url);
-        if let Some(key) = &self.args.api_key {
-            req = req.bearer_auth(key);
+        let url = self.url_for("/health");
+        let extras = self.args.extras.as_ref();
+        let headers = self.build_headers(extras.and_then(|extras| extras.headers.as_ref()))?;
+        let mut req = client.get(&url).headers(headers);
+        if let Some(params) = extras.and_then(|extras| extras.params.as_ref()) {
+            req = req.query(&query_pairs(params));
         }
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| BackendError::Validation(error_chain(&e)))?;
+        let mut resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let detail = error_chain(&err);
+                warn!(detail = %detail, "backend validation request failed");
+                return Err(BackendError::ValidationFailed { detail });
+            }
+        };
         if !resp.status().is_success() {
             let status = resp.status();
             let body = read_error_body(&mut resp).await;
-            return Err(BackendError::Validation(status_error_with_body(
-                status, &url, &body,
-            )));
+            let detail = status_error_with_body(status, &url, &body);
+            warn!(detail = %detail, "backend validation request failed");
+            return Err(BackendError::ValidationFailed { detail });
         }
         Ok(())
     }
@@ -1047,17 +1290,31 @@ impl Backend for OpenaiHttpBackend {
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<ResolveOutcome, BackendError> {
         let client = self.client.as_ref().ok_or(BackendError::NotStarted)?;
-        let (body, stream) = self.build_body(request, history)?;
-        let request_args = Some(encode_request_args(&body, stream));
+        let prepared = self.prepare_request(request, history)?;
+        let request_args = Some(encode_request_args(&prepared));
         let url = self.endpoint();
 
         info.status = RequestStatus::InProgress;
         info.timings.resolve_start = Some(now());
         info.history_len = history.len() as u64;
 
-        let mut req = client.post(&url).json(&body);
-        if let Some(key) = &self.args.api_key {
-            req = req.bearer_auth(key);
+        let mut req = match prepared.method.as_deref() {
+            Some(method) => {
+                let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| {
+                    BackendError::Other(format!("invalid request method '{method}': {e}"))
+                })?;
+                client.request(method, &url)
+            }
+            None => client.post(&url),
+        };
+        req = req.headers(self.build_headers(prepared.headers.as_ref())?);
+        if let Some(params) = &prepared.params {
+            req = req.query(&query_pairs(params));
+        }
+        if let Some(files) = prepared.files.as_ref().filter(|files| !files.is_empty()) {
+            req = req.multipart(build_multipart(&prepared.body, files)?);
+        } else {
+            req = req.json(&prepared.body);
         }
 
         let format = self.args.request_format;
@@ -1067,7 +1324,7 @@ impl Backend for OpenaiHttpBackend {
             _ => UsageStyle::Chat,
         };
 
-        if !stream {
+        if !prepared.stream {
             info.timings.request_start = Some(now());
             let send = req.send();
             let mut resp = tokio::select! {
@@ -1355,7 +1612,8 @@ mod body_tests {
         assert_eq!(body["model"], "m");
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"]["include_usage"], true);
-        assert_eq!(body["max_tokens"], 5);
+        assert_eq!(body["max_completion_tokens"], 5);
+        assert!(body.get("max_tokens").is_none());
         assert_eq!(body["messages"][0]["content"][0]["text"], "prev");
         assert_eq!(body["messages"][1]["content"][0]["text"], "next");
     }
@@ -1385,7 +1643,7 @@ mod body_tests {
         standard.tools = Some(guidellm_schemas::default_synthetic_tools());
         let plain = build_chat_body(&args, &standard, &[]);
         assert_eq!(plain["tool_choice"], "none");
-        assert_eq!(plain["max_tokens"], 3);
+        assert_eq!(plain["max_completion_tokens"], 3);
 
         let mut injection = GenerationRequest::new("", 0, Some(4));
         injection.turn_type = TurnType::ToolResponseInjection;
@@ -1766,5 +2024,111 @@ mod parity_tests {
         assert!(message.contains("\nResponse body: boom"));
         let message = status_error_with_body(reqwest::StatusCode::BAD_GATEWAY, "http://host", "");
         assert!(!message.contains("Response body"));
+    }
+}
+
+#[cfg(test)]
+mod extras_tests {
+    use super::*;
+
+    fn map(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    /// User route paths strip exactly one leading slash; defaults remain.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn api_routes_strip_one_leading_slash() {
+        let args: OpenaiHttpBackendArgs = serde_json::from_value(json!({
+            "target": "http://localhost:8000",
+            "api_routes": {
+                "/health": "//ready",
+                "/v1/chat/completions": "custom/chat"
+            }
+        }))
+        .expect("deserialize");
+        assert_eq!(args.api_routes["/health"], "/ready");
+        assert_eq!(args.api_routes["/v1/chat/completions"], "custom/chat");
+        assert_eq!(args.api_routes["/v1/models"], "v1/models");
+    }
+
+    /// Extras body merges before generated messages; content extras reach parts.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn extras_body_merges_before_messages_and_content_applies() {
+        let extras = GenerationRequestArguments {
+            body: Some(map(json!({
+                "temperature": 0.5,
+                "messages": [{"role": "user", "content": "extra"}]
+            }))),
+            content: Some(map(json!({"cache_control": {"type": "ephemeral"}}))),
+            ..Default::default()
+        };
+        let args = OpenaiHttpBackendArgs {
+            model: "m".into(),
+            stream: false,
+            extras: Some(extras),
+            ..Default::default()
+        };
+        let request = GenerationRequest::new("next", 1, Some(4));
+        let body = build_chat_body(&args, &request, &[]);
+        assert_eq!(body["temperature"], json!(0.5));
+        assert_eq!(body["messages"][0]["content"][0]["text"], json!("next"));
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            json!("ephemeral")
+        );
+        assert_eq!(body["max_completion_tokens"], json!(4));
+    }
+
+    /// Tool-call turns strip length caps even when extras add them.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn extras_cannot_add_caps_to_tool_turns() {
+        let extras = GenerationRequestArguments {
+            body: Some(map(json!({"max_tokens": 9, "stop": ["x"]}))),
+            ..Default::default()
+        };
+        let args = OpenaiHttpBackendArgs {
+            model: "m".into(),
+            stream: false,
+            max_tokens: Some(9),
+            extras: Some(extras),
+            ..Default::default()
+        };
+        let mut request = GenerationRequest::new("ask", 1, Some(8));
+        request.turn_type = TurnType::ClientToolCall;
+        request.tools = Some(guidellm_schemas::default_synthetic_tools());
+        let body = build_chat_body(&args, &request, &[]);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("max_completion_tokens").is_none());
+        assert!(body.get("stop").is_none());
+    }
+
+    /// `request_args` records applied extras and never the bearer token.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn request_args_record_extras_without_bearer() {
+        let prepared = PreparedRequest {
+            body: json!({"model": "m"}),
+            stream: true,
+            method: Some("PUT".into()),
+            headers: Some(map(json!({"x-extra": "1"}))),
+            params: Some(map(json!({"probe": "1"}))),
+            files: None,
+            content: None,
+        };
+        let value: Value =
+            serde_json::from_str(&encode_request_args(&prepared)).expect("request args");
+        assert_eq!(value["method"], json!("PUT"));
+        assert_eq!(value["headers"]["x-extra"], json!("1"));
+        assert_eq!(value["params"]["probe"], json!("1"));
+        assert_eq!(value["body"]["model"], json!("m"));
+        assert!(value["files"].is_null());
+        assert!(value["content"].is_null());
     }
 }

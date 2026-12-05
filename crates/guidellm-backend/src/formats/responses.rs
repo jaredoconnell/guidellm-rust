@@ -6,6 +6,7 @@ use guidellm_schemas::{
 };
 use serde_json::{json, Map, Value};
 
+use crate::openai::{apply_extras_body, effective_stream};
 use crate::HistoryMessage;
 
 use super::{Decoded, SseStep, ToolArguments, ToolStart, UsageStyle};
@@ -24,7 +25,7 @@ pub(crate) fn build_responses_body(
     if !args.model.is_empty() {
         body.insert("model".into(), json!(args.model));
     }
-    if args.stream {
+    if effective_stream(args) {
         // Responses usage arrives on `response.completed`, not via stream_options.
         body.insert("stream".into(), json!(true));
     }
@@ -35,6 +36,19 @@ pub(crate) fn build_responses_body(
             body.insert("max_output_tokens".into(), json!(max));
             body.insert("stop".into(), Value::Null);
             body.insert("ignore_eos".into(), json!(true));
+        }
+    }
+    // Extras merge after model/stream/limits but before the generated input.
+    apply_extras_body(&mut body, args.extras.as_ref());
+    if constrain {
+        for key in [
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "stop",
+            "ignore_eos",
+        ] {
+            body.remove(key);
         }
     }
     if let Some(prefix) = &request.prefix {
@@ -54,9 +68,21 @@ pub(crate) fn build_responses_body(
         input.extend(function_call_outputs(pending_tool_calls(history), request));
     } else if request.turn_type != TurnType::ToolResponseInjection {
         if let Some(text) = &request.text {
+            let mut part = json!({"type": "input_text", "text": text});
+            if let Some(extras) = args
+                .extras
+                .as_ref()
+                .and_then(|extras| extras.content.as_ref())
+            {
+                if let Some(object) = part.as_object_mut() {
+                    for (key, value) in extras {
+                        object.insert(key.clone(), value.clone());
+                    }
+                }
+            }
             input.push(json!({
                 "role": "user",
-                "content": [{"type": "input_text", "text": text}],
+                "content": [part],
             }));
         }
     }

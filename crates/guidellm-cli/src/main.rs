@@ -1,18 +1,19 @@
 //! GuideLLM Rust CLI — `run` and `export` with Python-compatible flag shapes.
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use guidellm_benchmark::{
     benchmark_generative_text, export_report, AboveBarsWriter, ConsoleOptions, InteractiveConsole,
 };
 use guidellm_config::{
-    cli_field_list, require_output_kind, BenchmarkScenario, OutputArgs, RunSpec, ScenarioError,
+    cli_field_list, create_config_document, merge_scenario_files, require_output_kind,
+    to_yaml_string, OutputArgs, RunSpec, ScenarioError, ScenarioInput,
 };
 use indicatif::MultiProgress;
 use tracing::info;
@@ -35,18 +36,24 @@ struct Cli {
 enum Commands {
     /// Run a benchmark against a generative model.
     Run(RunArgs),
+    /// Create a YAML benchmark configuration from the run options.
+    Config(ConfigArgs),
     /// Load a saved benchmark report and re-export to JSON/YAML.
     Export(ExportArgs),
     /// Start a mock OpenAI/vLLM-compatible server for testing.
     #[command(name = "mock-server")]
     MockServer(MockServerArgs),
+    // `preprocess` is intentionally not registered yet (Prompt 8). Add
+    // `Preprocess(PreprocessArgs)` here and a `src/preprocess.rs` implementation
+    // that reuses the dataset options; do not duplicate `CommonRunOptions`.
 }
 
-#[derive(Parser, Debug)]
-struct RunArgs {
-    /// Builtin scenario name or path to config file.
+/// Options shared by `run` and `config` (upstream `common_run_options`).
+#[derive(Args, Debug, Clone)]
+struct CommonRunOptions {
+    /// Scenario/config file (repeatable; later files override earlier ones).
     #[arg(long = "config", visible_alias = "scenario", short = 'c')]
-    config: Option<PathBuf>,
+    config: Vec<PathBuf>,
 
     /// Backend configuration (`kind=openai_http,...`).
     #[arg(long)]
@@ -117,6 +124,22 @@ struct RunArgs {
         visible_alias = "disable-progress"
     )]
     disable_console_interactive: bool,
+}
+
+#[derive(Args, Debug)]
+struct RunArgs {
+    #[command(flatten)]
+    common: CommonRunOptions,
+}
+
+#[derive(Args, Debug)]
+struct ConfigArgs {
+    #[command(flatten)]
+    common: CommonRunOptions,
+
+    /// Where to write the YAML configuration (`-` for stdout).
+    #[arg(value_name = "OUTPUT", default_value = "-")]
+    output: String,
 }
 
 /// Sends each tracing event to `MultiProgress::println` so it stays above the bars.
@@ -375,23 +398,47 @@ fn env_filter() -> EnvFilter {
     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     // Re-exec worker processes before the runtime starts. Forking a live
     // multi-thread runtime is unsafe; a fresh exec is not.
     if let Commands::MockServer(args) = &cli.command {
         if args.workers == 0 {
-            bail!("--workers must be at least 1");
+            eprintln!("Error: --workers must be at least 1");
+            return std::process::ExitCode::FAILURE;
         }
         if args.workers > 1 {
-            return supervise_workers(args);
+            return finish(supervise_workers(args));
         }
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .context("build tokio runtime")?
-        .block_on(dispatch(cli))
+        .context("build tokio runtime")
+        .and_then(|runtime| runtime.block_on(dispatch(cli)));
+    finish(result)
+}
+
+/// Print the error and map value-parse failures to exit code 2 (upstream Click
+/// usage errors); everything else exits 1.
+fn finish(result: Result<()>) -> std::process::ExitCode {
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err:#}");
+            let parse = err
+                .downcast_ref::<ScenarioError>()
+                .is_some_and(ScenarioError::is_parse_failure)
+                || err
+                    .downcast_ref::<guidellm_config::ArgStringParseError>()
+                    .is_some();
+            if parse {
+                std::process::ExitCode::from(2)
+            } else {
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
 }
 
 /// Set up the tracing subscriber for the chosen subcommand (routing logs
@@ -399,8 +446,8 @@ fn main() -> Result<()> {
 async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Run(args) => {
-            let interactive = !args.disable_console
-                && !args.disable_console_interactive
+            let interactive = !args.common.disable_console
+                && !args.common.disable_console_interactive
                 && io::stderr().is_terminal();
             // Bars exist before the subscriber so every log line can print above them.
             let live = interactive.then(|| InteractiveConsole::start(true));
@@ -423,6 +470,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
             };
             run(args, live).await
         }
+        Commands::Config(args) => {
+            let _logs = tracing_subscriber::fmt()
+                .with_env_filter(env_filter())
+                .with_target(false)
+                .with_writer(io::stderr)
+                .set_default();
+            write_config(args)
+        }
         Commands::Export(args) => {
             let _logs = tracing_subscriber::fmt()
                 .with_env_filter(env_filter())
@@ -442,43 +497,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-/// `guidellm run`: merge CLI args/overrides into a [`BenchmarkScenario`] and
+/// `guidellm run`: merge config files/CLI args/overrides into one scenario and
 /// execute it, driving the optional live progress console.
 async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> {
-    let base = if let Some(path) = &args.config {
-        Some(BenchmarkScenario::load_file(path).context("load scenario")?)
-    } else {
-        None
-    };
-
-    if !args.overrides.len().is_multiple_of(2) {
-        bail!("--override expects KEY VALUES pairs");
-    }
-    // `args.overrides.len()` is confirmed even above, so this consumes the
-    // flat KEY, VALUE, KEY, VALUE, ... list in pairs without cloning strings.
-    let mut overrides_iter = args.overrides.into_iter();
-    let mut overrides = Vec::with_capacity(overrides_iter.len() / 2);
-    while let (Some(key), Some(value)) = (overrides_iter.next(), overrides_iter.next()) {
-        overrides.push((key, value));
-    }
-
-    let scenario = match guidellm_config::build_run_scenario(&RunSpec {
-        config: base,
-        backend: args.backend,
-        tokenizer: args.tokenizer,
-        profile: args.profile,
-        constraints: args.constraints,
-        data: args.data,
-        data_column_mapper: args.data_column_mapper,
-        data_loader: args.data_loader,
-        data_preprocessors: args.data_preprocessors,
-        data_finalizer: args.data_finalizer,
-        metrics: args.metrics,
-        seed: args.seed,
-        labels: args.labels,
-        outputs: args.outputs,
-        overrides,
-    }) {
+    let spec = build_run_spec(&args.common)?;
+    let scenario = match guidellm_config::build_run_scenario(&spec) {
         Ok(scenario) => scenario,
         Err(ScenarioError::KindConfig(msg)) => bail!("{msg}"),
         Err(err) => return Err(anyhow::Error::from(err).context("merge scenario/cli")),
@@ -486,7 +509,7 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
     info!("resolved benchmark configuration; starting run");
     let console = ConsoleOptions {
         interactive: live.is_some(),
-        print_tables: !args.disable_console,
+        print_tables: !args.common.disable_console,
     };
     // The display is owned here so a panic or early return still drops it and
     // shows the cursor. `benchmark_generative_text` already clears it before
@@ -498,6 +521,74 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
         benchmarks = report.benchmarks.len(),
         "benchmark run finished"
     );
+    Ok(())
+}
+
+/// Build a `RunSpec` from shared CLI options, merging `--config` files in order.
+fn build_run_spec(common: &CommonRunOptions) -> Result<RunSpec> {
+    if !common.overrides.len().is_multiple_of(2) {
+        bail!("--override expects KEY VALUES pairs");
+    }
+    let mut overrides_iter = common.overrides.iter();
+    let mut overrides = Vec::with_capacity(common.overrides.len() / 2);
+    while let (Some(key), Some(value)) = (overrides_iter.next(), overrides_iter.next()) {
+        overrides.push((key.clone(), value.clone()));
+    }
+    let config = if common.config.is_empty() {
+        None
+    } else {
+        Some(merge_scenario_files(&common.config).context("load scenario")?)
+    };
+    Ok(RunSpec {
+        config,
+        backend: common.backend.clone(),
+        tokenizer: common.tokenizer.clone(),
+        profile: common.profile.clone(),
+        constraints: common.constraints.clone(),
+        data: common.data.clone(),
+        data_column_mapper: common.data_column_mapper.clone(),
+        data_loader: common.data_loader.clone(),
+        data_preprocessors: common.data_preprocessors.clone(),
+        data_finalizer: common.data_finalizer.clone(),
+        metrics: common.metrics.clone(),
+        seed: common.seed.clone(),
+        labels: common.labels.clone(),
+        outputs: common.outputs.clone(),
+        overrides,
+    })
+}
+
+/// `guidellm config`: write the resolved scenario as YAML. Values the user did
+/// not supply are omitted and API keys are masked.
+fn write_config(args: ConfigArgs) -> Result<()> {
+    let spec = build_run_spec(&args.common)?;
+    let overrides = spec.override_maps()?;
+    let benchmarks = if overrides.is_empty() {
+        None
+    } else {
+        Some(
+            overrides
+                .iter()
+                .cloned()
+                .map(serde_json::Value::Object)
+                .collect(),
+        )
+    };
+    let input = ScenarioInput {
+        config: spec.config.clone(),
+        cli_fields: spec.spec_fields()?,
+        benchmarks,
+        labels: spec.labels_map()?,
+    };
+    let document = create_config_document(input).context("build config")?;
+    let text = to_yaml_string(&document).context("serialize config")?;
+    if args.output == "-" {
+        io::stdout()
+            .write_all(text.as_bytes())
+            .context("write config")?;
+    } else {
+        std::fs::write(&args.output, text).context("write config")?;
+    }
     Ok(())
 }
 

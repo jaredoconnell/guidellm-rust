@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use guidellm_backend::{Backend, OpenaiHttpBackend};
+use guidellm_backend::{Backend, BackendError, OpenaiHttpBackend};
 use guidellm_config::{OpenaiHttpBackendArgs, RequestFormat};
 use guidellm_schemas::{GenerationRequest, RequestInfo, RequestStatus};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -123,7 +123,8 @@ async fn nonstream_http_500_keeps_response_body() {
     assert!(error.contains("\nResponse body: boom"), "{error}");
 }
 
-/// Backend validation failures keep the response body.
+/// Backend validation failures use the fixed upstream message but keep the
+/// response detail for logs.
 ///
 /// ## WRITTEN BY AI ##
 #[tokio::test]
@@ -138,9 +139,17 @@ async fn validation_error_keeps_response_body() {
         ..Default::default()
     });
     backend.process_startup().await.unwrap();
-    let error = backend.validate().await.unwrap_err().to_string();
-    assert!(error.contains("Service Unavailable"), "{error}");
-    assert!(error.contains("\nResponse body: not ready"), "{error}");
+    let error = backend.validate().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Backend validation request failed. Could not connect to the server \
+         or validate the backend configuration."
+    );
+    let BackendError::ValidationFailed { detail } = error else {
+        panic!("expected ValidationFailed, got {error:?}");
+    };
+    assert!(detail.contains("Service Unavailable"), "{detail}");
+    assert!(detail.contains("\nResponse body: not ready"), "{detail}");
 }
 
 /// A streamed response with more than one choice is rejected.

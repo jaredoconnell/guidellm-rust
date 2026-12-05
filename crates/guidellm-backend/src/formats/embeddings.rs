@@ -5,6 +5,7 @@ use guidellm_schemas::GenerationRequest;
 use serde_json::{json, Map, Value};
 
 use super::{Decoded, UsageStyle};
+use crate::openai::apply_extras_body;
 
 pub(crate) fn build_embeddings_body(
     args: &OpenaiHttpBackendArgs,
@@ -19,6 +20,8 @@ pub(crate) fn build_embeddings_body(
     } else {
         body.insert("input".into(), json!(""));
     }
+    // Extras merge after the generated input (upstream embeddings handler).
+    apply_extras_body(&mut body, args.extras.as_ref());
     Value::Object(body)
 }
 

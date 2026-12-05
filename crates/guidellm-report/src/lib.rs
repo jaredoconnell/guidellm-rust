@@ -24,6 +24,9 @@ pub enum ReportError {
     Serde(String),
     #[error("unsupported report type for {0}")]
     UnsupportedType(String),
+    /// One or more outputs failed after the rest were attempted.
+    #[error("Failed to write output(s): {kinds}")]
+    Outputs { kinds: String, details: Vec<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,26 +260,16 @@ impl GenerativeBenchmarksReport {
         }
     }
 
-    pub fn save_file(
-        &self,
-        path: impl AsRef<Path>,
-        type_hint: Option<&str>,
-    ) -> Result<PathBuf, ReportError> {
-        let file_path = resolve_path(path.as_ref());
+    pub fn save_file(&self, path: impl AsRef<Path>, type_: &str) -> Result<PathBuf, ReportError> {
+        let file_path = resolve_save_path(path.as_ref(), type_);
         if let Some(parent) = file_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file_type = type_hint
-            .map(|s| s.to_string())
-            .or_else(|| {
-                file_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| "json".into());
+        if let Some(warning) = output_suffix_warning(&file_path, type_) {
+            eprintln!("Warning: {warning}");
+        }
 
-        let text = match file_type.as_str() {
+        let text = match type_ {
             "json" => {
                 serde_json::to_string_pretty(self).map_err(|e| ReportError::Serde(e.to_string()))?
             }
@@ -321,6 +314,35 @@ fn resolve_path(path: &Path) -> PathBuf {
         PathBuf::from(GenerativeBenchmarksReport::DEFAULT_FILE)
     } else {
         path.to_path_buf()
+    }
+}
+
+/// Resolve an output path for a concrete output kind. Directories and empty
+/// paths get `benchmarks.<kind>` rather than a JSON name.
+fn resolve_save_path(path: &Path, type_: &str) -> PathBuf {
+    if path.is_dir() {
+        path.join(format!("benchmarks.{type_}"))
+    } else if path.as_os_str().is_empty() {
+        PathBuf::from(format!("benchmarks.{type_}"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Warn when a recognized JSON/YAML suffix names a different format than the
+/// one about to be written (upstream `save_file` behavior).
+pub fn output_suffix_warning(path: &Path, type_: &str) -> Option<String> {
+    let suffix = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())?;
+    if !matches!(suffix.as_str(), "json" | "yaml" | "yml") {
+        return None;
+    }
+    if (suffix == "json") != (type_ == "json") {
+        Some(format!("Writing {type_} to {}", path.display()))
+    } else {
+        None
     }
 }
 
@@ -370,59 +392,28 @@ fn write_outputs_inner(
     let mut written = Vec::new();
     let mut generated = Vec::new();
     let mut wrote_file = false;
+    let mut errors: Vec<(String, String)> = Vec::new();
     for out in outputs {
-        match out {
-            guidellm_config::OutputArgs::Console => {
+        match write_output(report, out) {
+            Ok(Some(saved)) => {
+                generated.push(GeneratedOutput {
+                    kind: output_kind(out).to_string(),
+                    value: saved.display().to_string(),
+                });
+                written.push(saved);
+                wrote_file = true;
+            }
+            Ok(None) => {
                 // Already printed above; keep for CLI parity with kind=console.
                 generated.push(GeneratedOutput {
                     kind: "console".into(),
                     value: "printed to console".into(),
                 });
             }
-            guidellm_config::OutputArgs::Json { path } => {
-                let saved = report.save_file(path, Some("json"))?;
-                generated.push(GeneratedOutput {
-                    kind: "json".into(),
-                    value: saved.display().to_string(),
-                });
-                written.push(saved);
-                wrote_file = true;
-            }
-            guidellm_config::OutputArgs::Yaml { path } => {
-                let saved = report.save_file(path, Some("yaml"))?;
-                generated.push(GeneratedOutput {
-                    kind: "yaml".into(),
-                    value: saved.display().to_string(),
-                });
-                written.push(saved);
-                wrote_file = true;
-            }
-            guidellm_config::OutputArgs::Html { path } => {
-                let value =
-                    serde_json::to_value(report).map_err(|e| ReportError::Serde(e.to_string()))?;
-                let saved = html::write_html_file(&value, Path::new(path))?;
-                generated.push(GeneratedOutput {
-                    kind: "html".into(),
-                    value: saved.display().to_string(),
-                });
-                written.push(saved);
-                wrote_file = true;
-            }
-            guidellm_config::OutputArgs::Csv { path } => {
-                let value =
-                    serde_json::to_value(report).map_err(|e| ReportError::Serde(e.to_string()))?;
-                let saved = write_csv_file(&value, Path::new(path))?;
-                generated.push(GeneratedOutput {
-                    kind: "csv".into(),
-                    value: saved.display().to_string(),
-                });
-                written.push(saved);
-                wrote_file = true;
-            }
-            guidellm_config::OutputArgs::Plot { .. } => {
-                return Err(ReportError::UnsupportedType(
-                    "plot output is not implemented".into(),
-                ));
+            Err(err) => {
+                let kind = output_kind(out).to_string();
+                eprintln!("Output '{kind}' failed to finalize: {err}");
+                errors.push((kind, err.to_string()));
             }
         }
     }
@@ -431,23 +422,136 @@ fn write_outputs_inner(
             .iter()
             .all(|o| matches!(o, guidellm_config::OutputArgs::Console));
     if !only_console && !wrote_file {
-        let saved = report.save_file(GenerativeBenchmarksReport::DEFAULT_FILE, Some("json"))?;
-        generated.push(GeneratedOutput {
-            kind: "json".into(),
-            value: saved.display().to_string(),
-        });
-        written.push(saved);
+        match report.save_file(GenerativeBenchmarksReport::DEFAULT_FILE, "json") {
+            Ok(saved) => {
+                generated.push(GeneratedOutput {
+                    kind: "json".into(),
+                    value: saved.display().to_string(),
+                });
+                written.push(saved);
+            }
+            Err(err) => {
+                eprintln!("Output 'json' failed to finalize: {err}");
+                errors.push(("json".into(), err.to_string()));
+            }
+        }
     }
     if print_console {
         let count = run_complete_banner.then_some(report.benchmarks.len());
         print_generated_outputs(count, &generated).map_err(ReportError::Io)?;
     }
+    if !errors.is_empty() {
+        return Err(output_errors(errors));
+    }
     Ok(written)
+}
+
+/// Build the aggregate error raised after every output was attempted.
+fn output_errors(errors: Vec<(String, String)>) -> ReportError {
+    let kinds = errors
+        .iter()
+        .map(|(kind, _)| kind.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    ReportError::Outputs {
+        kinds,
+        details: errors
+            .into_iter()
+            .map(|(kind, detail)| format!("{kind}: {detail}"))
+            .collect(),
+    }
+}
+
+/// Output kind name used for status lines and aggregate errors.
+fn output_kind(out: &guidellm_config::OutputArgs) -> &'static str {
+    match out {
+        guidellm_config::OutputArgs::Console => "console",
+        guidellm_config::OutputArgs::Json { .. } => "json",
+        guidellm_config::OutputArgs::Yaml { .. } => "yaml",
+        guidellm_config::OutputArgs::Html { .. } => "html",
+        guidellm_config::OutputArgs::Csv { .. } => "csv",
+        guidellm_config::OutputArgs::Plot { .. } => "plot",
+    }
+}
+
+/// Write one output, returning its path (or `None` for console).
+fn write_output(
+    report: &GenerativeBenchmarksReport,
+    out: &guidellm_config::OutputArgs,
+) -> Result<Option<PathBuf>, ReportError> {
+    match out {
+        guidellm_config::OutputArgs::Console => Ok(None),
+        guidellm_config::OutputArgs::Json { path } => report.save_file(path, "json").map(Some),
+        guidellm_config::OutputArgs::Yaml { path } => report.save_file(path, "yaml").map(Some),
+        guidellm_config::OutputArgs::Html { path } => {
+            let value =
+                serde_json::to_value(report).map_err(|e| ReportError::Serde(e.to_string()))?;
+            html::write_html_file(&value, Path::new(path)).map(Some)
+        }
+        guidellm_config::OutputArgs::Csv { path } => {
+            let value =
+                serde_json::to_value(report).map_err(|e| ReportError::Serde(e.to_string()))?;
+            write_csv_file(&value, Path::new(path)).map(Some)
+        }
+        guidellm_config::OutputArgs::Plot { .. } => Err(ReportError::UnsupportedType(
+            "plot output is not implemented".into(),
+        )),
+    }
+}
+
+/// Write one output from a raw JSON report (Python schema).
+fn write_raw_output(
+    value: &serde_json::Value,
+    out: &guidellm_config::OutputArgs,
+) -> Result<Option<PathBuf>, ReportError> {
+    match out {
+        guidellm_config::OutputArgs::Console => Ok(None),
+        guidellm_config::OutputArgs::Json { path } => {
+            let file_path = resolve_save_path(Path::new(path), "json");
+            let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string());
+            write_serialized(&file_path, "json", text)?;
+            Ok(Some(file_path))
+        }
+        guidellm_config::OutputArgs::Yaml { path } => {
+            let file_path = resolve_save_path(Path::new(path), "yaml");
+            let text = serde_yaml::to_string(value).map_err(|e| e.to_string());
+            write_serialized(&file_path, "yaml", text)?;
+            Ok(Some(file_path))
+        }
+        guidellm_config::OutputArgs::Html { path } => {
+            html::write_html_file(value, Path::new(path)).map(Some)
+        }
+        guidellm_config::OutputArgs::Csv { path } => {
+            write_csv_file(value, Path::new(path)).map(Some)
+        }
+        guidellm_config::OutputArgs::Plot { .. } => Err(ReportError::UnsupportedType(
+            "plot output is not implemented".into(),
+        )),
+    }
+}
+
+/// Write raw JSON/YAML text, creating parents and warning on a suffix mismatch.
+fn write_serialized(
+    file_path: &Path,
+    type_: &str,
+    text: Result<String, String>,
+) -> Result<(), ReportError> {
+    if let Some(warning) = output_suffix_warning(file_path, type_) {
+        eprintln!("Warning: {warning}");
+    }
+    if let Some(parent) = file_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let text = text.map_err(ReportError::Serde)?;
+    std::fs::write(file_path, text)?;
+    Ok(())
 }
 
 /// CSV with the same column groups as Python `GenerativeBenchmarkerCSV`.
 fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, ReportError> {
-    let file_path = resolve_path(path);
+    let file_path = resolve_save_path(path, "csv");
     if let Some(parent) = file_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -790,66 +894,31 @@ impl ExportReport {
                 print_console_from_json_value(value).map_err(ReportError::Io)?;
                 let mut written = Vec::new();
                 let mut generated = Vec::new();
+                let mut errors: Vec<(String, String)> = Vec::new();
                 for out in outputs {
-                    match out {
-                        guidellm_config::OutputArgs::Console => {
+                    match write_raw_output(value, out) {
+                        Ok(Some(saved)) => {
                             generated.push(GeneratedOutput {
-                                kind: "console".into(),
-                                value: "printed to console".into(),
-                            });
-                        }
-                        guidellm_config::OutputArgs::Json { path } => {
-                            let file_path = resolve_path(Path::new(path));
-                            if let Some(parent) = file_path.parent() {
-                                std::fs::create_dir_all(parent)?;
-                            }
-                            let text = serde_json::to_string_pretty(value)
-                                .map_err(|e| ReportError::Serde(e.to_string()))?;
-                            std::fs::write(&file_path, text)?;
-                            generated.push(GeneratedOutput {
-                                kind: "json".into(),
-                                value: file_path.display().to_string(),
-                            });
-                            written.push(file_path);
-                        }
-                        guidellm_config::OutputArgs::Yaml { path } => {
-                            let file_path = resolve_path(Path::new(path));
-                            if let Some(parent) = file_path.parent() {
-                                std::fs::create_dir_all(parent)?;
-                            }
-                            let text = serde_yaml::to_string(value)
-                                .map_err(|e| ReportError::Serde(e.to_string()))?;
-                            std::fs::write(&file_path, text)?;
-                            generated.push(GeneratedOutput {
-                                kind: "yaml".into(),
-                                value: file_path.display().to_string(),
-                            });
-                            written.push(file_path);
-                        }
-                        guidellm_config::OutputArgs::Html { path } => {
-                            let saved = html::write_html_file(value, Path::new(path))?;
-                            generated.push(GeneratedOutput {
-                                kind: "html".into(),
+                                kind: output_kind(out).to_string(),
                                 value: saved.display().to_string(),
                             });
                             written.push(saved);
                         }
-                        guidellm_config::OutputArgs::Csv { path } => {
-                            let saved = write_csv_file(value, Path::new(path))?;
-                            generated.push(GeneratedOutput {
-                                kind: "csv".into(),
-                                value: saved.display().to_string(),
-                            });
-                            written.push(saved);
-                        }
-                        guidellm_config::OutputArgs::Plot { .. } => {
-                            return Err(ReportError::UnsupportedType(
-                                "plot output is not implemented".into(),
-                            ));
+                        Ok(None) => generated.push(GeneratedOutput {
+                            kind: "console".into(),
+                            value: "printed to console".into(),
+                        }),
+                        Err(err) => {
+                            let kind = output_kind(out).to_string();
+                            eprintln!("Output '{kind}' failed to finalize: {err}");
+                            errors.push((kind, err.to_string()));
                         }
                     }
                 }
                 print_generated_outputs(None, &generated).map_err(ReportError::Io)?;
+                if !errors.is_empty() {
+                    return Err(output_errors(errors));
+                }
                 Ok(written)
             }
         }

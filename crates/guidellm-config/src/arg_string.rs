@@ -1,6 +1,6 @@
 //! Port of Python `guidellm.utils.arg_string` for `key=value` CLI fragments.
 
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 /// Errors raised while decoding `key=value` ArgString expressions.
@@ -14,6 +14,10 @@ pub enum ArgStringParseError {
     Overwrite(String),
     #[error("path error: {0}")]
     Path(String),
+    /// A `key=value` value fragment could not be parsed (upstream
+    /// `ArgStringValueError`). Surfaces as a usage error (exit code 2).
+    #[error("{0}")]
+    Value(String),
 }
 
 /// Configurable decoder for the upstream GuideLLM "ArgString" mini-DSL
@@ -73,7 +77,11 @@ impl ArgStringParser {
                 }
                 return Err(ArgStringParseError::EmptyKey(s.to_string()));
             }
-            let parsed_value = parse_scalar(value_raw.trim());
+            let parsed_value = match parse_scalar_checked(value_raw.trim(), key, s, pair) {
+                Ok(value) => value,
+                Err(_) if self.skip_invalid => continue,
+                Err(err) => return Err(err),
+            };
             let segments = parse_key(key, self.key_delimiter);
             set_path(
                 &mut result,
@@ -261,78 +269,57 @@ fn parse_key(key: &str, delim: char) -> Vec<(String, Option<usize>)> {
         .collect()
 }
 
-/// Coerce a raw ArgString value fragment into a typed JSON scalar: bool, null,
-/// int, float, quoted string, inline JSON object/array, or fallback plain string.
-/// Order matters (e.g. ints are tried before floats) to match Python's parsing.
+/// Coerce a raw ArgString value fragment into a typed JSON scalar using YAML
+/// parsing (matching Python `yaml.safe_load`), falling back to a plain string.
+///
+/// Lenient variant for already-parsed inputs; [`parse_scalar_checked`] is what
+/// the decoder uses so malformed values can produce a usage error.
 pub fn parse_scalar(raw: &str) -> Value {
-    if raw.eq_ignore_ascii_case("true") {
-        return Value::Bool(true);
-    }
-    if raw.eq_ignore_ascii_case("false") {
-        return Value::Bool(false);
-    }
-    if raw.eq_ignore_ascii_case("null") || raw == "~" {
-        return Value::Null;
-    }
-    if let Ok(i) = raw.parse::<i64>() {
-        return Value::Number(i.into());
-    }
-    if let Ok(f) = raw.parse::<f64>() {
-        if let Some(n) = Number::from_f64(f) {
-            return Value::Number(n);
-        }
-    }
-    if (raw.starts_with('"') && raw.ends_with('"'))
-        || (raw.starts_with('\'') && raw.ends_with('\''))
-    {
-        return Value::String(raw[1..raw.len() - 1].to_string());
-    }
-    if (raw.starts_with('{') && raw.ends_with('}')) || (raw.starts_with('[') && raw.ends_with(']'))
-    {
-        if let Ok(v) = serde_json::from_str::<Value>(raw) {
-            return v;
-        }
-    }
-    Value::String(raw.to_string())
+    serde_yaml::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
 }
 
-/// Decode `key=value` pairs, or keep the original scalar when decode fails.
-fn decode_key_values_or_string(trimmed: &str) -> Value {
-    match ArgStringParser::default().decode(trimmed) {
-        Ok(map) => Value::Object(map),
-        Err(_) => Value::String(trimmed.to_string()),
-    }
+/// Checked scalar parse: a fragment that YAML cannot parse is an
+/// [`ArgStringParseError::Value`], mirroring upstream `ArgStringValueError`.
+fn parse_scalar_checked(
+    raw: &str,
+    key: &str,
+    full: &str,
+    pair: &str,
+) -> Result<Value, ArgStringParseError> {
+    serde_yaml::from_str(raw).map_err(|_| {
+        ArgStringParseError::Value(format!(
+            "key '{key}' was assigned a value that cannot be parsed in '{full}' \
+             (read as '{pair}')"
+        ))
+    })
 }
 
 /// Parse a CLI argument value using the same precedence as upstream Python
-/// `cli.parse_arguments`: try JSON first, then YAML, then fall back to the
-/// ArgString `key=value` decoder, and finally a plain string.
+/// `cli.parse_arguments`: try YAML first, then fall back to the ArgString
+/// `key=value` decoder. A YAML-unparseable `key=value` value is a hard parse
+/// error; a generic ArgString failure on a YAML plain scalar keeps the scalar.
 pub fn parse_arguments(value: &str) -> Result<Value, ArgStringParseError> {
     let trimmed = value.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if let Value::String(s) = &v {
-            if s.as_str() == trimmed && trimmed.contains('=') {
-                return Ok(Value::Object(ArgStringParser::default().decode(trimmed)?));
+    match serde_yaml::from_str::<Value>(trimmed) {
+        Ok(parsed) => {
+            if let Value::String(text) = &parsed {
+                if text == trimmed && trimmed.contains('=') {
+                    return match ArgStringParser::default().decode(trimmed) {
+                        Ok(map) => Ok(Value::Object(map)),
+                        // A malformed value is a usage error regardless of YAML.
+                        Err(err @ ArgStringParseError::Value(_)) => Err(err),
+                        // YAML accepted a plain scalar; keep it (upstream
+                        // `yaml_parsed=True` swallows generic ArgString errors).
+                        Err(_) => Ok(Value::String(trimmed.to_string())),
+                    };
+                }
             }
+            Ok(parsed)
         }
-        return Ok(v);
+        // YAML failed: the ArgString decoder's error is fatal, matching
+        // upstream's "must be a valid YAML, JSON, or key=value string".
+        Err(_) => Ok(Value::Object(ArgStringParser::default().decode(trimmed)?)),
     }
-    if let Ok(v) = serde_yaml::from_str::<Value>(trimmed) {
-        if let Value::String(s) = &v {
-            if s.as_str() == trimmed && trimmed.contains('=') {
-                // YAML accepted a plain scalar. A failed ArgString decode keeps
-                // that string so registry options can report a kind-usage error
-                // (Python `cli.parse_arguments`).
-                return Ok(decode_key_values_or_string(trimmed));
-            }
-        } else {
-            return Ok(v);
-        }
-    }
-    if trimmed.contains('=') {
-        return Ok(Value::Object(ArgStringParser::default().decode(trimmed)?));
-    }
-    Ok(Value::String(trimmed.to_string()))
 }
 
 /// Decode `s` using a default [`ArgStringParser`].

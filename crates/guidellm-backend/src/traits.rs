@@ -10,6 +10,13 @@ pub enum BackendError {
     NotStarted,
     #[error("validation failed: {0}")]
     Validation(String),
+    /// Health validation failure. Display matches upstream's fixed message;
+    /// `detail` keeps the transport/status information for logs.
+    #[error(
+        "Backend validation request failed. Could not connect to the server or \
+         validate the backend configuration."
+    )]
+    ValidationFailed { detail: String },
     #[error("unsupported request format: {0}")]
     UnsupportedFormat(String),
     #[error("cancelled")]

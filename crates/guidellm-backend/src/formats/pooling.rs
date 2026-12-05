@@ -5,6 +5,7 @@ use guidellm_schemas::GenerationRequest;
 use serde_json::{json, Map, Value};
 
 use super::{Decoded, UsageStyle};
+use crate::openai::{apply_extras_body, effective_stream};
 
 pub(crate) fn build_pooling_body(
     args: &OpenaiHttpBackendArgs,
@@ -14,7 +15,7 @@ pub(crate) fn build_pooling_body(
     if !args.model.is_empty() {
         body.insert("model".into(), json!(args.model));
     }
-    if args.stream {
+    if effective_stream(args) {
         body.insert("stream".into(), json!(true));
         body.insert(
             "stream_options".into(),
@@ -24,6 +25,8 @@ pub(crate) fn build_pooling_body(
             }),
         );
     }
+    // Extras merge after model/stream and before the pooling data fields.
+    apply_extras_body(&mut body, args.extras.as_ref());
     if let Some(entry) = request.pooling.as_ref().and_then(Value::as_object) {
         if let Some(data) = entry.get("data") {
             body.insert("data".into(), data.clone());

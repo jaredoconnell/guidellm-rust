@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::arg_string::{parse_arguments, parse_scalar, ArgStringParser};
+use crate::arg_string::{parse_arguments, parse_scalar, ArgStringParseError, ArgStringParser};
 use crate::args::{BenchmarkArgs, ConstraintArgs, ConstraintValue, ProfileArgs};
 
 /// Sentinel for blank override slots (empty comma fields).
@@ -13,6 +13,9 @@ pub const BLANK: &str = "__GUIDELLM_BLANK__";
 pub enum OverrideError {
     #[error("{0}")]
     Message(String),
+    /// A value fragment failed YAML/ArgString parsing (exit code 2).
+    #[error(transparent)]
+    Parse(#[from] ArgStringParseError),
 }
 
 /// Split a comma-separated override values string, preserving blanks.
@@ -33,16 +36,26 @@ pub fn parse_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Convert override pairs into per-benchmark override dicts (zip by index).
+/// Convert override pairs into per-benchmark override dicts.
+///
+/// A blank entry, or a position past the end of a shorter list, reuses the last
+/// value given for that override. Positions before an override's first value are
+/// left unset. Matches upstream `overrides_to_benchmarks`.
 pub fn overrides_to_benchmarks(overrides: &[(String, Vec<Value>)]) -> Vec<Map<String, Value>> {
-    let mut benchmarks: Vec<Map<String, Value>> = Vec::new();
+    let len = overrides
+        .iter()
+        .map(|(_, values)| values.len())
+        .max()
+        .unwrap_or(0);
+    let mut benchmarks: Vec<Map<String, Value>> = vec![Map::new(); len];
     for (name, values) in overrides {
-        for (i, value) in values.iter().enumerate() {
-            if benchmarks.len() <= i {
-                benchmarks.push(Map::new());
+        let mut last_value: Option<&Value> = None;
+        for (index, benchmark) in benchmarks.iter_mut().enumerate() {
+            if index < values.len() && values[index].as_str() != Some(BLANK) {
+                last_value = Some(&values[index]);
             }
-            if value.as_str() != Some(BLANK) {
-                benchmarks[i].insert(name.clone(), value.clone());
+            if let Some(value) = last_value {
+                benchmark.insert(name.clone(), value.clone());
             }
         }
     }
@@ -61,9 +74,7 @@ pub fn parse_overrides(
             if item == BLANK {
                 parsed.push(Value::String(BLANK.into()));
             } else {
-                parsed.push(
-                    parse_arguments(&item).map_err(|e| OverrideError::Message(e.to_string()))?,
-                );
+                parsed.push(parse_arguments(&item).map_err(OverrideError::Parse)?);
             }
         }
         overrides.push((k.clone(), parsed));

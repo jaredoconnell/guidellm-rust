@@ -1,10 +1,12 @@
 //! Typed benchmark configuration (subset of Python BenchmarkArgs).
 
+use std::collections::BTreeMap;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use guidellm_schemas::{GoodputSlo, TransientPhaseConfig};
+use guidellm_schemas::{GenerationRequestArguments, GoodputSlo, TransientPhaseConfig};
 
 /// A registry value that stays typed when this port knows the `kind`, and keeps
 /// the original JSON when it does not, so a Python report can still be re-exported.
@@ -158,7 +160,11 @@ pub struct OpenaiHttpBackendArgs {
     pub model: String,
     #[serde(default)]
     pub request_format: RequestFormat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_api_key"
+    )]
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<f64>,
@@ -178,8 +184,23 @@ pub struct OpenaiHttpBackendArgs {
     /// Valid only with `request_format=/v1/responses`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub server_history: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "max_completion_tokens",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_tokens: Option<u64>,
+    /// Route overrides keyed by default route (e.g. `/health`). Values are
+    /// joined to `target` with exactly one leading `/` removed.
+    #[serde(
+        default = "default_api_routes",
+        deserialize_with = "deserialize_api_routes",
+        skip_serializing_if = "api_routes_is_default"
+    )]
+    pub api_routes: BTreeMap<String, String>,
+    /// Extra arguments applied to generation, health validation, and models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras: Option<GenerationRequestArguments>,
     /// What to do when a client tool-call turn returns no tool calls.
     /// `error_stop` (default), `ignore_continue`, or `ignore_stop`.
     #[serde(
@@ -286,6 +307,56 @@ fn is_default_tool_call_missing(value: &str) -> bool {
     value == "error_stop"
 }
 
+/// Default OpenAI-compatible routes, keyed by logical route.
+pub const DEFAULT_API_PATHS: &[(&str, &str)] = &[
+    ("/health", "health"),
+    ("/v1/models", "v1/models"),
+    ("/v1/completions", "v1/completions"),
+    ("/v1/chat/completions", "v1/chat/completions"),
+    ("/v1/embeddings", "v1/embeddings"),
+    ("/v1/responses", "v1/responses"),
+    ("/v1/audio/transcriptions", "v1/audio/transcriptions"),
+    ("/v1/audio/translations", "v1/audio/translations"),
+    ("/pooling", "pooling"),
+];
+
+/// Complete default route map.
+pub fn default_api_routes() -> BTreeMap<String, String> {
+    DEFAULT_API_PATHS
+        .iter()
+        .map(|(route, path)| ((*route).to_string(), (*path).to_string()))
+        .collect()
+}
+
+/// Merge user route overrides over the defaults, stripping exactly one leading
+/// `/` from each user-provided path (upstream `merge_api_routes`).
+fn deserialize_api_routes<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let overrides = BTreeMap::<String, String>::deserialize(deserializer)?;
+    let mut routes = default_api_routes();
+    for (route, path) in overrides {
+        routes.insert(route, path.strip_prefix('/').unwrap_or(&path).to_string());
+    }
+    Ok(routes)
+}
+
+fn api_routes_is_default(routes: &BTreeMap<String, String>) -> bool {
+    *routes == default_api_routes()
+}
+
+/// Serialize the API key masked, matching upstream `SecretStr` dumps.
+fn serialize_api_key<S: Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(_) => serializer.serialize_str("**********"),
+        None => serializer.serialize_none(),
+    }
+}
+
 impl Default for OpenaiHttpBackendArgs {
     fn default() -> Self {
         Self {
@@ -302,6 +373,8 @@ impl Default for OpenaiHttpBackendArgs {
             stream: true,
             server_history: false,
             max_tokens: None,
+            api_routes: default_api_routes(),
+            extras: None,
             tool_call_missing_behavior: default_tool_call_missing(),
             multiturn_reasoning: MultiturnReasoning::default(),
         }

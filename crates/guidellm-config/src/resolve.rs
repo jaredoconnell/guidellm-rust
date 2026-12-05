@@ -12,7 +12,9 @@ use crate::args::{
     ProfileArgs, TokenizerArgs,
 };
 use crate::overrides::parse_overrides;
-use crate::scenario::{cli_field, cli_field_list, BenchmarkScenario, ScenarioError};
+use crate::scenario::{
+    cli_field, cli_field_list, create_scenario, BenchmarkScenario, ScenarioError, ScenarioInput,
+};
 
 /// Require an output config whose `kind` is an [`OutputArgs`] variant.
 pub fn require_output_kind(flag: &str, value: &Value) -> Result<(), ScenarioError> {
@@ -49,7 +51,7 @@ fn accept_kind<T: DeserializeOwned>(flag: &str, value: &Value) -> Result<(), Sce
                     )));
                 }
             }
-            Err(ScenarioError::Parse(format!(
+            Err(ScenarioError::Validation(format!(
                 "Invalid value for '{flag}': {msg}"
             )))
         }
@@ -123,7 +125,8 @@ fn insert_registry_list<T: DeserializeOwned>(
 /// Raw `guidellm run` options after clap parsing.
 #[derive(Debug, Clone, Default)]
 pub struct RunSpec {
-    pub config: Option<BenchmarkScenario>,
+    /// Merged `--config`/`--scenario` files, already unwrapped/normalized.
+    pub config: Option<Value>,
     pub backend: Option<String>,
     pub tokenizer: Option<String>,
     pub profile: Option<String>,
@@ -141,6 +144,91 @@ pub struct RunSpec {
     pub overrides: Vec<(String, String)>,
 }
 
+impl RunSpec {
+    /// Parse explicitly-set CLI options into `BenchmarkArgs` fields.
+    pub fn spec_fields(&self) -> Result<Map<String, Value>, ScenarioError> {
+        let mut fields = Map::new();
+        if let Some(raw) = &self.backend {
+            insert_registry::<BackendArgs>(&mut fields, "backend", "--backend", raw)?;
+        }
+        if let Some(raw) = &self.tokenizer {
+            insert_registry::<TokenizerArgs>(&mut fields, "tokenizer", "--tokenizer", raw)?;
+        }
+        if let Some(raw) = &self.profile {
+            let (k, mut v) = cli_field("profile", raw)?;
+            reject_removed_profile_fields(&v)?;
+            accept_kind::<ProfileArgs>("--profile", &v)?;
+            if let Some(obj) = v.as_object_mut() {
+                if let Some(streams) = obj.get("streams").cloned() {
+                    if streams.is_number() {
+                        obj.insert("streams".into(), Value::Array(vec![streams]));
+                    }
+                }
+            }
+            fields.insert(k, v);
+        }
+        if !self.constraints.is_empty() {
+            insert_registry_list::<ConstraintArgs>(
+                &mut fields,
+                "constraints",
+                "--constraint",
+                &self.constraints,
+            )?;
+        }
+        if !self.data.is_empty() {
+            insert_registry_list::<DataArgs>(&mut fields, "data", "--data", &self.data)?;
+        }
+        if let Some(raw) = &self.data_column_mapper {
+            insert_registry::<DataColumnMapperArgs>(
+                &mut fields,
+                "data_column_mapper",
+                "--data-column-mapper",
+                raw,
+            )?;
+        }
+        if let Some(raw) = &self.data_loader {
+            insert_registry::<DataLoaderArgs>(&mut fields, "data_loader", "--data-loader", raw)?;
+        }
+        if !self.data_preprocessors.is_empty() {
+            let (k, v) = cli_field_list("data_preprocessors", &self.data_preprocessors)?;
+            fields.insert(k, v);
+        }
+        if let Some(raw) = &self.data_finalizer {
+            let (k, v) = cli_field("data_finalizer", raw)?;
+            fields.insert(k, v);
+        }
+        if let Some(raw) = &self.metrics {
+            let (k, v) = cli_field("metrics", raw)?;
+            fields.insert(k, v);
+        }
+        if let Some(raw) = &self.seed {
+            let (k, v) = cli_field("seed", raw)?;
+            fields.insert(k, v);
+        }
+        if !self.outputs.is_empty() {
+            insert_registry_list::<OutputArgs>(&mut fields, "outputs", "--output", &self.outputs)?;
+        }
+        Ok(fields)
+    }
+
+    /// Parse `--label key=value` metadata.
+    pub fn labels_map(&self) -> Result<Map<String, Value>, ScenarioError> {
+        let mut labels = Map::new();
+        for raw in &self.labels {
+            let (key, value) = raw.split_once('=').ok_or_else(|| {
+                ScenarioError::Validation(format!("--label expects key=value, got {raw}"))
+            })?;
+            labels.insert(key.to_string(), Value::String(value.to_string()));
+        }
+        Ok(labels)
+    }
+
+    /// Parse `--override KEY VALUES` occurrences into per-strategy documents.
+    pub fn override_maps(&self) -> Result<Vec<Map<String, Value>>, ScenarioError> {
+        Ok(parse_overrides(&self.overrides)?)
+    }
+}
+
 /// Reject profile-level think-time keys removed when users moved to dataset
 /// `requeue_delay`. Configs and saved reports stay permissive so Python files
 /// (which may carry `prefetch`) still load.
@@ -152,7 +240,7 @@ fn reject_removed_profile_fields(value: &Value) -> Result<(), ScenarioError> {
         .keys()
         .any(|key| key == "think_time" || key.starts_with("think_time_"))
     {
-        return Err(ScenarioError::Parse(
+        return Err(ScenarioError::Validation(
             "Invalid value for '--profile': think_time fields were removed; \
              think time comes from the dataset (synthetic_text delay* options)"
                 .into(),
@@ -161,113 +249,56 @@ fn reject_removed_profile_fields(value: &Value) -> Result<(), ScenarioError> {
     Ok(())
 }
 
-/// Resolve CLI fragments into one validated scenario.
+/// Resolve CLI fragments and stacked config files into one validated scenario.
 pub fn build_run_scenario(spec: &RunSpec) -> Result<BenchmarkScenario, ScenarioError> {
-    let mut fields = Map::new();
-    if let Some(raw) = &spec.backend {
-        insert_registry::<BackendArgs>(&mut fields, "backend", "--backend", raw)?;
-    }
-    if let Some(raw) = &spec.tokenizer {
-        insert_registry::<TokenizerArgs>(&mut fields, "tokenizer", "--tokenizer", raw)?;
-    }
-    if let Some(raw) = &spec.profile {
-        let (k, mut v) = cli_field("profile", raw)?;
-        reject_removed_profile_fields(&v)?;
-        accept_kind::<ProfileArgs>("--profile", &v)?;
-        if let Some(obj) = v.as_object_mut() {
-            if let Some(streams) = obj.get("streams").cloned() {
-                if streams.is_number() {
-                    obj.insert("streams".into(), Value::Array(vec![streams]));
-                }
-            }
-        }
-        fields.insert(k, v);
-    }
-    if !spec.constraints.is_empty() {
-        insert_registry_list::<ConstraintArgs>(
-            &mut fields,
-            "constraints",
-            "--constraint",
-            &spec.constraints,
-        )?;
-    }
-    if !spec.data.is_empty() {
-        insert_registry_list::<DataArgs>(&mut fields, "data", "--data", &spec.data)?;
-    }
-    if let Some(raw) = &spec.data_column_mapper {
-        insert_registry::<DataColumnMapperArgs>(
-            &mut fields,
-            "data_column_mapper",
-            "--data-column-mapper",
-            raw,
-        )?;
-    }
-    if let Some(raw) = &spec.data_loader {
-        insert_registry::<DataLoaderArgs>(&mut fields, "data_loader", "--data-loader", raw)?;
-    }
-    if !spec.data_preprocessors.is_empty() {
-        let (k, v) = cli_field_list("data_preprocessors", &spec.data_preprocessors)?;
-        fields.insert(k, v);
-    }
-    if let Some(raw) = &spec.data_finalizer {
-        let (k, v) = cli_field("data_finalizer", raw)?;
-        fields.insert(k, v);
-    }
-    if let Some(raw) = &spec.metrics {
-        let (k, v) = cli_field("metrics", raw)?;
-        fields.insert(k, v);
-    }
-    if let Some(raw) = &spec.seed {
-        let (k, v) = cli_field("seed", raw)?;
-        fields.insert(k, v);
-    }
-    let mut labels = serde_json::Map::new();
-    for raw in &spec.labels {
-        let (key, value) = raw
-            .split_once('=')
-            .ok_or_else(|| ScenarioError::Parse(format!("--label expects key=value, got {raw}")))?;
-        labels.insert(key.to_string(), Value::String(value.to_string()));
-    }
-    if !spec.outputs.is_empty() {
-        insert_registry_list::<OutputArgs>(&mut fields, "outputs", "--output", &spec.outputs)?;
-    } else if spec.config.is_none() {
-        fields.insert(
-            "outputs".into(),
-            Value::Array(vec![
-                json!({"kind": "json", "path": "benchmarks.json"}),
-                json!({"kind": "csv", "path": "benchmarks.csv"}),
-            ]),
-        );
-    }
+    let mut fields = spec.spec_fields()?;
+    let has_config = spec.config.is_some();
 
-    let override_maps = parse_overrides(&spec.overrides)?;
-
-    if spec.config.is_none() {
+    if !has_config {
         if !fields.contains_key("backend") {
-            return Err(ScenarioError::Parse(
+            return Err(ScenarioError::Validation(
                 "--backend is required (or provide --config)".into(),
             ));
         }
         if !fields.contains_key("data") {
-            return Err(ScenarioError::Parse(
+            return Err(ScenarioError::Validation(
                 "--data is required (or provide --config)".into(),
             ));
         }
         if !fields.contains_key("profile") {
-            return Err(ScenarioError::Parse(
+            return Err(ScenarioError::Validation(
                 "--profile is required (or provide --config)".into(),
             ));
         }
         if !fields.contains_key("tokenizer") {
             fields.insert("tokenizer".into(), json!({"kind": "huggingface_auto"}));
         }
+        if spec.outputs.is_empty() {
+            fields.insert(
+                "outputs".into(),
+                Value::Array(vec![
+                    json!({"kind": "json", "path": "benchmarks.json"}),
+                    json!({"kind": "csv", "path": "benchmarks.csv"}),
+                ]),
+            );
+        }
     }
 
-    let mut scenario = BenchmarkScenario::merge_cli(spec.config.clone(), fields, override_maps)?;
-    if !labels.is_empty() {
-        scenario.metadata.labels = labels;
-    }
-    Ok(scenario)
+    let overrides = spec.override_maps()?;
+    let benchmarks = if overrides.is_empty() {
+        None
+    } else {
+        Some(overrides.iter().cloned().map(Value::Object).collect())
+    };
+    create_scenario(
+        ScenarioInput {
+            config: spec.config.clone(),
+            cli_fields: fields,
+            benchmarks,
+            labels: spec.labels_map()?,
+        },
+        overrides,
+    )
 }
 
 #[cfg(test)]

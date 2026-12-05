@@ -115,7 +115,7 @@ fn write_sample() -> std::path::PathBuf {
     let _ = std::fs::create_dir_all(&dir);
     let json_path = dir.join("benchmarks.json");
 
-    report.save_file(&json_path, Some("json")).unwrap();
+    report.save_file(&json_path, "json").unwrap();
     json_path
 }
 
@@ -147,7 +147,7 @@ fn check_roundtrip(json_path: &std::path::Path, yaml_path: &std::path::Path) {
     assert_eq!(loaded.benchmarks[0].type_, "generative_benchmark");
     assert_eq!(loaded.config.spec.seed, 42);
 
-    loaded.save_file(yaml_path, Some("yaml")).unwrap();
+    loaded.save_file(yaml_path, "yaml").unwrap();
     let loaded_yaml = GenerativeBenchmarksReport::load_file(yaml_path, Some("yaml")).unwrap();
     assert_eq!(loaded_yaml.benchmarks[0].config.run_id, "abc");
     assert_eq!(loaded_yaml.metadata.python_version, "rust");
@@ -240,7 +240,7 @@ fn json_yaml_roundtrip_preserves_users_profile() {
     let dir = std::env::temp_dir().join("guidellm_report_users_test");
     let _ = std::fs::create_dir_all(&dir);
     let json_path = dir.join("users.json");
-    report.save_file(&json_path, Some("json")).unwrap();
+    report.save_file(&json_path, "json").unwrap();
 
     let raw =
         serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&json_path).unwrap())
@@ -252,7 +252,7 @@ fn json_yaml_roundtrip_preserves_users_profile() {
 
     let loaded = GenerativeBenchmarksReport::load_file(&json_path, Some("json")).unwrap();
     let yaml_path = dir.join("users.yaml");
-    loaded.save_file(&yaml_path, Some("yaml")).unwrap();
+    loaded.save_file(&yaml_path, "yaml").unwrap();
     let from_yaml = GenerativeBenchmarksReport::load_file(&yaml_path, Some("yaml")).unwrap();
     let strategy = &from_yaml.benchmarks[0].config.strategy;
     assert_eq!(strategy["type_"], "users");
