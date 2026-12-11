@@ -75,8 +75,12 @@ cargo run --release --bin guidellm -- run \
 - `rampup_duration` staggers only the first turn of each new session; follow-up
   turns are not ramped.
 - Delay gates turns *within* a conversation. Single-turn data has no between-turn
-  gap, so users behaves like `concurrent`; trace data carries no `requeue_delay`,
-  so a users run over a trace also behaves like `concurrent`.
+  gap, so users behaves like `concurrent`. Multi-turn trace formats derive each
+  parent turn's `requeue_delay` from the recorded timestamps and durations by
+  default, so a users run over a multi-turn trace is paced by the trace's gaps;
+  disable derivation with `calculate_requeue_delay=false` in `--data`. The
+  `replay` profile ignores the derived delay and uses its own trace-timestamp
+  scheduling.
 - Request slots are shared among sessions; a branched conversation can occupy
   several request slots while holding one user slot.
 - Multiple counts use the same form as Python: `--profile kind=users` plus

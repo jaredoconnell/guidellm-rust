@@ -450,6 +450,45 @@ fn replay_profile_and_trace_data_parse() {
     }
 }
 
+/// Trace requeue-delay derivation defaults on and serializes only when off.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn trace_calculate_requeue_delay_defaults_true_and_serializes_only_when_false() {
+    let default: guidellm_config::DataArgs = serde_json::from_str(
+        r#"{"kind":"trace_synthetic","source":{"kind":"json_file","path":"traces.jsonl"}}"#,
+    )
+    .unwrap();
+    let guidellm_config::DataArgs::TraceSynthetic(trace) = default else {
+        panic!("expected trace_synthetic");
+    };
+    assert!(trace.calculate_requeue_delay);
+    let value = serde_json::to_value(&trace).unwrap();
+    assert!(value.get("calculate_requeue_delay").is_none());
+
+    let disabled: guidellm_config::DataArgs = serde_json::from_str(
+        r#"{"kind":"trace_synthetic","source":{"kind":"json_file","path":"traces.jsonl"},"calculate_requeue_delay":false}"#,
+    )
+    .unwrap();
+    let guidellm_config::DataArgs::TraceSynthetic(trace) = disabled else {
+        panic!("expected trace_synthetic");
+    };
+    assert!(!trace.calculate_requeue_delay);
+    let value = serde_json::to_value(&trace).unwrap();
+    assert_eq!(value["calculate_requeue_delay"], Value::Bool(false));
+
+    let (_, arg_string) = cli_field(
+        "data",
+        "kind=trace_synthetic,source.kind=json_file,source.path=traces.jsonl,calculate_requeue_delay=false",
+    )
+    .unwrap();
+    let parsed: guidellm_config::DataArgs = serde_json::from_value(arg_string).unwrap();
+    let guidellm_config::DataArgs::TraceSynthetic(trace) = parsed else {
+        panic!("expected trace_synthetic");
+    };
+    assert!(!trace.calculate_requeue_delay);
+}
+
 /// Top-level trace `load_kwargs` merge into a nested Hugging Face `source`.
 ///
 /// ## WRITTEN BY AI ##

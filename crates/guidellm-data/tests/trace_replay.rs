@@ -375,3 +375,141 @@ async fn weka_roots_at_zero_stay_at_zero() {
     );
     assert!((c2.settings.think_time.unwrap() - 1.0).abs() < 1e-9);
 }
+
+fn node_delay(graph: &ConversationGraph, node_id: &str) -> Option<f64> {
+    graph
+        .nodes
+        .get(node_id)
+        .and_then(|node| node.settings.requeue_delay)
+}
+
+/// Multi-turn WEKA gaps become parent requeue delays by default.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn weka_trace_derives_requeue_delay_from_timestamps() {
+    let path = write_jsonl(
+        "weka-derived.jsonl",
+        "{\"id\":\"conv0\",\"requests\":[{\"t\":0.0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":1.0},{\"t\":5.0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":2.0},{\"t\":15.0,\"in\":2,\"out\":1,\"hash_ids\":[1]}]}\n",
+    );
+    let raw = format!(
+        r#"{{"kind":"weka","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
+
+    assert_eq!(graphs.len(), 1);
+    assert_eq!(node_delay(&graphs[0], "main_0"), Some(4.0));
+    assert_eq!(node_delay(&graphs[0], "main_1"), Some(8.0));
+    assert_eq!(node_delay(&graphs[0], "main_2"), None);
+}
+
+/// Derived delays use the scaled timeline.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn weka_trace_derived_delay_uses_scaled_timeline() {
+    let path = write_jsonl(
+        "weka-derived-scaled.jsonl",
+        "{\"id\":\"conv0\",\"requests\":[{\"t\":0.0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":1.0},{\"t\":5.0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":1.0}]}\n",
+    );
+    let raw = format!(
+        r#"{{"kind":"weka","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2,"time_scale":2.0}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
+
+    // parent runs 0..2 after scaling, child starts at 10.
+    assert_eq!(node_delay(&graphs[0], "main_0"), Some(8.0));
+    assert_eq!(node_delay(&graphs[0], "main_1"), None);
+}
+
+/// Disabling the option leaves trace turns with no derived delay.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn weka_trace_calculate_requeue_delay_false_disables_derivation() {
+    let path = write_jsonl(
+        "weka-derived-off.jsonl",
+        "{\"id\":\"conv0\",\"requests\":[{\"t\":0.0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":1.0},{\"t\":5.0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":1.0}]}\n",
+    );
+    let raw = format!(
+        r#"{{"kind":"weka","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2,"calculate_requeue_delay":false}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
+
+    assert!(graphs[0]
+        .nodes
+        .values()
+        .all(|node| node.settings.requeue_delay.is_none()));
+}
+
+/// Span gaps become parent requeue delays by default.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn otel_trace_derives_requeue_delay_from_span_times() {
+    let path = write_jsonl(
+        "otel-derived.jsonl",
+        r#"[{"trace_id":"t0","attributes":{"gen_ai.operation.name":"chat","gen_ai.usage.input_tokens":3,"gen_ai.usage.output_tokens":1},"start_time":0.0,"end_time":1.0},{"trace_id":"t0","attributes":{"gen_ai.operation.name":"chat","gen_ai.usage.input_tokens":3,"gen_ai.usage.output_tokens":1},"start_time":5.0,"end_time":6.0}]"#,
+    );
+    let raw = format!(
+        r#"{{"kind":"otel","source":{{"kind":"json_file","path":"{}"}}}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
+
+    assert_eq!(graphs.len(), 1);
+    assert_eq!(node_delay(&graphs[0], "otel_0_0"), Some(4.0));
+    assert_eq!(node_delay(&graphs[0], "otel_0_1"), None);
+}
+
+/// Each copy derives the same delay from its placed timeline.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn trace_copies_derive_requeue_delay_per_copy() {
+    let path = write_jsonl(
+        "weka-derived-copies.jsonl",
+        "{\"id\":\"conv0\",\"requests\":[{\"t\":0.0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":1.0},{\"t\":5.0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":1.0}]}\n",
+    );
+    let raw = format!(
+        r#"{{"kind":"weka","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2,"copies":2}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
+
+    assert_eq!(graphs.len(), 2);
+    assert_eq!(node_delay(&graphs[0], "main_0"), Some(4.0));
+    assert_eq!(node_delay(&graphs[1], "main_0"), Some(4.0));
+}
+
+/// Independent single-turn rows have no parent to gate.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn single_turn_trace_has_no_derived_delay() {
+    let path = write_jsonl(
+        "single-turn.jsonl",
+        "{\"timestamp\":0.0,\"input_length\":2,\"output_length\":1,\"duration\":1.0}\n\
+{\"timestamp\":5.0,\"input_length\":2,\"output_length\":1,\"duration\":1.0}\n",
+    );
+    let raw = format!(
+        r#"{{"kind":"trace_synthetic","source":{{"kind":"json_file","path":"{}"}}}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 1).await;
+
+    assert!(!graphs.is_empty());
+    assert!(graphs.iter().all(|graph| graph
+        .nodes
+        .values()
+        .all(|node| node.settings.requeue_delay.is_none())));
+}

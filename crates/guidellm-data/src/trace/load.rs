@@ -14,7 +14,8 @@ use tracing::{info, warn};
 use crate::load_progress::{report_load_status, LoadStatus};
 use crate::trace::formats::{self, BuiltGraph};
 use crate::trace::session::{
-    graph_max_timestamp, graph_min_timestamp, shift_graph_timestamps, SessionTiming,
+    calculate_requeue_delays, graph_max_timestamp, graph_min_timestamp, shift_graph_timestamps,
+    SessionTiming,
 };
 use crate::DataError;
 
@@ -172,8 +173,9 @@ async fn load_trace_source_rows(
 }
 
 /// Emit a warning once per trace load if the configured duration column is
-/// absent, since `schedule_turn=idle_gap` would then treat every request as
-/// instantaneous rather than erroring (duration is optional, not required).
+/// absent, since `schedule_turn=idle_gap` and derived requeue delays would then
+/// treat every request as instantaneous rather than erroring (duration is
+/// optional, not required).
 fn warn_missing_duration(rows: &[Map<String, Value>], column: &str) {
     let present = rows.iter().any(|row| {
         row.contains_key(column)
@@ -188,7 +190,7 @@ fn warn_missing_duration(rows: &[Map<String, Value>], column: &str) {
     if !present {
         warn!(
             column,
-            "trace duration column is missing; schedule_turn=idle_gap will treat each request as instantaneous"
+            "trace duration column is missing; schedule_turn=idle_gap and derived requeue delays will treat each request as instantaneous"
         );
     }
 }
@@ -225,7 +227,8 @@ impl ReplayApplier {
         seed.wrapping_add(self.copy_index as u64 * 1_000_003)
     }
 
-    /// Apply wait, pack, and scale to one conversation's timestamps.
+    /// Apply wait, pack, scale, and derived requeue delays to one
+    /// conversation's timestamps.
     pub(crate) fn time_data(&mut self, data: &mut guidellm_schemas::ConversationGraphData) {
         if data.turns.is_empty() {
             return;
@@ -240,6 +243,9 @@ impl ReplayApplier {
         }
         self.packer.apply_pack(data);
         self.scaler.apply_scale(data);
+        if self.cfg.calculate_requeue_delay {
+            calculate_requeue_delays(data);
+        }
     }
 
     /// Apply wait, pack, scale, and finalize one built graph.
@@ -273,7 +279,8 @@ impl ReplayApplier {
 
 /// Run `build` once per configured copy, applying per-copy wait caps and
 /// session packing, then placing each copy's timestamps after the previous
-/// one (offset by `copy_offset` of its span) before finalizing into graphs.
+/// one (offset by `copy_offset` of its span), scaling, deriving between-turn
+/// delays, and finalizing into graphs.
 fn replay<F>(
     cfg: &TraceDataArgs,
     seed: u64,
@@ -319,6 +326,9 @@ where
             }
             packer.apply_pack(&mut item.data);
             scaler.apply_scale(&mut item.data);
+            if cfg.calculate_requeue_delay {
+                calculate_requeue_delays(&mut item.data);
+            }
             graphs.push(finalize(item)?);
         }
         if copy_min.is_finite() {

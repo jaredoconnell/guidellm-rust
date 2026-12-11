@@ -117,3 +117,92 @@ async fn users_constraint_all_skips_second_strategy() {
     assert_eq!(report.benchmarks[0].requests.successful.len(), 2);
     assert!(report.benchmarks[0].requests.errored.is_empty());
 }
+
+/// Configured warning rules run against the compiled metrics after a strategy.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warning_rules_run_against_compiled_metrics() {
+    let metrics = r#"{"kind":"generative","warnings":[{"code":"always","metric":{"name":"request_totals.total"},"target":0,"note":"fired"}]}"#;
+    let scenario = build_run_scenario(&RunSpec {
+        backend: Some(
+            "kind=openai_http,target=http://127.0.0.1:9,validate_backend=false,model=m".into(),
+        ),
+        profile: Some("kind=synchronous".into()),
+        data: vec!["kind=synthetic_text,prompt_tokens=4,output_tokens=2".into()],
+        constraints: vec!["kind=max_requests,count=2".into()],
+        outputs: vec!["kind=console".into()],
+        metrics: Some(metrics.into()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let report = benchmark_with_deps(
+        scenario,
+        BenchmarkDeps {
+            backend: Arc::new(ScriptedBackend::default()),
+            tokenizer: Arc::new(WordTokenizer),
+            install_ctrl_c: false,
+            console: guidellm_benchmark::ConsoleOptions::default(),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let benchmark = &report.benchmarks[0];
+    assert_eq!(benchmark.warnings.len(), 1, "{:?}", benchmark.warnings);
+    assert_eq!(benchmark.warnings[0].code, "always");
+    assert_eq!(benchmark.warnings[0].note, "fired");
+    assert_eq!(
+        benchmark.warnings[0].message,
+        "request totals.total was 2 (target 0)."
+    );
+    assert_eq!(benchmark.scheduler_metrics.strategy_type, "synchronous");
+}
+
+/// dataset_incomplete is false when a finite sample cap is consumed and true
+/// when a constraint stops before the iterator ends.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dataset_incomplete_tracks_natural_exhaustion() {
+    async fn run(
+        scenario: guidellm_config::BenchmarkScenario,
+    ) -> guidellm_report::GenerativeBenchmarksReport {
+        benchmark_with_deps(
+            scenario,
+            BenchmarkDeps {
+                backend: Arc::new(ScriptedBackend::default()),
+                tokenizer: Arc::new(WordTokenizer),
+                install_ctrl_c: false,
+                console: guidellm_benchmark::ConsoleOptions::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    let base = |data_loader: Option<&str>| RunSpec {
+        backend: Some(
+            "kind=openai_http,target=http://127.0.0.1:9,validate_backend=false,model=m".into(),
+        ),
+        profile: Some("kind=synchronous".into()),
+        data: vec!["kind=synthetic_text,prompt_tokens=4,output_tokens=2".into()],
+        constraints: vec!["kind=max_requests,count=2".into()],
+        data_loader: data_loader.map(str::to_string),
+        outputs: vec!["kind=console".into()],
+        ..Default::default()
+    };
+
+    let complete = run(build_run_scenario(&base(Some("kind=pytorch,samples=2"))).unwrap()).await;
+    assert!(!complete.benchmarks[0].scheduler_metrics.dataset_incomplete);
+
+    let incomplete = run(build_run_scenario(&base(None)).unwrap()).await;
+    assert!(
+        incomplete.benchmarks[0]
+            .scheduler_metrics
+            .dataset_incomplete
+    );
+}

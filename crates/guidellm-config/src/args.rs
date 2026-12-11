@@ -6,7 +6,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use guidellm_schemas::{GenerationRequestArguments, GoodputSlo, TransientPhaseConfig};
+use guidellm_schemas::{
+    default_warning_rules, GenerationRequestArguments, GoodputSlo, TransientPhaseConfig,
+    WarningRuleArgs,
+};
 
 /// A registry value that stays typed when this port knows the `kind`, and keeps
 /// the original JSON when it does not, so a Python report can still be re-exported.
@@ -302,6 +305,9 @@ fn default_tool_call_missing() -> String {
 }
 fn is_false(value: &bool) -> bool {
     !*value
+}
+fn is_true(value: &bool) -> bool {
+    *value
 }
 fn is_default_tool_call_missing(value: &str) -> bool {
     value == "error_stop"
@@ -1476,6 +1482,10 @@ pub struct TraceDataArgs {
     pub min_concurrent_sessions: Option<u64>,
     #[serde(default = "default_time_scale")]
     pub time_scale: f64,
+    /// Calculate each parent turn's `requeue_delay` from recorded trace gaps.
+    /// Think-time profiles use it; the replay profile ignores it.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub calculate_requeue_delay: bool,
     #[serde(default = "default_copies")]
     pub copies: u32,
     #[serde(default = "default_copy_offset")]
@@ -1973,6 +1983,9 @@ pub struct GenerativeMetricsArgs {
         skip_serializing_if = "is_default_confidence"
     )]
     pub confidence: Option<f64>,
+    /// Post-benchmark warning rules. Omit to use the built-in rules.
+    #[serde(default = "default_warning_rules")]
+    pub warnings: Vec<WarningRuleArgs>,
 }
 
 fn is_default_confidence(value: &Option<f64>) -> bool {
@@ -1995,6 +2008,7 @@ impl Default for GenerativeMetricsArgs {
             prefer_response_metrics: true,
             slo: None,
             confidence: Some(0.95),
+            warnings: default_warning_rules(),
         }
     }
 }

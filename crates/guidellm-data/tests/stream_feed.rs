@@ -218,6 +218,67 @@ async fn streamed_weka_matches_batch_prompts() {
     let _ = std::fs::remove_file(path);
 }
 
+/// Streamed WEKA JSONL derives the same requeue delays as the batch loader.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn streamed_weka_matches_batch_requeue_delays() {
+    let path = std::env::temp_dir().join(format!(
+        "guidellm-weka-stream-delay-{}.jsonl",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        "{\"id\":\"c1\",\"requests\":[{\"t\":1,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":0.5},{\"t\":2,\"in\":4,\"out\":1,\"hash_ids\":[1,2],\"api_time\":0.5}]}\n\
+{\"id\":\"c2\",\"requests\":[{\"t\":3,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":0.5},{\"t\":7,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":0.5}]}\n",
+    )
+    .unwrap();
+    let raw = format!(
+        r#"{{"kind":"weka","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let mut status = None;
+    let batch = guidellm_data::load_trace_graphs(&data, &WordTokenizer, 3, &mut status)
+        .await
+        .unwrap();
+    let opened = open_graph_source(
+        std::slice::from_ref(&data),
+        None,
+        None,
+        Arc::new(WordTokenizer),
+        3,
+        false,
+        &mut status,
+    )
+    .await
+    .unwrap();
+    let mut feed = GraphFeed::spawn(-1, 4096, opened.cycle, opened.source, opened.in_progress);
+    feed.wait_ready().unwrap();
+    let mut cursor = feed.cursor();
+    let mut streamed = Vec::new();
+    while let Some(graph) = cursor.next_graph() {
+        streamed.push(graph);
+    }
+    drop(cursor);
+    feed.join();
+    let delays = |graphs: &[ConversationGraph]| {
+        let mut values = graphs
+            .iter()
+            .flat_map(|graph| {
+                graph
+                    .nodes
+                    .values()
+                    .map(|node| (node.node_id.clone(), node.settings.requeue_delay))
+            })
+            .collect::<Vec<_>>();
+        values.sort_by(|a, b| a.0.cmp(&b.0));
+        values
+    };
+    assert_eq!(delays(&streamed), delays(&batch));
+    let _ = std::fs::remove_file(path);
+}
+
 fn n_turns(id: &str, n: usize) -> ConversationGraph {
     let turns = (0..n)
         .map(|i| {

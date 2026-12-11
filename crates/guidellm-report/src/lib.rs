@@ -6,7 +6,11 @@ mod html;
 use std::path::{Path, PathBuf};
 
 use guidellm_config::BenchmarkScenario;
-use guidellm_schemas::BenchmarkRequests;
+use guidellm_schemas::{
+    default_warning_rules, BenchmarkRequests, BenchmarkWarning, WarningOperator, WarningRuleArgs,
+    WarningUnit,
+};
+use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -83,13 +87,40 @@ pub struct GenerativeBenchmark {
     pub warmup_duration: f64,
     #[serde(default)]
     pub cooldown_duration: f64,
-    /// Post-run warnings. Empty when nothing was flagged.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    /// Post-run warnings. Always present to match Python's report.
+    #[serde(default, deserialize_with = "deserialize_warnings")]
+    pub warnings: Vec<BenchmarkWarning>,
 }
 
 fn generative_benchmark_type() -> String {
     "generative_benchmark".into()
+}
+
+/// Load structured warnings, upgrading legacy string entries from old Rust files.
+fn deserialize_warnings<'de, D>(deserializer: D) -> Result<Vec<BenchmarkWarning>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let entries = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    let Some(entries) = entries else {
+        return Ok(Vec::new());
+    };
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            serde_json::Value::String(message) => Ok(BenchmarkWarning {
+                code: "legacy".into(),
+                message,
+                observed: 0.0,
+                operator: WarningOperator::Gt,
+                target: 0.0,
+                unit: WarningUnit::Seconds,
+                sample_count: 0,
+                note: String::new(),
+            }),
+            other => serde_json::from_value(other).map_err(de::Error::custom),
+        })
+        .collect()
 }
 
 /// Per-benchmark execution snapshot. `strategy.type_` is the scheduler discriminator.
@@ -122,6 +153,9 @@ pub struct BenchmarkConfig {
     pub backend: serde_json::Value,
     #[serde(default)]
     pub environment: serde_json::Value,
+    /// Post-benchmark warning rules in effect for this run.
+    #[serde(default = "default_warning_rules")]
+    pub warnings: Vec<WarningRuleArgs>,
 }
 
 fn default_true() -> bool {
@@ -185,6 +219,15 @@ pub struct SchedulerMetrics {
     pub end_time: f64,
     pub requests_made: guidellm_schemas::TurnTotals,
     pub generation_delay: guidellm_schemas::PyDistribution,
+    /// How late the benchmark runtime's timer woke, in seconds.
+    #[serde(default = "empty_distribution", alias = "worker_loop_lag")]
+    pub runtime_scheduling_lag: guidellm_schemas::PyDistribution,
+    /// Per-worker busy fraction sampled during the run.
+    #[serde(default = "empty_distribution")]
+    pub runtime_worker_busy_ratio: guidellm_schemas::PyDistribution,
+    /// Global runtime queue depth sampled during the run.
+    #[serde(default = "empty_distribution")]
+    pub runtime_global_queue_depth: guidellm_schemas::PyDistribution,
     #[serde(default = "default_neg_f")]
     pub queued_time_avg: f64,
     #[serde(default = "default_neg_f")]
@@ -205,6 +248,16 @@ pub struct SchedulerMetrics {
     pub finalized_delay_avg: f64,
     #[serde(default = "default_neg_f")]
     pub processed_delay_avg: f64,
+    /// True when queuing stopped before the data iterator was exhausted.
+    #[serde(default)]
+    pub dataset_incomplete: bool,
+    /// Strategy type identifier, such as `trace` or `concurrent`.
+    #[serde(default)]
+    pub strategy_type: String,
+}
+
+fn empty_distribution() -> guidellm_schemas::PyDistribution {
+    guidellm_schemas::PyDistribution::from_samples(&[], None)
 }
 
 fn default_neg_f() -> f64 {
@@ -222,6 +275,9 @@ impl Default for SchedulerMetrics {
             end_time: 0.0,
             requests_made: guidellm_schemas::TurnTotals::default(),
             generation_delay: guidellm_schemas::PyDistribution::from_samples(&[], None),
+            runtime_scheduling_lag: empty_distribution(),
+            runtime_worker_busy_ratio: empty_distribution(),
+            runtime_global_queue_depth: empty_distribution(),
             queued_time_avg: -1.0,
             resolve_start_delay_avg: -1.0,
             resolve_targeted_start_delay_avg: -1.0,
@@ -232,6 +288,8 @@ impl Default for SchedulerMetrics {
             resolve_time_avg: -1.0,
             finalized_delay_avg: -1.0,
             processed_delay_avg: -1.0,
+            dataset_incomplete: false,
+            strategy_type: String::new(),
         }
     }
 }
@@ -754,6 +812,13 @@ fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, Re
                 }
             }
         }
+        add(
+            &mut cols,
+            "Warnings",
+            "Warnings",
+            "",
+            csv_warnings(bench.get("warnings")),
+        );
         if headers.is_empty() {
             headers = cols.iter().map(|(h, _)| h.clone()).collect();
         }
@@ -794,6 +859,31 @@ fn json_string(value: Option<&serde_json::Value>) -> String {
     }
 }
 
+/// One CSV cell for a benchmark's warnings: a JSON list of records.
+fn csv_warnings(value: Option<&serde_json::Value>) -> String {
+    let entries = value
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let records: Vec<serde_json::Value> = entries
+        .into_iter()
+        .map(|entry| match entry {
+            serde_json::Value::String(message) => serde_json::json!({
+                "code": "legacy",
+                "message": message,
+                "observed": 0.0,
+                "operator": "gt",
+                "target": 0.0,
+                "unit": "seconds",
+                "sample_count": 0,
+                "note": "",
+            }),
+            other => other,
+        })
+        .collect();
+    serde_json::Value::Array(records).to_string()
+}
+
 /// Full strategy label (`concurrent@8`, `users@8`, `constant@2.00`) from a
 /// strategy JSON object, matching Python `str(strategy)`. Shared by the
 /// console tables and the CSV export.
@@ -815,8 +905,8 @@ pub(crate) fn strategy_label_from_strategy(strategy: &serde_json::Value) -> Stri
         },
         "constant" => format!("constant@{:.2}", rate.unwrap_or(0.0)),
         "poisson" => format!("poisson@{:.2}", rate.unwrap_or(0.0)),
-        "replay" => format!(
-            "replay@{:.2}",
+        "replay" | "trace" => format!(
+            "trace@{:.2}",
             strategy
                 .get("time_scale")
                 .and_then(serde_json::Value::as_f64)
@@ -1047,5 +1137,55 @@ mod csv_tests {
             "3.0"
         );
         assert_eq!(cell("SLO Attainment", "ttft_ms", "Attainment"), "0.75");
+    }
+
+    /// The Warnings column is a JSON list, empty when no warning fired.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn csv_warnings_column_is_a_json_list() {
+        let report = json!({
+            "benchmarks": [
+                {
+                    "config": {
+                        "run_id": "r1",
+                        "run_index": 0,
+                        "id_": "b1",
+                        "strategy": {"type_": "concurrent", "streams": 1}
+                    },
+                    "warnings": [{
+                        "code": "slow",
+                        "message": "msg",
+                        "observed": 1.0,
+                        "operator": "gt",
+                        "target": 0.5,
+                        "unit": "seconds",
+                        "sample_count": 1,
+                        "note": ""
+                    }]
+                },
+                {
+                    "config": {
+                        "run_id": "r2",
+                        "run_index": 1,
+                        "id_": "b2",
+                        "strategy": {"type_": "concurrent", "streams": 1}
+                    }
+                }
+            ]
+        });
+        let dir = std::env::temp_dir().join("guidellm_report_csv_warnings_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("warnings.csv");
+        write_csv_file(&report, Path::new(path.to_str().unwrap())).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0].split(',').next_back(), Some("Warnings"), "{text}");
+        assert_eq!(lines[1].split(',').next_back(), Some("Warnings"), "{text}");
+        assert!(text.contains("\"\"code\"\":\"\"slow\"\""), "{text}");
+        assert!(text.contains("\"\"operator\"\":\"\"gt\"\""), "{text}");
+        assert!(text.contains("\"\"target\"\":0.5"), "{text}");
+        assert!(!text.contains("threshold"), "{text}");
+        assert_eq!(lines[4].split(',').next_back(), Some("[]"), "{text}");
     }
 }

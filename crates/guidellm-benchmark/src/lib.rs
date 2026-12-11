@@ -6,7 +6,9 @@ mod prefetch;
 mod profiles;
 mod progress;
 mod trace_warnings;
+mod warnings;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,7 @@ use crate::progress::{consume_with_progress, LiveTick};
 use crate::trace_warnings::trace_replay_warnings;
 
 pub use crate::live::{AboveBarsWriter, LiveConsole as InteractiveConsole};
+pub use crate::warnings::BenchmarkWarningAnalyzer;
 
 impl LoadStatus for LiveConsole {
     fn set_message(&mut self, message: &str) {
@@ -425,10 +428,26 @@ pub async fn benchmark_with_deps(
 
         // Tokenizer encode loops and feed condvar waits are blocking;
         // block_in_place keeps the multi-threaded runtime responsive.
+        let dataset_exhausted = Arc::new(AtomicBool::new(false));
+        let exhaustion_flag = Arc::clone(&dataset_exhausted);
+        let mut graphs_taken: usize = 0;
         let next_graph = {
             move || {
-                tokio::task::block_in_place(|| {
-                    finite.as_mut().and_then(|sequence| sequence.next_graph())
+                tokio::task::block_in_place(|| match finite.as_mut() {
+                    Some(sequence) => {
+                        let graph = sequence.next_graph();
+                        match &graph {
+                            Some(_) => {
+                                graphs_taken += 1;
+                                if sample_cap.is_some_and(|cap| graphs_taken >= cap) {
+                                    exhaustion_flag.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            None => exhaustion_flag.store(true, Ordering::SeqCst),
+                        }
+                        graph
+                    }
+                    None => None,
                 })
             }
         };
@@ -499,22 +518,46 @@ pub async fn benchmark_with_deps(
                 schedule,
             });
         let end_time = strategy_metrics.end_time.unwrap_or(window.request_end);
-        let warnings = match strategy.arrival {
-            ArrivalPlan::Scheduled { time_scale, .. }
-                if scenario.spec.data.len() == 1 && data.is_trace() =>
-            {
+        let scheduler_metrics = guidellm_report::SchedulerMetrics {
+            start_time: window.request_start,
+            request_start_time: window.request_start,
+            measure_start_time: window.measure_start,
+            measure_end_time: window.measure_end,
+            request_end_time: window.request_end,
+            end_time,
+            requests_made: metrics.request_totals.clone(),
+            generation_delay,
+            runtime_scheduling_lag: guidellm_schemas::PyDistribution::from_samples(
+                &scheduler.runtime_scheduling_lags(),
+                scenario.spec.metrics.confidence,
+            ),
+            runtime_worker_busy_ratio: guidellm_schemas::PyDistribution::from_samples(
+                &scheduler.runtime_worker_busy_ratios(),
+                scenario.spec.metrics.confidence,
+            ),
+            runtime_global_queue_depth: guidellm_schemas::PyDistribution::from_samples(
+                &scheduler.runtime_global_queue_depths(),
+                scenario.spec.metrics.confidence,
+            ),
+            dataset_incomplete: !dataset_exhausted.load(Ordering::SeqCst),
+            strategy_type: report_strategy_type(&strategy.kind),
+            ..guidellm_report::SchedulerMetrics::default()
+        };
+        let mut warnings = BenchmarkWarningAnalyzer::new(scenario.spec.metrics.warnings.clone())
+            .analyze(&scheduler_metrics, &python_metrics);
+        if let ArrivalPlan::Scheduled { time_scale, .. } = strategy.arrival {
+            if scenario.spec.data.len() == 1 && data.is_trace() {
                 let (queue_start, end_queuing) = scheduler.queuing_window();
-                trace_replay_warnings(
+                warnings.extend(trace_replay_warnings(
                     time_scale,
                     queue_start,
                     end_queuing,
                     &replay_offsets,
                     &trace_warnings::replay_root_queues(&requests),
                     scenario.spec.data_samples(),
-                )
+                ));
             }
-            _ => Vec::new(),
-        };
+        }
         report.benchmarks.push(GenerativeBenchmark {
             type_: "generative_benchmark".into(),
             config: guidellm_report::BenchmarkConfig {
@@ -539,6 +582,7 @@ pub async fn benchmark_with_deps(
                 backend: serde_json::to_value(&scenario.spec.backend)
                     .unwrap_or(serde_json::Value::Null),
                 environment: serde_json::json!({"kind": "rust"}),
+                warnings: scenario.spec.metrics.warnings.clone(),
             },
             scheduler_state: guidellm_report::SchedulerState {
                 start_time: strategy_metrics.start_time.unwrap_or(window.request_start),
@@ -550,17 +594,7 @@ pub async fn benchmark_with_deps(
                 processed_requests: metrics.request_totals.total,
                 ..guidellm_report::SchedulerState::default()
             },
-            scheduler_metrics: guidellm_report::SchedulerMetrics {
-                start_time: window.request_start,
-                request_start_time: window.request_start,
-                measure_start_time: window.measure_start,
-                measure_end_time: window.measure_end,
-                request_end_time: window.request_end,
-                end_time,
-                requests_made: metrics.request_totals.clone(),
-                generation_delay,
-                ..guidellm_report::SchedulerMetrics::default()
-            },
+            scheduler_metrics,
             metrics: python_metrics,
             requests,
             start_time: window.measure_start,
@@ -717,6 +751,15 @@ fn finite_targets(
         }
     }
     (max_requests, max_seconds)
+}
+
+/// Report-facing strategy type. Upstream calls the replay strategy `trace`.
+fn report_strategy_type(kind: &str) -> String {
+    if kind == "replay" {
+        "trace".into()
+    } else {
+        kind.into()
+    }
 }
 
 /// Scheduler strategy object. The discriminator is `type_`, not `kind`.

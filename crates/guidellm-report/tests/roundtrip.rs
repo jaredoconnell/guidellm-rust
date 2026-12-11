@@ -98,6 +98,7 @@ fn write_sample() -> std::path::PathBuf {
             requests: serde_json::json!({"data": []}),
             backend: serde_json::json!({"kind": "openai_http"}),
             environment: serde_json::json!({}),
+            warnings: Vec::new(),
         },
         scheduler_state: Default::default(),
         scheduler_metrics: Default::default(),
@@ -224,6 +225,7 @@ fn json_yaml_roundtrip_preserves_users_profile() {
             requests: serde_json::json!({"data": []}),
             backend: serde_json::json!({"kind": "openai_http"}),
             environment: serde_json::json!({}),
+            warnings: Vec::new(),
         },
         scheduler_state: Default::default(),
         scheduler_metrics: Default::default(),
@@ -259,4 +261,62 @@ fn json_yaml_roundtrip_preserves_users_profile() {
     assert_eq!(strategy["users"], 8);
     assert_eq!(strategy["rampup_duration"], 10.0);
     assert!(strategy.get("think_time").is_none());
+}
+
+/// Structured warnings survive JSON/YAML, and legacy strings load as records.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn warnings_round_trip_and_legacy_strings_load() {
+    let json_path = write_sample();
+    let dir = json_path
+        .parent()
+        .expect("sample report directory")
+        .to_path_buf();
+    let text = std::fs::read_to_string(&json_path).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    value["benchmarks"][0]["warnings"] = serde_json::json!([{
+        "code": "slow",
+        "message": "mean generation delay was 1.000s",
+        "observed": 1.0,
+        "operator": "gt",
+        "target": 0.5,
+        "unit": "seconds",
+        "sample_count": 1,
+        "note": "note"
+    }]);
+    let structured_path = dir.join("warnings_structured.json");
+    std::fs::write(
+        &structured_path,
+        serde_json::to_string_pretty(&value).unwrap(),
+    )
+    .unwrap();
+
+    let loaded = GenerativeBenchmarksReport::load_file(&structured_path, Some("json")).unwrap();
+    assert_eq!(loaded.benchmarks[0].warnings.len(), 1);
+    assert_eq!(loaded.benchmarks[0].warnings[0].code, "slow");
+    assert_eq!(
+        loaded.benchmarks[0].warnings[0].operator,
+        guidellm_schemas::WarningOperator::Gt
+    );
+    assert_eq!(loaded.benchmarks[0].warnings[0].target, 0.5);
+    let structured = std::fs::read_to_string(&structured_path).unwrap();
+    assert!(structured.contains("\"operator\""));
+    assert!(structured.contains("\"target\""));
+    assert!(!structured.contains("\"threshold\""));
+
+    let yaml_path = dir.join("warnings_structured.yaml");
+    loaded.save_file(&yaml_path, "yaml").unwrap();
+    let reloaded = GenerativeBenchmarksReport::load_file(&yaml_path, Some("yaml")).unwrap();
+    assert_eq!(
+        reloaded.benchmarks[0].warnings[0].message,
+        "mean generation delay was 1.000s"
+    );
+
+    value["benchmarks"][0]["warnings"] = serde_json::json!(["old message"]);
+    let legacy_path = dir.join("warnings_legacy.json");
+    std::fs::write(&legacy_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    let legacy = GenerativeBenchmarksReport::load_file(&legacy_path, Some("json")).unwrap();
+    assert_eq!(legacy.benchmarks[0].warnings[0].code, "legacy");
+    assert_eq!(legacy.benchmarks[0].warnings[0].message, "old message");
 }

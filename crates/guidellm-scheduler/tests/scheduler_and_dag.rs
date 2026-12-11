@@ -181,6 +181,20 @@ fn delay_turn_index_and_abort() {
     assert!(state.next_node_ready_at().is_none());
 }
 
+/// Disabling requeue gating makes children immediately ready.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn dag_with_requeue_delay_disabled_ignores_parent_delay() {
+    let mut state = DAGExecutionState::with_requeue_delay(chain(), false);
+    state.claim_node("a").unwrap();
+    state.mark_completed("a", GenerationRequest::new("a", 1, Some(1)), None);
+    let (child, ready_at) = state.next_node_ready_at().unwrap();
+    assert_eq!(child, "b");
+    assert!(ready_at <= unix_now() + 0.001, "ready_at={ready_at}");
+    state.claim_node("b").unwrap();
+}
+
 fn linear_chain(ids: &[&str], settings: &[RequestSettings]) -> ConversationGraph {
     let mut nodes = IndexMap::new();
     let mut edges = Vec::new();
@@ -325,6 +339,52 @@ async fn replay_waits_for_trace_time() {
     assert!(to_later >= 0.2, "to_later={to_later}");
     let to_again = again_at.saturating_duration_since(early_at).as_secs_f64();
     assert!(to_again < 0.2, "to_again={to_again}");
+}
+
+/// Replay computes its own timing, so a dataset requeue delay does not gate it.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn replay_profile_ignores_dataset_requeue_delay() {
+    let backend = Arc::new(ScriptedBackend::default());
+    let strategy = StrategyConfig {
+        kind: "replay".into(),
+        streams: 1,
+        strategy_index: 0,
+        warmup: Default::default(),
+        cooldown: Default::default(),
+        session_limit: None,
+        ramp_scope: RampScope::Requests,
+        arrival: ArrivalPlan::Scheduled {
+            time_scale: 1.0,
+            schedule_turn: ScheduleTurn::Timestamp,
+        },
+    };
+    let scheduler = Scheduler::new(backend, &[], &strategy, CancellationToken::new());
+    let mut parent = settings_at(0.0, None);
+    parent.requeue_delay = Some(0.3);
+    let child = settings_at(0.0, None);
+    let graph = linear_chain(&["a", "b"], &[parent, child]);
+    let (tx, mut rx) = mpsc::unbounded_channel::<RequestResult>();
+    let collect = tokio::spawn(async move {
+        let mut marks = Vec::new();
+        while rx.recv().await.is_some() {
+            marks.push(Instant::now());
+        }
+        marks
+    });
+    let mut pending = vec![graph].into_iter();
+    let reason = tokio::time::timeout(
+        Duration::from_secs(2),
+        scheduler.run(move || pending.next(), tx),
+    )
+    .await
+    .expect("replay must not wait out a 0.3s dataset delay");
+    assert_eq!(reason, StrategyStopReason::Completed);
+    let marks = collect.await.unwrap();
+    assert_eq!(marks.len(), 2);
+    let gap = marks[1].duration_since(marks[0]).as_secs_f64();
+    assert!(gap < 0.2, "gap={gap}");
 }
 
 fn users_profile(users: Vec<u64>) -> ProfileArgs {
@@ -749,4 +809,58 @@ fn graph_start_targets_only_the_ramp_root() {
     assert_eq!(start.node_target(false), 100.0);
     assert_eq!(GraphStart::Uniform(50.0).node_target(true), 50.0);
     assert_eq!(GraphStart::Uniform(50.0).node_target(false), 50.0);
+}
+
+/// Runtime health samples are collected while a strategy runs.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_metrics_are_collected() {
+    let backend = Arc::new(ScriptedBackend::default());
+    let constraints = vec![ConstraintArgs::MaxRequests {
+        count: Some(ConstraintValue::Scalar(6)),
+        stopping_scope: StoppingScope::Current,
+    }];
+    let strategy = StrategyConfig {
+        kind: "synchronous".into(),
+        streams: 1,
+        strategy_index: 0,
+        warmup: Default::default(),
+        cooldown: Default::default(),
+        session_limit: None,
+        ramp_scope: RampScope::Requests,
+        arrival: ArrivalPlan::ClosedLoop {
+            permits: Some(1),
+            rampup_duration: 0.0,
+        },
+    };
+    let scheduler = Scheduler::new(backend, &constraints, &strategy, CancellationToken::new());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut n = 0u32;
+    let reason = scheduler
+        .run(
+            move || {
+                n += 1;
+                if n > 10 {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+                Some(one_node())
+            },
+            tx,
+        )
+        .await;
+    assert_eq!(reason, StrategyStopReason::Completed);
+
+    let lags = scheduler.runtime_scheduling_lags();
+    assert!(!lags.is_empty(), "expected constraint ticks");
+    assert!(lags.iter().all(|lag| *lag >= 0.0));
+
+    let busy = scheduler.runtime_worker_busy_ratios();
+    assert!(!busy.is_empty(), "expected worker busy samples");
+    assert!(busy.iter().all(|ratio| (0.0..=1.0).contains(ratio)));
+
+    let queue = scheduler.runtime_global_queue_depths();
+    assert!(!queue.is_empty(), "expected queue depth samples");
+    assert!(queue.iter().all(|depth| *depth >= 0.0));
 }

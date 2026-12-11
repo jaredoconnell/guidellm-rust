@@ -167,6 +167,34 @@ impl Default for PythonGenerativeMetrics {
     }
 }
 
+impl PythonGenerativeMetrics {
+    /// Serialize for warning path resolution, keeping optional fields as null.
+    ///
+    /// Upstream Python's `model_dump` includes absent optional fields as null.
+    /// The derived serializer here skips them, which would make the warning
+    /// analyzer treat a present-but-null field as an unknown metric.
+    pub fn analysis_value(&self) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Value::Object(map) = &mut value {
+            for key in [
+                "request_dispatch_delay",
+                "request_scheduled_latency",
+                "turn_predecessor_delay",
+                "turn_scheduling_delay",
+                "root_dispatch_delay",
+                "turns",
+                "slo_attainment",
+                "request_goodput",
+                "output_token_goodput",
+                "slo_attainment_by_metric",
+            ] {
+                map.entry(key.to_string()).or_insert(Value::Null);
+            }
+        }
+        value
+    }
+}
+
 /// Inputs for [`compile_python_metrics`].
 pub struct PythonMetricSources<'a> {
     pub successful: &'a [GenerativeRequestStats],
@@ -649,4 +677,34 @@ fn tool_summary(
         total_per_second: None,
         total_concurrency: None,
     })
+}
+
+#[cfg(test)]
+mod analysis_tests {
+    use super::PythonGenerativeMetrics;
+
+    /// The analysis view keeps optional fields present as null.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn analysis_value_keeps_optional_fields_as_null() {
+        let value = PythonGenerativeMetrics::default().analysis_value();
+        for key in [
+            "request_dispatch_delay",
+            "request_scheduled_latency",
+            "turn_predecessor_delay",
+            "turn_scheduling_delay",
+            "root_dispatch_delay",
+            "turns",
+            "slo_attainment",
+            "request_goodput",
+            "output_token_goodput",
+            "slo_attainment_by_metric",
+        ] {
+            assert!(value.get(key).is_some(), "missing {key}");
+            assert!(value[key].is_null(), "{key} should be null");
+        }
+        assert!(value.get("text").is_some());
+        assert!(value.get("request_totals").is_some());
+    }
 }

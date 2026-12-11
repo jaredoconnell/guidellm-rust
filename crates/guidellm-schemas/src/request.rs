@@ -237,6 +237,8 @@ impl GenerationRequest {
 pub struct RequestSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relative_timestamp: Option<f64>,
+    /// Delay before requeueing the conversation. Trace datasets derive it from
+    /// recorded timestamps and durations by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requeue_delay: Option<f64>,
     /// Recorded request duration from the trace, in the same units as

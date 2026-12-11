@@ -145,3 +145,66 @@ fn users_runs_report_label_and_configured_concurrency() {
     assert_eq!(view["runs"][0]["label"], "users@8");
     assert_eq!(view["runs"][0]["configured_concurrency"], 8);
 }
+
+/// Warning cards render into the report view and the placeholder is filled.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn warning_cards_render_and_escape() {
+    let report = json!({
+        "metadata": {"guidellm_version": "0.6.0"},
+        "config": {
+            "spec": {
+                "backend": {"model": "demo", "target": "http://localhost:8000"},
+                "profile": {"kind": "synchronous"},
+                "tokenizer": {"model": "unused"}
+            }
+        },
+        "benchmarks": [{
+            "start_time": 1_700_000_000.0,
+            "strategy": {"type_": "constant", "rate": 1.5},
+            "warnings": [{
+                "code": "slow",
+                "message": "mean <delay> was 1.000s",
+                "observed": 1.0,
+                "operator": "gt",
+                "target": 0.5,
+                "unit": "seconds",
+                "sample_count": 1,
+                "note": "check <this>"
+            }],
+            "metrics": {
+                "request_totals": {"successful": 1, "incomplete": 0, "errored": 0, "total": 1},
+                "requests_per_second": {"total": {"mean": 1.5, "count": 1}},
+                "tokens_per_second": {"total": {"mean": 12.0, "count": 1}},
+                "output_tokens_per_second": {"total": {"mean": 8.0, "count": 1}},
+                "prompt_tokens_per_second": {"total": {"mean": 4.0, "count": 1}},
+                "request_latency": {"successful": {"percentiles": {"p95": 0.2, "p99": 0.4}}},
+                "time_to_first_token_ms": {"successful": {"percentiles": {"p95": 20.0, "p99": 40.0}}},
+                "inter_token_latency_ms": {"successful": {"percentiles": {"p95": 5.0, "p99": 9.0}}},
+                "text": {
+                    "tokens": {
+                        "input": {"successful": {"mean": 8.0, "count": 1, "percentiles": {"p95": 8.0}}},
+                        "output": {"successful": {"mean": 4.0, "count": 1, "percentiles": {"p95": 4.0}}}
+                    }
+                }
+            },
+            "requests": {"successful": []}
+        }]
+    });
+    let view = build_report_view(&report);
+    let cards = view["warnings"].as_array().expect("warnings array");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["strategy"], "constant@1.50");
+    assert_eq!(cards[0]["code"], "slow");
+    assert_eq!(cards[0]["operator"], "gt");
+    assert_eq!(cards[0]["target"], 0.5);
+    assert!(cards[0].get("threshold").is_none());
+
+    let html = render_html_report(&view);
+    assert!(html.contains("<section class=\"warnings\" aria-label=\"Warnings\">"));
+    assert!(html.contains("warning-card-message"));
+    assert!(html.contains("mean &lt;delay&gt; was 1.000s"));
+    assert!(html.contains("check &lt;this&gt;"));
+    assert!(!html.contains("__GUIDELLM_WARNINGS__"));
+}

@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use guidellm_schemas::{DistributionStats, GenerativeMetrics};
 
-use crate::GenerativeBenchmarksReport;
+use crate::{strategy_label_from_strategy, GenerativeBenchmarksReport};
 
 /// Rich `StatusStyles["info"]`: bold `Colors.info` (`light_steel_blue`, `#B0C4DE`).
 const INFO_TITLE: &str = "\x1b[1;38;2;176;196;222m";
@@ -27,8 +27,8 @@ const RESET: &str = "\x1b[0m";
 const SUCCESS: &str = "\x1b[1;38;2;127;255;0m";
 /// Rich `StatusStyles["debug"]`.
 const DIM: &str = "\x1b[2m";
-/// Rich `Colors.warning` (`#FDB516`) in bold, matching `StatusStyles["warning"]`.
-const WARNING: &str = "\x1b[1;38;2;253;181;22m";
+/// Rich `Colors.warning` (`#FDB516`), matching upstream's warning style.
+const WARNING: &str = "\x1b[38;2;253;181;22m";
 
 /// One finalized output, shown after the console tables.
 ///
@@ -143,34 +143,55 @@ fn render_console_from_json(out: &mut impl Write, root: &Value, color: bool) -> 
     // Older Rust files used a flat StatusMetrics tree. New files and Python
     // files share the metric-first tree.
     if benches.iter().all(is_rust_shaped_benchmark) {
-        print_trace_warnings(out, &benches, color)?;
         let flat = flat_benches(&benches);
-        return render_flat_console(out, &flat, color);
+        render_flat_console(out, &flat, color)?;
+        return print_python_warnings(out, &benches, color);
     }
 
     render_python_console(out, root, color)
 }
 
-fn print_trace_warnings(out: &mut impl Write, benches: &[Value], color: bool) -> io::Result<()> {
-    let mut any = false;
+fn print_python_warnings(out: &mut impl Write, benches: &[Value], color: bool) -> io::Result<()> {
     for bench in benches {
         let Some(list) = bench.get("warnings").and_then(|v| v.as_array()) else {
             continue;
         };
-        for warning in list {
-            let Some(text) = warning.as_str().filter(|text| !text.is_empty()) else {
-                continue;
-            };
-            if color {
-                writeln!(out, "{WARNING}⚠ {text}{RESET}")?;
-            } else {
-                writeln!(out, "⚠ {text}")?;
-            }
-            any = true;
+        if list.is_empty() {
+            continue;
         }
-    }
-    if any {
+        let label = bench
+            .get("config")
+            .and_then(|config| config.get("strategy"))
+            .or_else(|| bench.get("strategy"))
+            .map(strategy_label_from_strategy)
+            .unwrap_or_else(|| "unknown".into());
         writeln!(out)?;
+        if color {
+            writeln!(out, "{WARNING}Warnings{RESET} ({label})")?;
+        } else {
+            writeln!(out, "Warnings ({label})")?;
+        }
+        for warning in list {
+            let (message, note) = match warning {
+                Value::String(text) => (text.as_str(), ""),
+                Value::Object(_) => (
+                    warning.get("message").and_then(Value::as_str).unwrap_or(""),
+                    warning.get("note").and_then(Value::as_str).unwrap_or(""),
+                ),
+                _ => continue,
+            };
+            if message.is_empty() {
+                continue;
+            }
+            if color {
+                writeln!(out, "{WARNING}⚠{RESET} {message}")?;
+            } else {
+                writeln!(out, "⚠ {message}")?;
+            }
+            if !note.is_empty() {
+                writeln!(out, "  {note}")?;
+            }
+        }
     }
     Ok(())
 }
@@ -187,7 +208,6 @@ fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io:
         return Ok(());
     }
     writeln!(out)?;
-    print_trace_warnings(out, benches, color)?;
     print_python_run_summary(out, benches, color)?;
     writeln!(out)?;
     print_python_text_metrics(out, benches, color)?;
@@ -201,7 +221,7 @@ fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io:
         writeln!(out)?;
         print_python_slo_attainment(out, benches, color)?;
     }
-    Ok(())
+    print_python_warnings(out, benches, color)
 }
 
 /// Same policy as Rich: `NO_COLOR` disables, `FORCE_COLOR` (other than `0`) enables,

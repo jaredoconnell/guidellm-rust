@@ -1,7 +1,11 @@
-//! Wait caps, session packing, copy placement, and time scaling.
+//! Wait caps, session packing, copy placement, time scaling, and derived
+//! between-turn delays.
 //!
 //! Caps run in unscaled trace seconds. Dataset copies apply wait caps per
-//! copy, place the copy, then pack with shared state, then scale.
+//! copy, place the copy, then pack with shared state, then scale. Derived
+//! `requeue_delay` values are computed from the final timeline.
+
+use std::collections::HashMap;
 
 use guidellm_schemas::{ConversationGraphData, ConversationTurnData};
 
@@ -182,6 +186,79 @@ pub fn graph_max_timestamp(graph: &ConversationGraphData) -> Option<f64> {
     graph.turns.iter().filter_map(timestamp).reduce(f64::max)
 }
 
+/// Calculate each parent turn's `requeue_delay` from recorded trace gaps.
+///
+/// The DAG applies a completed parent's delay to its children, so each gap is
+/// written on the parent turn. A gap runs from the latest recorded parent end
+/// (`relative_timestamp + trace_duration`, missing duration = 0) to the child's
+/// `relative_timestamp`. Only positive finite gaps are stored. A parent with
+/// several children keeps its smallest positive gap, and an explicit
+/// `settings.requeue_delay` is never overwritten.
+///
+/// Runs after wait caps, packing, and time scaling so the value matches the
+/// emitted timeline.
+pub(crate) fn calculate_requeue_delays(graph: &mut ConversationGraphData) {
+    let index_by_id: HashMap<String, usize> = graph
+        .turns
+        .iter()
+        .enumerate()
+        .map(|(index, turn)| (turn.node_id.clone(), index))
+        .collect();
+    let mut gaps_by_parent: HashMap<String, f64> = HashMap::new();
+
+    for child in &graph.turns {
+        let Some(child_timestamp) = timestamp(child) else {
+            continue;
+        };
+        let parent_ends: Vec<(&str, f64)> = child
+            .parents
+            .iter()
+            .filter_map(|parent_ref| {
+                let parent = graph
+                    .turns
+                    .get(*index_by_id.get(&parent_ref.parent_node_id)?)?;
+                Some((
+                    parent.node_id.as_str(),
+                    timestamp(parent)? + duration(parent),
+                ))
+            })
+            .collect();
+        let Some(latest_end) = parent_ends.iter().map(|(_, end)| *end).reduce(f64::max) else {
+            continue;
+        };
+        let gap = child_timestamp - latest_end;
+        if !gap.is_finite() || gap <= 0.0 {
+            continue;
+        }
+        for (parent_id, _) in parent_ends {
+            gaps_by_parent
+                .entry(parent_id.to_string())
+                .and_modify(|existing| *existing = existing.min(gap))
+                .or_insert(gap);
+        }
+    }
+
+    for (parent_id, gap) in gaps_by_parent {
+        let Some(index) = index_by_id.get(&parent_id).copied() else {
+            continue;
+        };
+        let Some(parent) = graph.turns.get_mut(index) else {
+            continue;
+        };
+        let explicit = parent
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.requeue_delay)
+            .is_some();
+        if !explicit {
+            parent
+                .settings
+                .get_or_insert_with(Default::default)
+                .requeue_delay = Some(gap);
+        }
+    }
+}
+
 fn session_bounds(graph: &ConversationGraphData) -> Option<(f64, f64)> {
     Some((graph_min_timestamp(graph)?, graph_max_timestamp(graph)?))
 }
@@ -201,7 +278,232 @@ fn timestamp(turn: &ConversationTurnData) -> Option<f64> {
     turn.settings.as_ref().and_then(|s| s.relative_timestamp)
 }
 
+fn duration(turn: &ConversationTurnData) -> f64 {
+    turn.settings
+        .as_ref()
+        .and_then(|settings| settings.trace_duration)
+        .unwrap_or(0.0)
+}
+
 fn set_timestamp(turn: &mut ConversationTurnData, value: f64) {
     let settings = turn.settings.get_or_insert_with(Default::default);
     settings.relative_timestamp = Some(value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guidellm_schemas::{ConversationParentRef, RequestSettings};
+
+    fn turn(
+        node_id: &str,
+        parents: &[&str],
+        timestamp: Option<f64>,
+        trace_duration: Option<f64>,
+    ) -> ConversationTurnData {
+        ConversationTurnData {
+            node_id: node_id.into(),
+            agent_id: "default".into(),
+            parents: parents
+                .iter()
+                .map(|parent| ConversationParentRef {
+                    parent_node_id: (*parent).into(),
+                    history_context: Default::default(),
+                })
+                .collect(),
+            columns: serde_json::Map::new(),
+            settings: Some(RequestSettings {
+                relative_timestamp: timestamp,
+                trace_duration,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn chain(timestamps: &[f64], durations: &[f64]) -> ConversationGraphData {
+        let turns = timestamps
+            .iter()
+            .zip(durations)
+            .enumerate()
+            .map(|(index, (timestamp, duration))| {
+                let parents: Vec<String> = if index == 0 {
+                    Vec::new()
+                } else {
+                    vec![format!("n{}", index - 1)]
+                };
+                let parent_refs: Vec<&str> = parents.iter().map(String::as_str).collect();
+                turn(
+                    &format!("n{index}"),
+                    &parent_refs,
+                    Some(*timestamp),
+                    Some(*duration),
+                )
+            })
+            .collect();
+        ConversationGraphData {
+            graph_id: None,
+            turns,
+        }
+    }
+
+    fn delay(graph: &ConversationGraphData, node_id: &str) -> Option<f64> {
+        graph
+            .turns
+            .iter()
+            .find(|turn| turn.node_id == node_id)
+            .and_then(|turn| turn.settings.as_ref())
+            .and_then(|settings| settings.requeue_delay)
+    }
+
+    /// Each gap is stored on the parent that unlocks the next turn.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn linear_chain_writes_delay_on_parent() {
+        let mut graph = chain(&[0.0, 5.0, 12.0], &[1.0, 2.0, 3.0]);
+
+        calculate_requeue_delays(&mut graph);
+
+        assert_eq!(delay(&graph, "n0"), Some(4.0));
+        assert_eq!(delay(&graph, "n1"), Some(5.0));
+        assert_eq!(delay(&graph, "n2"), None);
+    }
+
+    /// A child that starts inside its parent's duration gets no delay.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn zero_and_negative_gaps_are_omitted() {
+        let mut graph = chain(&[0.0, 3.0, 4.0], &[5.0, 1.0, 0.0]);
+
+        calculate_requeue_delays(&mut graph);
+
+        assert_eq!(delay(&graph, "n0"), None);
+        assert_eq!(delay(&graph, "n1"), None);
+    }
+
+    /// Without durations, the full timestamp delta becomes the delay.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn missing_duration_uses_timestamp_gap() {
+        let mut graph = ConversationGraphData {
+            graph_id: None,
+            turns: vec![
+                turn("n0", &[], Some(0.0), None),
+                turn("n1", &["n0"], Some(5.0), None),
+            ],
+        };
+
+        calculate_requeue_delays(&mut graph);
+
+        assert_eq!(delay(&graph, "n0"), Some(5.0));
+    }
+
+    /// A join gap is measured from the last recorded parent end.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn join_uses_latest_parent_end() {
+        let mut graph = ConversationGraphData {
+            graph_id: None,
+            turns: vec![
+                turn("a", &[], Some(0.0), Some(1.0)),
+                turn("b", &[], Some(5.0), Some(2.0)),
+                turn("j", &["a", "b"], Some(9.0), None),
+            ],
+        };
+
+        calculate_requeue_delays(&mut graph);
+
+        assert_eq!(delay(&graph, "a"), Some(2.0));
+        assert_eq!(delay(&graph, "b"), Some(2.0));
+    }
+
+    /// A fork keeps the earliest branch's think time on the parent.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn fan_out_uses_smallest_positive_gap() {
+        let mut graph = ConversationGraphData {
+            graph_id: None,
+            turns: vec![
+                turn("p", &[], Some(0.0), Some(1.0)),
+                turn("a", &["p"], Some(3.0), None),
+                turn("b", &["p"], Some(9.0), None),
+            ],
+        };
+
+        calculate_requeue_delays(&mut graph);
+
+        assert_eq!(delay(&graph, "p"), Some(2.0));
+    }
+
+    /// An explicit requeue delay wins over a derived value.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn explicit_settings_delay_is_preserved() {
+        let mut graph = chain(&[0.0, 5.0], &[1.0, 1.0]);
+        graph.turns[0]
+            .settings
+            .get_or_insert_with(Default::default)
+            .requeue_delay = Some(42.0);
+
+        calculate_requeue_delays(&mut graph);
+
+        assert_eq!(delay(&graph, "n0"), Some(42.0));
+        assert_eq!(delay(&graph, "n1"), None);
+    }
+
+    /// A parent reference outside the graph does not produce a delay.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn dangling_parent_is_skipped() {
+        let mut graph = ConversationGraphData {
+            graph_id: None,
+            turns: vec![turn("n0", &["missing"], Some(5.0), None)],
+        };
+
+        calculate_requeue_delays(&mut graph);
+
+        assert_eq!(delay(&graph, "n0"), None);
+    }
+
+    /// Turn list order does not affect the derived parent delay.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn child_before_parent_is_order_independent() {
+        let mut graph = ConversationGraphData {
+            graph_id: None,
+            turns: vec![
+                turn("n1", &["n0"], Some(5.0), None),
+                turn("n0", &[], Some(0.0), Some(1.0)),
+            ],
+        };
+
+        calculate_requeue_delays(&mut graph);
+
+        assert_eq!(delay(&graph, "n0"), Some(4.0));
+    }
+
+    /// A non-finite gap is never stored.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn non_finite_gap_is_omitted() {
+        let mut graph = ConversationGraphData {
+            graph_id: None,
+            turns: vec![
+                turn("n0", &[], Some(0.0), Some(1.0)),
+                turn("n1", &["n0"], Some(f64::NAN), None),
+            ],
+        };
+
+        calculate_requeue_delays(&mut graph);
+
+        assert_eq!(delay(&graph, "n0"), None);
+    }
 }

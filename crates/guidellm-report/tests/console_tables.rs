@@ -87,6 +87,7 @@ fn sample_report() -> GenerativeBenchmarksReport {
             requests: serde_json::json!({"data": []}),
             backend: serde_json::json!({"kind": "openai_http"}),
             environment: serde_json::json!({}),
+            warnings: Vec::new(),
         },
         scheduler_state: Default::default(),
         scheduler_metrics: Default::default(),
@@ -249,4 +250,34 @@ fn console_shows_cache_and_slo_tables() {
     assert!(text.contains("TTFT"));
     assert!(text.contains("TPOT"));
     assert!(text.contains("ms/token"));
+}
+
+/// Warnings print after the tables, grouped by strategy, with the note beneath.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn console_prints_warnings_after_tables() {
+    let mut report = sample_report();
+    report.benchmarks[0].warnings = vec![guidellm_schemas::BenchmarkWarning {
+        code: "slow".into(),
+        message: "mean generation delay was 1.000s".into(),
+        observed: 1.0,
+        operator: guidellm_schemas::WarningOperator::Gt,
+        target: 0.5,
+        unit: guidellm_schemas::WarningUnit::Seconds,
+        sample_count: 1,
+        note: "note line".into(),
+    }];
+    let mut buf = Vec::new();
+    print_console_report_to(&mut buf, &report).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    let table = text
+        .find("Server Throughput Statistics (All Requests)")
+        .unwrap_or_else(|| panic!("missing throughput table in {text}"));
+    let warnings = text
+        .find("Warnings (concurrent@1)")
+        .unwrap_or_else(|| panic!("missing warnings group in {text}"));
+    assert!(warnings > table, "warnings printed before tables:\n{text}");
+    assert!(text.contains("⚠ mean generation delay was 1.000s"));
+    assert!(text.contains("  note line"));
 }

@@ -32,6 +32,52 @@ fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Timer resolution subtracted from each loop-lag sample.
+///
+/// Python subtracts 1 ms because uvloop timers fire to the millisecond; a
+/// sample at or under that bound is not evidence of a late runtime.
+const LOOP_LAG_TIMER_RESOLUTION_SEC: f64 = 0.001;
+
+/// Mean seconds between loop-lag samples, matching Python's default interval.
+const LOOP_LAG_INTERVAL_SEC: f64 = 0.1;
+
+/// A lag sample only counts when a worker was at least this busy during the
+/// interval. Below it, timer jitter is OS noise rather than request delay.
+const RUNTIME_ACTIVE_BUSY_RATIO: f64 = 0.1;
+
+/// Pseudo-random exponential interval for loop-lag sampling.
+///
+/// Python spaces its samples exponentially so they do not stay in phase with a
+/// periodic stall. This is a small xorshift generator so the scheduler needs no
+/// additional dependency.
+struct ExponentialInterval {
+    state: u64,
+    mean_secs: f64,
+}
+
+impl ExponentialInterval {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.max(1),
+            mean_secs: LOOP_LAG_INTERVAL_SEC,
+        }
+    }
+
+    fn next(&mut self) -> Duration {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        // +0.5 keeps the uniform draw strictly inside (0, 1).
+        let unit = ((self.state >> 11) as f64 + 0.5) / ((1u64 << 53) as f64);
+        Duration::from_secs_f64(-unit.ln() * self.mean_secs)
+    }
+}
+
+/// Correct a loop-lag sample for timer resolution, clamped at zero.
+fn corrected_loop_lag(elapsed: Duration, delay: Duration) -> f64 {
+    (elapsed.as_secs_f64() - delay.as_secs_f64() - LOOP_LAG_TIMER_RESOLUTION_SEC).max(0.0)
+}
+
 /// One ramp position per conversation: its first root in graph order.
 ///
 /// Python uses the node's topological index (`preceding_nodes == 0`). A graph
@@ -93,6 +139,13 @@ impl ArrivalPlan {
             } => max_concurrency.unwrap_or(1_000_000).max(1) as usize,
             Self::Scheduled { .. } => 1_000_000,
         }
+    }
+
+    /// Whether completed turns gate their children by dataset `requeue_delay`.
+    ///
+    /// Trace replay computes its own between-turn timing, so it opts out.
+    pub fn uses_dataset_requeue_delay(self) -> bool {
+        !matches!(self, Self::Scheduled { .. })
     }
 }
 
@@ -398,6 +451,12 @@ pub struct Scheduler {
     ramp_scope: RampScope,
     cancel: CancellationToken,
     generation_delays: Arc<Mutex<Vec<f64>>>,
+    /// How late the periodic constraint timer woke, in seconds.
+    runtime_scheduling_lags: Arc<Mutex<Vec<f64>>>,
+    /// Per-worker busy fraction sampled on each constraint tick.
+    runtime_worker_busy_ratios: Arc<Mutex<Vec<f64>>>,
+    /// Global runtime queue depth sampled on each constraint tick.
+    runtime_global_queue_depths: Arc<Mutex<Vec<f64>>>,
     /// Unix time when the scheduler stopped taking new conversations.
     end_queuing_time: Mutex<Option<f64>>,
     /// Unix time captured at the start of [`Scheduler::run`].
@@ -425,6 +484,9 @@ impl Scheduler {
             ramp_scope: strategy.ramp_scope,
             cancel: parent_cancel,
             generation_delays: Arc::new(Mutex::new(Vec::new())),
+            runtime_scheduling_lags: Arc::new(Mutex::new(Vec::new())),
+            runtime_worker_busy_ratios: Arc::new(Mutex::new(Vec::new())),
+            runtime_global_queue_depths: Arc::new(Mutex::new(Vec::new())),
             end_queuing_time: Mutex::new(None),
             run_start: Mutex::new(0.0),
             history_reasoning: MultiturnReasoning::default(),
@@ -440,6 +502,21 @@ impl Scheduler {
     /// One sample per conversation: time to materialize the next graph.
     pub fn generation_delays(&self) -> Vec<f64> {
         self.generation_delays.lock().clone()
+    }
+
+    /// How late the periodic constraint timer woke, one sample per tick.
+    pub fn runtime_scheduling_lags(&self) -> Vec<f64> {
+        self.runtime_scheduling_lags.lock().clone()
+    }
+
+    /// Per-worker busy fraction sampled on each constraint tick.
+    pub fn runtime_worker_busy_ratios(&self) -> Vec<f64> {
+        self.runtime_worker_busy_ratios.lock().clone()
+    }
+
+    /// Global runtime queue depth sampled on each constraint tick.
+    pub fn runtime_global_queue_depths(&self) -> Vec<f64> {
+        self.runtime_global_queue_depths.lock().clone()
     }
 
     /// Clock start and the time queuing stopped, both unix seconds.
@@ -463,6 +540,9 @@ impl Scheduler {
         let stop_queuing = Arc::new(AtomicBool::new(false));
         let stop_all = Arc::new(AtomicBool::new(false));
         let processing_requests = Arc::new(AtomicU64::new(0));
+        self.runtime_scheduling_lags.lock().clear();
+        self.runtime_worker_busy_ratios.lock().clear();
+        self.runtime_global_queue_depths.lock().clear();
         let strategy_start = Instant::now();
         let request_permits = self.arrival.permits();
         // Per-request concurrency cap for every profile.
@@ -485,15 +565,18 @@ impl Scheduler {
         let next_graph = Arc::new(Mutex::new(next_graph));
 
         // Periodic time-constraint checker.
-        {
+        let checker_stop = CancellationToken::new();
+        let checker = {
             let constraints = Arc::clone(&self.constraints);
             let stop_all = Arc::clone(&stop_all);
             let stop_queuing = Arc::clone(&stop_queuing);
             let cancel = self.cancel.clone();
+            let checker_stop = checker_stop.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
+                        _ = checker_stop.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {
                             apply_update(
                                 constraints.evaluate_time(),
@@ -507,8 +590,70 @@ impl Scheduler {
                         }
                     }
                 }
-            });
-        }
+            })
+        };
+
+        // Runtime health probe. Loop lag follows Python's monitor: exponential
+        // sample spacing and a 1 ms timer-resolution allowance. A sample only
+        // counts when a Tokio worker was busy during the interval; otherwise
+        // OS timer jitter does not mean request processing was late.
+        let lag_samples = Arc::clone(&self.runtime_scheduling_lags);
+        let busy_samples = Arc::clone(&self.runtime_worker_busy_ratios);
+        let queue_samples = Arc::clone(&self.runtime_global_queue_depths);
+        let lag_cancel = self.cancel.clone();
+        let lag_stop = checker_stop.clone();
+        let lag_seed = (bench_start * 1e9) as u64;
+        let lag_probe = tokio::spawn(async move {
+            let runtime_metrics = tokio::runtime::Handle::current().metrics();
+            #[cfg(target_has_atomic = "64")]
+            let mut previous_busy: Vec<Duration> = (0..runtime_metrics.num_workers())
+                .map(|worker| runtime_metrics.worker_total_busy_duration(worker))
+                .collect();
+            let mut interval = ExponentialInterval::new(lag_seed);
+            let mut first = true;
+            loop {
+                let delay = if first {
+                    first = false;
+                    Duration::from_millis(1)
+                } else {
+                    interval.next()
+                };
+                let start = tokio::time::Instant::now();
+                tokio::select! {
+                    _ = lag_cancel.cancelled() => break,
+                    _ = lag_stop.cancelled() => break,
+                    _ = tokio::time::sleep(delay) => {
+                        let elapsed = start.elapsed();
+                        let elapsed_secs = elapsed.as_secs_f64();
+                        let queue_depth = runtime_metrics.global_queue_depth();
+                        queue_samples.lock().push(queue_depth as f64);
+                        let mut max_ratio = 0.0_f64;
+                        #[cfg(target_has_atomic = "64")]
+                        {
+                            if elapsed_secs > 0.0 {
+                                let mut ratios = Vec::with_capacity(previous_busy.len());
+                                for (worker, previous) in previous_busy.iter_mut().enumerate() {
+                                    let busy =
+                                        runtime_metrics.worker_total_busy_duration(worker);
+                                    let delta = busy.saturating_sub(*previous);
+                                    *previous = busy;
+                                    let ratio =
+                                        (delta.as_secs_f64() / elapsed_secs).clamp(0.0, 1.0);
+                                    max_ratio = max_ratio.max(ratio);
+                                    ratios.push(ratio);
+                                }
+                                busy_samples.lock().extend(ratios);
+                            }
+                        }
+                        let active = max_ratio >= RUNTIME_ACTIVE_BUSY_RATIO || queue_depth > 0;
+                        let lag = corrected_loop_lag(elapsed, delay);
+                        lag_samples
+                            .lock()
+                            .push(if active { lag } else { 0.0 });
+                    }
+                }
+            }
+        });
 
         let mut join_set = tokio::task::JoinSet::new();
 
@@ -652,6 +797,12 @@ impl Scheduler {
         }
         while join_set.join_next().await.is_some() {}
 
+        // Stop the constraint checker and loop-lag probe before returning so the
+        // sample vectors are complete and neither task outlives this strategy.
+        checker_stop.cancel();
+        let _ = lag_probe.await;
+        let _ = checker.await;
+
         if self.constraints.triggered_stop_all_scope() {
             StrategyStopReason::ConstraintAll
         } else if self.cancel.is_cancelled() && !stop_all.load(Ordering::SeqCst) {
@@ -708,7 +859,10 @@ async fn execute_graph(
     history_reasoning: MultiturnReasoning,
 ) {
     let ramp_root = ramp_root(&graph);
-    let state = Arc::new(Mutex::new(DAGExecutionState::new(graph)));
+    let state = Arc::new(Mutex::new(DAGExecutionState::with_requeue_delay(
+        graph,
+        arrival.uses_dataset_requeue_delay(),
+    )));
     let mut tasks = tokio::task::JoinSet::new();
 
     loop {
@@ -1140,6 +1294,31 @@ mod arrival_tests {
     use super::*;
     use guidellm_schemas::RequestInfo;
 
+    /// Only trace replay opts out of the dataset requeue-delay gate.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn arrival_plan_uses_dataset_requeue_delay_except_replay() {
+        let scheduled = ArrivalPlan::Scheduled {
+            time_scale: 1.0,
+            schedule_turn: ScheduleTurn::IdleGap,
+        };
+        assert!(!scheduled.uses_dataset_requeue_delay());
+        assert!(ArrivalPlan::ClosedLoop {
+            permits: Some(1),
+            rampup_duration: 0.0,
+        }
+        .uses_dataset_requeue_delay());
+        assert!(ArrivalPlan::OpenLoop {
+            rate: 1.0,
+            poisson: false,
+            max_concurrency: None,
+            rampup_duration: 0.0,
+            seed: 0,
+        }
+        .uses_dataset_requeue_delay());
+    }
+
     /// idle_gap anchors on the predecessor's actual end plus the leftover gap.
     ///
     /// ## WRITTEN BY AI ##
@@ -1219,5 +1398,33 @@ mod arrival_tests {
         )]));
         let target = scheduled_target(&plan, 50.0, &info, &completions);
         assert!((target - 100.25).abs() < 1e-9);
+    }
+
+    /// Loop-lag samples subtract timer resolution and clamp at zero.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn loop_lag_subtracts_timer_resolution() {
+        assert_eq!(
+            corrected_loop_lag(Duration::from_millis(100), Duration::from_millis(100)),
+            0.0
+        );
+        let lag = corrected_loop_lag(Duration::from_millis(105), Duration::from_millis(100));
+        assert!((lag - 0.004).abs() < 1e-9, "{lag}");
+    }
+
+    /// Exponential intervals are positive and average to the configured mean.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn exponential_interval_produces_positive_delays() {
+        let mut interval = ExponentialInterval::new(42);
+        let mut total = 0.0;
+        for _ in 0..1000 {
+            let delay = interval.next().as_secs_f64();
+            assert!(delay > 0.0);
+            total += delay;
+        }
+        assert!((total / 1000.0 - LOOP_LAG_INTERVAL_SEC).abs() < 0.02);
     }
 }

@@ -36,7 +36,166 @@
     "metrics": {
       "kind": "generative",
       "prefer_response_metrics": true,
-      "sample_size": null
+      "sample_size": null,
+      "warnings": [
+        {
+          "code": "generation_delay_ttft",
+          "enabled": true,
+          "metric": {
+            "name": "generation_delay",
+            "scale": 1.0,
+            "statistic": "mean"
+          },
+          "note": "This means that the benchmark was likely bottlenecked by the data generation. See the troubleshooting guide for more information.",
+          "relative_to": {
+            "name": "time_to_first_token_ms.total",
+            "scale": 0.001,
+            "statistic": "mean"
+          },
+          "target": 0.01,
+          "when": {
+            "name": "strategy_type",
+            "operator": "ne",
+            "value": "trace"
+          }
+        },
+        {
+          "checks": {
+            "checks": [
+              {
+                "metric": {
+                  "name": "generation_delay",
+                  "scale": 1.0,
+                  "statistic": "mean"
+                },
+                "relative_to": {
+                  "name": "time_to_first_token_ms.total",
+                  "scale": 0.001,
+                  "statistic": "mean"
+                },
+                "target": 0.01
+              },
+              {
+                "checks": [
+                  {
+                    "metric": {
+                      "name": "root_dispatch_delay",
+                      "scale": 1.0,
+                      "statistic": "mean"
+                    },
+                    "relative_to": null,
+                    "target": 0.25
+                  },
+                  {
+                    "metric": {
+                      "name": "root_dispatch_delay",
+                      "scale": 1.0,
+                      "statistic": "p95"
+                    },
+                    "relative_to": null,
+                    "target": 0.75
+                  }
+                ],
+                "match": "any"
+              }
+            ],
+            "match": "all"
+          },
+          "code": "trace_generation_delay_root_late",
+          "enabled": true,
+          "metric": null,
+          "note": "Late first turns coincide with slow dataset generation, so root dispatch delay is likely due to data loading. See the troubleshooting guide for more information.",
+          "relative_to": null,
+          "target": null,
+          "when": {
+            "name": "strategy_type",
+            "value": "trace"
+          }
+        },
+        {
+          "code": "runtime_scheduling_lag_ttft",
+          "enabled": true,
+          "metric": {
+            "name": "runtime_scheduling_lag",
+            "scale": 1.0,
+            "statistic": "p95"
+          },
+          "note": "This means that GuideLLM's benchmark runtime ran late, which may overstate time to first token.",
+          "relative_to": {
+            "name": "time_to_first_token_ms.total",
+            "scale": 0.001,
+            "statistic": "mean"
+          },
+          "target": 0.1,
+          "when": null
+        },
+        {
+          "checks": {
+            "checks": [
+              {
+                "metric": {
+                  "name": "root_dispatch_delay",
+                  "scale": 1.0,
+                  "statistic": "mean"
+                },
+                "relative_to": null,
+                "target": 0.25
+              },
+              {
+                "metric": {
+                  "name": "root_dispatch_delay",
+                  "scale": 1.0,
+                  "statistic": "p95"
+                },
+                "relative_to": null,
+                "target": 0.75
+              }
+            ],
+            "match": "any"
+          },
+          "code": "root_late",
+          "enabled": true,
+          "metric": null,
+          "note": "This means that conversations were loaded late. See the troubleshooting guide for more information.",
+          "relative_to": null,
+          "target": null,
+          "when": null
+        },
+        {
+          "code": "dataset_incomplete",
+          "enabled": true,
+          "metric": {
+            "name": "dataset_incomplete",
+            "scale": 1.0,
+            "statistic": "mean"
+          },
+          "note": "The trace dataset was not fully loaded. This could result in late arrivals of trace conversations if you didn't limit the trace session concurrency. See the troubleshooting guide for more information.",
+          "operator": "eq",
+          "relative_to": null,
+          "target": 1.0,
+          "when": {
+            "name": "strategy_type",
+            "value": "trace"
+          }
+        },
+        {
+          "code": "error_rate",
+          "enabled": true,
+          "metric": {
+            "name": "request_totals.errored",
+            "scale": 1.0,
+            "statistic": "mean"
+          },
+          "note": "The latency tables cover only successful requests, while the throughput table counts errored requests too. Check the backend logs for the cause of the errors.",
+          "relative_to": {
+            "name": "request_totals.total",
+            "scale": 1.0,
+            "statistic": "mean"
+          },
+          "target": 0.05,
+          "when": null
+        }
+      ]
     },
     "outputs": [
       {

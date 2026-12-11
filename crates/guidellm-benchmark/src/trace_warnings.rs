@@ -1,6 +1,6 @@
 //! Post-run checks that a trace replay kept the trace's arrival schedule.
 
-use guidellm_schemas::BenchmarkRequests;
+use guidellm_schemas::{BenchmarkRequests, BenchmarkWarning, WarningOperator, WarningUnit};
 
 const LATE_TOLERANCE_SEC: f64 = 0.1;
 
@@ -53,6 +53,8 @@ fn push_roots(
 ///
 /// Errored roots are removed from the due offsets and from the sent count.
 /// A shortfall among the conversations that did not error still warns.
+///
+/// Note that these warnings are added on separately from the schema-defined warnings.
 pub fn trace_replay_warnings(
     time_scale: f64,
     start_time: f64,
@@ -60,7 +62,7 @@ pub fn trace_replay_warnings(
     start_offsets: &[f64],
     roots: &[RootQueue],
     samples: i64,
-) -> Vec<String> {
+) -> Vec<BenchmarkWarning> {
     let offsets = if samples > 0 {
         let n = samples as usize;
         &start_offsets[..n.min(start_offsets.len())]
@@ -81,18 +83,36 @@ pub fn trace_replay_warnings(
     let left_out = due.len().saturating_sub(sent);
     if left_out > 0 {
         let sent = due.len() - left_out;
-        warnings.push(format!(
-            "Trace replay sent {sent} of {due} conversations due by the time queuing stopped. Prompt generation fell behind; cap max_context_len for large traces.",
-            due = due.len()
-        ));
+        warnings.push(BenchmarkWarning {
+            code: "trace_replay_shortfall".into(),
+            message: format!(
+                "Trace replay sent {sent} of {due} conversations due by the time queuing stopped. Prompt generation fell behind; cap max_context_len for large traces.",
+                due = due.len()
+            ),
+            observed: left_out as f64,
+            operator: WarningOperator::Gt,
+            target: 0.0,
+            unit: WarningUnit::Count,
+            sample_count: due.len() as u64,
+            note: String::new(),
+        });
     }
     let late = late_delays(start_time, time_scale, roots);
     if !late.is_empty() {
         let max_late = late.iter().copied().fold(0.0_f64, f64::max);
-        warnings.push(format!(
-            "Trace replay queued {} conversations after their scheduled start (max {max_late:.1}s). The arrival pattern no longer matches the trace. Consider setting or increasing profile min_prefetch.",
-            late.len()
-        ));
+        warnings.push(BenchmarkWarning {
+            code: "trace_replay_late_queue".into(),
+            message: format!(
+                "Trace replay queued {} conversations after their scheduled start (max {max_late:.1}s). The arrival pattern no longer matches the trace. Consider setting or increasing profile min_prefetch.",
+                late.len()
+            ),
+            observed: max_late,
+            operator: WarningOperator::Gt,
+            target: LATE_TOLERANCE_SEC,
+            unit: WarningUnit::Seconds,
+            sample_count: late.len() as u64,
+            note: String::new(),
+        });
     }
     warnings
 }
@@ -175,8 +195,8 @@ mod tests {
             -1,
         );
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("sent 1 of 2"));
-        assert!(warnings[0].contains("fell behind"));
+        assert!(warnings[0].message.contains("sent 1 of 2"));
+        assert!(warnings[0].message.contains("fell behind"));
     }
 
     /// Queuing after the scheduled start, past the jitter tolerance, warns.
@@ -193,8 +213,8 @@ mod tests {
             -1,
         );
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("queued 1 conversations"));
-        assert!(warnings[0].contains("max 8.3s"));
+        assert!(warnings[0].message.contains("queued 1 conversations"));
+        assert!(warnings[0].message.contains("max 8.3s"));
     }
 
     /// A loader stamp from before the clock is on time even if the scheduler
@@ -244,8 +264,8 @@ mod tests {
             -1,
         );
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("sent 1 of 2"), "{warnings:?}");
-        assert!(warnings[0].contains("fell behind"));
+        assert!(warnings[0].message.contains("sent 1 of 2"), "{warnings:?}");
+        assert!(warnings[0].message.contains("fell behind"));
     }
 
     /// When every missing due conversation errored, the shortfall stays quiet.

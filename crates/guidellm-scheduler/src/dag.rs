@@ -34,10 +34,20 @@ pub struct DAGExecutionState {
     completed: HashMap<String, CompletedNodeData>,
     in_progress: HashSet<String>,
     aborted: bool,
+    apply_requeue_delay: bool,
 }
 
 impl DAGExecutionState {
+    /// Build a state that applies dataset `requeue_delay` between turns.
     pub fn new(graph: ConversationGraph) -> Self {
+        Self::with_requeue_delay(graph, true)
+    }
+
+    /// Build a state that either applies or ignores dataset `requeue_delay`.
+    ///
+    /// Strategies that compute their own between-turn timing, such as trace
+    /// replay, pass `false`.
+    pub fn with_requeue_delay(graph: ConversationGraph, apply_requeue_delay: bool) -> Self {
         let mut incoming: HashMap<String, Vec<ConversationEdge>> = graph
             .nodes
             .keys()
@@ -78,6 +88,7 @@ impl DAGExecutionState {
             completed: HashMap::new(),
             in_progress: HashSet::new(),
             aborted: false,
+            apply_requeue_delay,
         }
     }
 
@@ -148,8 +159,9 @@ impl DAGExecutionState {
     }
 
     /// Record a node's result, decrement its children's pending-parent counts,
-    /// and return the children that just became fully unblocked (their
-    /// `available_after` is pushed out by this node's `requeue_delay`).
+    /// and return the children that just became fully unblocked. When requeue
+    /// gating is enabled, their `available_after` is pushed out by this node's
+    /// `requeue_delay`.
     pub fn mark_completed(
         &mut self,
         node_id: &str,
@@ -161,12 +173,15 @@ impl DAGExecutionState {
         self.in_progress.remove(node_id);
 
         let completed_at = now();
-        let requeue_delay = self
-            .graph
-            .nodes
-            .get(node_id)
-            .and_then(|n| n.settings.requeue_delay)
-            .unwrap_or(0.0);
+        let requeue_delay = if self.apply_requeue_delay {
+            self.graph
+                .nodes
+                .get(node_id)
+                .and_then(|n| n.settings.requeue_delay)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let unlock_at = completed_at + requeue_delay;
 
         let mut newly_ready = Vec::new();

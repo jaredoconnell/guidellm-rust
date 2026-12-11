@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::ReportError;
+use crate::{strategy_label_from_strategy, ReportError};
 
 const TEMPLATE: &str = include_str!("../html_report/template.html");
 const CSS: &str = include_str!("../html_report/report.css");
@@ -115,6 +115,7 @@ pub fn render_html_report(view: &Value) -> String {
         .replace("__GUIDELLM_REPORT_CSS__", CSS)
         .replace("__GUIDELLM_REPORT_JS__", JS)
         .replace("__GUIDELLM_REPORT_JSON__", &payload)
+        .replace("__GUIDELLM_WARNINGS__", &build_warnings_html(view))
         .replace(
             "__GUIDELLM_STATIC_TABLE__",
             &static_summary_table(runs.map(|r| r.as_slice()).unwrap_or(&[])),
@@ -185,7 +186,104 @@ pub fn build_report_view(report: &Value) -> Value {
         "turn_samples": turn_samples,
         "turn_peak_note": turn_peak_note,
         "details": details,
+        "warnings": build_warning_cards(benchmarks, &runs),
     })
+}
+
+/// Collect warning records shown as cards and stored in the report view.
+fn build_warning_cards(benchmarks: &[Value], runs: &[Value]) -> Vec<Value> {
+    let mut cards = Vec::new();
+    for (index, benchmark) in benchmarks.iter().enumerate() {
+        let strategy = benchmark
+            .get("config")
+            .and_then(|config| config.get("strategy"))
+            .map(strategy_label_from_strategy)
+            .or_else(|| {
+                runs.get(index)
+                    .and_then(|run| run.get("label"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let Some(warnings) = benchmark.get("warnings").and_then(Value::as_array) else {
+            continue;
+        };
+        for warning in warnings {
+            let card = match warning {
+                Value::String(message) => json!({
+                    "strategy": strategy.clone(),
+                    "code": "legacy",
+                    "message": message,
+                    "observed": 0.0,
+                    "operator": "gt",
+                    "target": 0.0,
+                    "unit": "seconds",
+                    "sample_count": 0,
+                    "note": "",
+                }),
+                Value::Object(_) => json!({
+                    "strategy": strategy.clone(),
+                    "code": warning.get("code").cloned().unwrap_or(Value::Null),
+                    "message": warning.get("message").cloned().unwrap_or(Value::Null),
+                    "observed": warning.get("observed").cloned().unwrap_or(Value::Null),
+                    "operator": warning.get("operator").cloned().unwrap_or(Value::Null),
+                    "target": warning.get("target").cloned().unwrap_or(Value::Null),
+                    "unit": warning.get("unit").cloned().unwrap_or(Value::Null),
+                    "sample_count": warning.get("sample_count").cloned().unwrap_or(Value::Null),
+                    "note": warning.get("note").cloned().unwrap_or(Value::Null),
+                }),
+                _ => continue,
+            };
+            cards.push(card);
+        }
+    }
+    cards
+}
+
+/// Render warning cards for the top of the report.
+fn build_warnings_html(view: &Value) -> String {
+    let Some(warnings) = view.get("warnings").and_then(Value::as_array) else {
+        return String::new();
+    };
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let show_strategy = view
+        .get("header")
+        .and_then(|header| header.get("multi_run"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut cards = String::new();
+    for warning in warnings {
+        let strategy = if show_strategy {
+            let label = html_escape(
+                warning
+                    .get("strategy")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            format!("<p class=\"warning-card-context\">{label}</p>")
+        } else {
+            String::new()
+        };
+        let note = warning.get("note").and_then(Value::as_str).unwrap_or("");
+        let note_html = if note.is_empty() {
+            String::new()
+        } else {
+            format!("<p class=\"warning-card-note\">{}</p>", html_escape(note))
+        };
+        let message = html_escape(warning.get("message").and_then(Value::as_str).unwrap_or(""));
+        cards.push_str(
+            "<article class=\"warning-card\">\
+             <div class=\"warning-card-icon\" aria-hidden=\"true\">⚠</div>\
+             <div class=\"warning-card-body\">",
+        );
+        cards.push_str(&strategy);
+        cards.push_str(&format!(
+            "<p class=\"warning-card-message\">{message}</p>{note_html}</div></article>"
+        ));
+    }
+    format!("<section class=\"warnings\" aria-label=\"Warnings\">{cards}</section>")
 }
 
 /// Top-of-report summary block: model/backend info plus headline numbers
