@@ -103,7 +103,7 @@ pub fn trace_replay_warnings(
         warnings.push(BenchmarkWarning {
             code: "trace_replay_late_queue".into(),
             message: format!(
-                "Trace replay queued {} conversations after their scheduled start (max {max_late:.1}s). The arrival pattern no longer matches the trace. Consider setting or increasing profile min_prefetch.",
+                "Trace replay queued {} conversations after their scheduled start (max {max_late:.1}s). The arrival pattern no longer matches the trace. Consider setting or increasing profile prefetch.",
                 late.len()
             ),
             observed: max_late,

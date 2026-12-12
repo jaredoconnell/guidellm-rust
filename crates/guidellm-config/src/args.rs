@@ -458,21 +458,24 @@ where
         None | Some(Value::Null) => Ok(MinPrefetch::Auto),
         Some(Value::String(mode)) if mode == "start" => Ok(MinPrefetch::Start),
         Some(Value::String(mode)) if mode == "scheduled" => Ok(MinPrefetch::Scheduled),
+        // Python's `prefetch="all"` loads every request from a finite dataset;
+        // the port spells that as `-1`.
+        Some(Value::String(mode)) if mode == "all" => Ok(MinPrefetch::Count(-1)),
         Some(Value::Number(number)) => {
             let Some(count) = number.as_i64() else {
                 return Err(serde::de::Error::custom(
-                    "min_prefetch must be 'start', 'scheduled', or an integer >= -1",
+                    "prefetch must be 'start', 'scheduled', 'all', or an integer >= -1",
                 ));
             };
             if count < -1 {
                 return Err(serde::de::Error::custom(
-                    "min_prefetch must be 'start', 'scheduled', or an integer >= -1",
+                    "prefetch must be 'start', 'scheduled', 'all', or an integer >= -1",
                 ));
             }
             Ok(MinPrefetch::Count(count))
         }
         _ => Err(serde::de::Error::custom(
-            "min_prefetch must be 'start', 'scheduled', or an integer >= -1",
+            "prefetch must be 'start', 'scheduled', 'all', or an integer >= -1",
         )),
     }
 }
@@ -500,7 +503,7 @@ where
     let value = Option::<Value>::deserialize(deserializer)?;
     if value.as_ref().is_some_and(|v| !v.is_null()) {
         return Err(serde::de::Error::custom(
-            "min_prefetch belongs on --profile (for example kind=replay,min_prefetch=start). It is no longer a data-loader option",
+            "prefetch belongs on --profile (for example kind=replay,prefetch=start). It is no longer a data-loader option",
         ));
     }
     Ok(())
@@ -530,6 +533,7 @@ pub enum ProfileArgs {
         rampup_duration: Option<f64>,
         #[serde(
             default,
+            rename = "prefetch",
             skip_serializing_if = "is_auto_prefetch",
             deserialize_with = "deserialize_min_prefetch",
             serialize_with = "serialize_min_prefetch"
@@ -560,6 +564,7 @@ pub enum ProfileArgs {
         rampup_duration: Option<f64>,
         #[serde(
             default,
+            rename = "prefetch",
             skip_serializing_if = "is_auto_prefetch",
             deserialize_with = "deserialize_min_prefetch",
             serialize_with = "serialize_min_prefetch"
@@ -574,6 +579,7 @@ pub enum ProfileArgs {
         schedule_turn: ScheduleTurn,
         #[serde(
             default,
+            rename = "prefetch",
             skip_serializing_if = "is_auto_prefetch",
             deserialize_with = "deserialize_min_prefetch",
             serialize_with = "serialize_min_prefetch"
@@ -604,6 +610,7 @@ pub enum ProfileArgs {
         rampup_duration: Option<f64>,
         #[serde(
             default,
+            rename = "prefetch",
             skip_serializing_if = "is_auto_prefetch",
             deserialize_with = "deserialize_min_prefetch",
             serialize_with = "serialize_min_prefetch"
@@ -641,6 +648,7 @@ pub enum ProfileArgs {
         rampup_duration: Option<f64>,
         #[serde(
             default,
+            rename = "prefetch",
             skip_serializing_if = "is_auto_prefetch",
             deserialize_with = "deserialize_min_prefetch",
             serialize_with = "serialize_min_prefetch"
@@ -680,6 +688,7 @@ pub enum ProfileArgs {
         rampup_duration: Option<f64>,
         #[serde(
             default,
+            rename = "prefetch",
             skip_serializing_if = "is_auto_prefetch",
             deserialize_with = "deserialize_min_prefetch",
             serialize_with = "serialize_min_prefetch"
@@ -716,6 +725,7 @@ pub enum ProfileArgs {
         rampup_duration: Option<f64>,
         #[serde(
             default,
+            rename = "prefetch",
             skip_serializing_if = "is_auto_prefetch",
             deserialize_with = "deserialize_min_prefetch",
             serialize_with = "serialize_min_prefetch"
@@ -754,6 +764,7 @@ pub struct RateProfileArgs {
     pub rampup_duration: Option<f64>,
     #[serde(
         default,
+        rename = "prefetch",
         skip_serializing_if = "is_auto_prefetch",
         deserialize_with = "deserialize_min_prefetch",
         serialize_with = "serialize_min_prefetch"
@@ -789,6 +800,7 @@ pub struct UsersProfileArgs {
     pub rampup_duration: Option<f64>,
     #[serde(
         default,
+        rename = "prefetch",
         skip_serializing_if = "is_auto_prefetch",
         deserialize_with = "deserialize_min_prefetch",
         serialize_with = "serialize_min_prefetch"
@@ -1480,6 +1492,13 @@ pub struct TraceDataArgs {
     pub max_session_wait: Option<f64>,
     #[serde(default)]
     pub min_concurrent_sessions: Option<u64>,
+    /// Delay sessions so at most this many overlap in steady state. Each
+    /// session after the first N starts when session i-N finishes on the
+    /// idle-gap critical path (recorded request durations), but never earlier
+    /// than its original start. Requires recorded durations; single-request
+    /// sessions without a duration are left in place.
+    #[serde(default)]
+    pub max_concurrent_sessions: Option<u64>,
     #[serde(default = "default_time_scale")]
     pub time_scale: f64,
     /// Calculate each parent turn's `requeue_delay` from recorded trace gaps.
@@ -1529,6 +1548,27 @@ impl TraceDataArgs {
 
     pub fn validate_filler(&self) -> Result<(), String> {
         validate_filler(self.filler, self.filler_path.as_deref())
+    }
+
+    /// Reject concurrent-session bounds outside their allowed range. Field
+    /// bounds (`>= 1`) are checked before the cross-field bound, matching
+    /// upstream Pydantic's `ge=1` then `model_validator` order.
+    pub fn validate_concurrent_sessions(&self) -> Result<(), String> {
+        if self.min_concurrent_sessions.is_some_and(|value| value < 1) {
+            return Err("min_concurrent_sessions must be >= 1".into());
+        }
+        if self.max_concurrent_sessions.is_some_and(|value| value < 1) {
+            return Err("max_concurrent_sessions must be >= 1".into());
+        }
+        if let (Some(min), Some(max)) = (self.min_concurrent_sessions, self.max_concurrent_sessions)
+        {
+            if min > max {
+                return Err(
+                    "min_concurrent_sessions cannot be greater than max_concurrent_sessions".into(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Merge trace-level `load_kwargs` into the nested `source`, matching Python
@@ -2153,7 +2193,7 @@ pub enum DataLoaderArgs {
         num_workers: u32,
         #[serde(default = "default_prefetch")]
         prefetch_factor: u32,
-        /// Rejected. `min_prefetch` moved to `--profile`.
+        /// Rejected. `prefetch` belongs on `--profile`.
         #[serde(
             default,
             skip_serializing,
@@ -2327,6 +2367,13 @@ impl BenchmarkArgs {
                 | DataArgs::Weka(WekaTraceArgs { trace: t, .. })
                 | DataArgs::Otel(OtelTraceArgs { trace: t, .. }) => {
                     t.validate_filler()?;
+                    t.validate_concurrent_sessions()?;
+                    if t.max_wait.is_some_and(|value| value <= 0.0) {
+                        return Err("trace max_wait must be > 0".into());
+                    }
+                    if t.max_session_wait.is_some_and(|value| value <= 0.0) {
+                        return Err("trace max_session_wait must be > 0".into());
+                    }
                     if t.copies < 1 {
                         return Err("trace copies must be >= 1".into());
                     }
@@ -2595,36 +2642,38 @@ mod tests {
         assert!(encoded.get("filler").is_none());
     }
 
-    /// Profiles accept start, scheduled, and counts at or above -1.
+    /// Profiles accept start, scheduled, all, and counts at or above -1.
     ///
     /// ## WRITTEN BY AI ##
     #[test]
-    fn profile_min_prefetch_accepts_modes_and_counts() {
+    fn profile_prefetch_accepts_modes_and_counts() {
         let start: ProfileArgs =
-            serde_json::from_str(r#"{"kind":"replay","min_prefetch":"start"}"#).unwrap();
+            serde_json::from_str(r#"{"kind":"replay","prefetch":"start"}"#).unwrap();
         assert_eq!(start.min_prefetch(), MinPrefetch::Start);
         let window: ProfileArgs =
-            serde_json::from_str(r#"{"kind":"concurrent","streams":1,"min_prefetch":"scheduled"}"#)
+            serde_json::from_str(r#"{"kind":"concurrent","streams":1,"prefetch":"scheduled"}"#)
                 .unwrap();
         assert_eq!(window.min_prefetch(), MinPrefetch::Scheduled);
         assert!(serde_json::from_str::<ProfileArgs>(
-            r#"{"kind":"synchronous","min_prefetch":"timeframe"}"#
+            r#"{"kind":"synchronous","prefetch":"timeframe"}"#
         )
         .is_err());
         let count: ProfileArgs =
-            serde_json::from_str(r#"{"kind":"synchronous","min_prefetch":3}"#).unwrap();
+            serde_json::from_str(r#"{"kind":"synchronous","prefetch":3}"#).unwrap();
         assert_eq!(count.min_prefetch(), MinPrefetch::Count(3));
         let all: ProfileArgs =
-            serde_json::from_str(r#"{"kind":"synchronous","min_prefetch":-1}"#).unwrap();
+            serde_json::from_str(r#"{"kind":"synchronous","prefetch":-1}"#).unwrap();
         assert_eq!(all.min_prefetch(), MinPrefetch::Count(-1));
+        let named_all: ProfileArgs =
+            serde_json::from_str(r#"{"kind":"synchronous","prefetch":"all"}"#).unwrap();
+        assert_eq!(named_all.min_prefetch(), MinPrefetch::Count(-1));
         let omitted: ProfileArgs = serde_json::from_str(r#"{"kind":"synchronous"}"#).unwrap();
         assert_eq!(omitted.min_prefetch(), MinPrefetch::Auto);
         assert!(
-            serde_json::from_str::<ProfileArgs>(r#"{"kind":"synchronous","min_prefetch":-2}"#)
-                .is_err()
+            serde_json::from_str::<ProfileArgs>(r#"{"kind":"synchronous","prefetch":-2}"#).is_err()
         );
         assert!(serde_json::from_str::<ProfileArgs>(
-            r#"{"kind":"synchronous","min_prefetch":"everything"}"#
+            r#"{"kind":"synchronous","prefetch":"everything"}"#
         )
         .is_err());
     }

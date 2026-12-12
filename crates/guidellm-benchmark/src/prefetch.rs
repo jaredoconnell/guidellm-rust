@@ -1,4 +1,4 @@
-//! Resolve a profile `min_prefetch` choice to the integer the feed waits on.
+//! Resolve a profile `prefetch` choice to the integer the feed waits on.
 //!
 //! `start` stays unset so the wait is still the greatest of the single worker,
 //! the strategy concurrency cap, and the time-zero trace count. `scheduled`
@@ -75,8 +75,8 @@ pub fn resolve_profile_prefetch(
         }
         if horizon.is_none() {
             return Err(
-                "min_prefetch=scheduled needs a max_requests, min_requests, or max_duration \
-                 constraint. Use min_prefetch=start or a conversation count instead."
+                "prefetch=scheduled needs a max_requests, min_requests, or max_duration \
+                 constraint. Use prefetch=start or a conversation count instead."
                     .into(),
             );
         }
@@ -88,7 +88,7 @@ pub fn resolve_profile_prefetch(
     };
     if !single_trace {
         if mode == MinPrefetch::Scheduled {
-            return Err("min_prefetch=scheduled applies to a single trace dataset \
+            return Err("prefetch=scheduled applies to a single trace dataset \
                  when max_requests or min_requests is not set."
                 .into());
         }
@@ -143,7 +143,7 @@ pub fn prefetch_progress_target(resolved: i64, schedule_length: Option<usize>) -
 pub fn reject_full_prefetch(explicit: Option<i64>, indefinite: bool) -> Result<(), String> {
     if explicit.is_some_and(|count| count < 0) && indefinite {
         return Err(
-            "min_prefetch=-1 preloads the entire dataset, but this data source \
+            "prefetch=-1 preloads the entire dataset, but this data source \
              does not end. Set profile min_prefetch to a positive count, or set \
              samples to a positive cap."
                 .into(),

@@ -279,6 +279,79 @@ async fn streamed_weka_matches_batch_requeue_delays() {
     let _ = std::fs::remove_file(path);
 }
 
+/// Streamed WEKA JSONL applies max_concurrent_sessions like the batch loader.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn streamed_weka_matches_batch_max_concurrent_sessions() {
+    let path = std::env::temp_dir().join(format!(
+        "guidellm-weka-stream-max-{}.jsonl",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        "{\"id\":\"c1\",\"requests\":[{\"t\":0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":5}]}\n\
+{\"id\":\"c2\",\"requests\":[{\"t\":0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":5}]}\n\
+{\"id\":\"c3\",\"requests\":[{\"t\":0,\"in\":2,\"out\":1,\"hash_ids\":[1],\"api_time\":5}]}\n",
+    )
+    .unwrap();
+    let raw = format!(
+        r#"{{"kind":"weka","source":{{"kind":"json_file","path":"{}"}},"hash_id_block_size":2,"max_concurrent_sessions":2}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let mut status = None;
+    let batch = guidellm_data::load_trace_graphs(&data, &WordTokenizer, 3, &mut status)
+        .await
+        .unwrap();
+    let opened = open_graph_source(
+        std::slice::from_ref(&data),
+        None,
+        None,
+        Arc::new(WordTokenizer),
+        3,
+        false,
+        &mut status,
+    )
+    .await
+    .unwrap();
+    let mut feed = GraphFeed::spawn(-1, 4096, opened.cycle, opened.source, opened.in_progress);
+    feed.wait_ready().unwrap();
+    let mut cursor = feed.cursor();
+    let mut streamed = Vec::new();
+    while let Some(graph) = cursor.next_graph() {
+        streamed.push(graph);
+    }
+    drop(cursor);
+    feed.join();
+    let stamps = |graphs: &[ConversationGraph]| {
+        let mut values = graphs
+            .iter()
+            .flat_map(|graph| {
+                graph.nodes.values().map(|node| {
+                    (
+                        graph.graph_id.clone(),
+                        node.node_id.clone(),
+                        node.settings.relative_timestamp,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        values.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        values
+    };
+    let batch_stamps = stamps(&batch);
+    assert_eq!(stamps(&streamed), batch_stamps);
+    assert_eq!(
+        batch_stamps
+            .iter()
+            .map(|(_, _, timestamp)| *timestamp)
+            .collect::<Vec<_>>(),
+        vec![Some(0.0), Some(0.0), Some(5.0)]
+    );
+    let _ = std::fs::remove_file(path);
+}
+
 fn n_turns(id: &str, n: usize) -> ConversationGraph {
     let turns = (0..n)
         .map(|i| {

@@ -133,7 +133,7 @@ pub fn resolve_to_single_benchmark(
                 a.extend(b.iter().copied());
                 if w1 != w2 || c1 != c2 || r1 != r2 || p1 != p2 {
                     return Err(OverrideError::Message(
-                        "profile warmup/cooldown/rampup/min_prefetch must match across overrides"
+                        "profile warmup/cooldown/rampup/prefetch must match across overrides"
                             .into(),
                     ));
                 }
@@ -152,7 +152,7 @@ pub fn resolve_to_single_benchmark(
                     || a.min_prefetch != b.min_prefetch
                 {
                     return Err(OverrideError::Message(
-                        "profile warmup/cooldown/rampup/min_prefetch must match across overrides"
+                        "profile warmup/cooldown/rampup/prefetch must match across overrides"
                             .into(),
                     ));
                 }
@@ -166,7 +166,7 @@ pub fn resolve_to_single_benchmark(
                     || a.min_prefetch != b.min_prefetch
                 {
                     return Err(OverrideError::Message(
-                        "profile warmup/cooldown/rampup/min_prefetch must match \
+                        "profile warmup/cooldown/rampup/prefetch must match \
                          across overrides"
                             .into(),
                     ));

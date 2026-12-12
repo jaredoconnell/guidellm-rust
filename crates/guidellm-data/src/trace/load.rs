@@ -55,13 +55,13 @@ pub fn build_trace_graphs_from_rows(
     let data_kind = trace_data_kind(data);
     match data {
         DataArgs::TraceSynthetic(cfg) => {
-            warn_missing_duration(rows, &cfg.duration_column());
+            warn_missing_duration(rows, cfg);
             replay(cfg, seed, data_kind, status, |copy_salt, _st| {
                 formats::trace_synthetic(rows, cfg, tokenizer, copy_salt)
             })
         }
         DataArgs::Mooncake(cfg) => {
-            warn_missing_duration(rows, &cfg.trace.duration_column());
+            warn_missing_duration(rows, &cfg.trace);
             let mut builder = formats::mooncake_builder(cfg, seed)?;
             replay(&cfg.trace, seed, data_kind, status, |copy_salt, _st| {
                 builder.reset(copy_salt);
@@ -69,7 +69,7 @@ pub fn build_trace_graphs_from_rows(
             })
         }
         DataArgs::Weka(cfg) => {
-            warn_missing_duration(rows, &cfg.trace.duration_column());
+            warn_missing_duration(rows, &cfg.trace);
             let mut builder = formats::weka_builder(cfg, seed)?;
             replay(&cfg.trace, seed, data_kind, status, |copy_salt, st| {
                 builder.reset(copy_salt);
@@ -77,7 +77,7 @@ pub fn build_trace_graphs_from_rows(
             })
         }
         DataArgs::Otel(cfg) => {
-            warn_missing_duration(rows, &cfg.trace.duration_column());
+            warn_missing_duration(rows, &cfg.trace);
             replay(&cfg.trace, seed, data_kind, status, |_salt, _st| {
                 formats::otel(rows, cfg)
             })
@@ -173,24 +173,33 @@ async fn load_trace_source_rows(
 }
 
 /// Emit a warning once per trace load if the configured duration column is
-/// absent, since `schedule_turn=idle_gap` and derived requeue delays would then
-/// treat every request as instantaneous rather than erroring (duration is
-/// optional, not required).
-fn warn_missing_duration(rows: &[Map<String, Value>], column: &str) {
+/// absent, since `schedule_turn=idle_gap`, derived requeue delays, and
+/// concurrent-session packing would then treat every request as instantaneous
+/// rather than erroring (duration is optional, not required).
+fn warn_missing_duration(rows: &[Map<String, Value>], cfg: &TraceDataArgs) {
+    let column = cfg.duration_column();
     let present = rows.iter().any(|row| {
-        row.contains_key(column)
+        row.contains_key(&column)
             || row
                 .get("requests")
                 .and_then(Value::as_array)
                 .is_some_and(|list| {
                     list.iter()
-                        .any(|item| item.as_object().is_some_and(|o| o.contains_key(column)))
+                        .any(|item| item.as_object().is_some_and(|o| o.contains_key(&column)))
                 })
     });
     if !present {
+        let packing =
+            if cfg.min_concurrent_sessions.is_some() || cfg.max_concurrent_sessions.is_some() {
+                " Concurrent-session packing cannot spread single-request sessions \
+             without recorded durations; add a duration column to enable \
+             min_concurrent_sessions/max_concurrent_sessions."
+            } else {
+                ""
+            };
         warn!(
             column,
-            "trace duration column is missing; schedule_turn=idle_gap and derived requeue delays will treat each request as instantaneous"
+            "trace duration column is missing; schedule_turn=idle_gap and derived requeue delays will treat each request as instantaneous.{packing}"
         );
     }
 }
@@ -211,7 +220,10 @@ pub(crate) struct ReplayApplier {
 impl ReplayApplier {
     pub(crate) fn new(cfg: &TraceDataArgs) -> Self {
         Self {
-            packer: SessionTiming::pack_only(cfg.min_concurrent_sessions),
+            packer: SessionTiming::pack_only(
+                cfg.min_concurrent_sessions,
+                cfg.max_concurrent_sessions,
+            ),
             scaler: SessionTiming::scale_only(cfg.time_scale),
             pass_offset: 0.0,
             copy_index: 0,
@@ -295,7 +307,8 @@ where
     info!(format, copies = cfg.copies, "building trace graphs");
     let build_started = Instant::now();
     let mut pass_offset = 0.0;
-    let mut packer = SessionTiming::pack_only(cfg.min_concurrent_sessions);
+    let mut packer =
+        SessionTiming::pack_only(cfg.min_concurrent_sessions, cfg.max_concurrent_sessions);
     let scaler = SessionTiming::scale_only(cfg.time_scale);
     let mut graphs = Vec::new();
     for copy_index in 0..cfg.copies {

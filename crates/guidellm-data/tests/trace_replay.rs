@@ -134,6 +134,43 @@ async fn session_wait_caps_and_copies() {
     assert!(second_copy + 1e-9 >= t1);
 }
 
+/// max_concurrent_sessions staggers overlapping rows by recorded duration.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn max_concurrent_sessions_delays_overlapping_sessions() {
+    let row = "{\"timestamp\":0,\"input_length\":1,\"output_length\":1,\"duration\":10}\n";
+    let path = write_jsonl("max-concurrent.jsonl", &row.repeat(4));
+    let raw = format!(
+        r#"{{"kind":"trace_synthetic","source":{{"kind":"json_file","path":"{}"}},"max_concurrent_sessions":2}}"#,
+        path.display()
+    );
+    let data: DataArgs = serde_json::from_str(&raw).unwrap();
+    let graphs = load_trace_test_graphs(&data, &WordTokenizer, 7).await;
+
+    assert_eq!(graphs.len(), 4);
+    let timestamps: Vec<f64> = graphs
+        .iter()
+        .map(|graph| {
+            graph
+                .nodes
+                .values()
+                .next()
+                .unwrap()
+                .settings
+                .relative_timestamp
+                .unwrap()
+        })
+        .collect();
+    for (index, expected) in [0.0, 0.0, 10.0, 10.0].iter().enumerate() {
+        assert!(
+            (timestamps[index] - expected).abs() < 1e-9,
+            "graph {index}: expected {expected}, got {}",
+            timestamps[index]
+        );
+    }
+}
+
 /// Mooncake reuses a hash id and isolates tables across copies.
 ///
 /// ## WRITTEN BY AI ##

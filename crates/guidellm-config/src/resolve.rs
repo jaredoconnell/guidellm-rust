@@ -230,8 +230,8 @@ impl RunSpec {
 }
 
 /// Reject profile-level think-time keys removed when users moved to dataset
-/// `requeue_delay`. Configs and saved reports stay permissive so Python files
-/// (which may carry `prefetch`) still load.
+/// `requeue_delay`. Only the CLI path is checked; configs and saved reports
+/// stay permissive so Python files still load.
 fn reject_removed_profile_fields(value: &Value) -> Result<(), ScenarioError> {
     let Some(object) = value.as_object() else {
         return Ok(());
@@ -244,6 +244,11 @@ fn reject_removed_profile_fields(value: &Value) -> Result<(), ScenarioError> {
             "Invalid value for '--profile': think_time fields were removed; \
              think time comes from the dataset (synthetic_text delay* options)"
                 .into(),
+        ));
+    }
+    if object.contains_key("min_prefetch") {
+        return Err(ScenarioError::Validation(
+            "Invalid value for '--profile': min_prefetch was renamed to prefetch".into(),
         ));
     }
     Ok(())

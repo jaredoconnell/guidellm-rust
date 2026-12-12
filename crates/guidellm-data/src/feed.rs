@@ -421,7 +421,7 @@ impl FeedCursor {
                 let prefetch_factor = self.inner.prefetch_factor;
                 warn!(
                     prefetch_factor,
-                    "data loader buffer exhausted; data loading is the bottleneck. Increase prefetch_factor, or set profile min_prefetch=-1 to build the dataset before the run"
+                    "data loader buffer exhausted; data loading is the bottleneck. Increase prefetch_factor, or set profile prefetch=-1 to build the dataset before the run"
                 );
             }
             state = self.inner.cv.wait(state).unwrap_or_else(|e| e.into_inner());

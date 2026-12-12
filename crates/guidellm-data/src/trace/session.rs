@@ -15,6 +15,7 @@ pub struct SessionTiming {
     pub max_wait: Option<f64>,
     pub max_session_wait: Option<f64>,
     pub min_concurrent_sessions: Option<u64>,
+    pub max_concurrent_sessions: Option<u64>,
     pub time_scale: f64,
     last_session_end: Option<f64>,
     first_session_start: Option<f64>,
@@ -27,6 +28,7 @@ impl SessionTiming {
             max_wait,
             max_session_wait,
             min_concurrent_sessions: None,
+            max_concurrent_sessions: None,
             time_scale: 1.0,
             last_session_end: None,
             first_session_start: None,
@@ -34,11 +36,15 @@ impl SessionTiming {
         }
     }
 
-    pub fn pack_only(min_concurrent_sessions: Option<u64>) -> Self {
+    pub fn pack_only(
+        min_concurrent_sessions: Option<u64>,
+        max_concurrent_sessions: Option<u64>,
+    ) -> Self {
         Self {
             max_wait: None,
             max_session_wait: None,
             min_concurrent_sessions,
+            max_concurrent_sessions,
             time_scale: 1.0,
             last_session_end: None,
             first_session_start: None,
@@ -51,6 +57,7 @@ impl SessionTiming {
             max_wait: None,
             max_session_wait: None,
             min_concurrent_sessions: None,
+            max_concurrent_sessions: None,
             time_scale,
             last_session_end: None,
             first_session_start: None,
@@ -69,36 +76,76 @@ impl SessionTiming {
         }
     }
 
-    /// Shift this session earlier so at least `min_concurrent_sessions`
-    /// sessions overlap at any point, packing sessions tighter together
-    /// while preserving each session's internal relative timing.
+    /// Place this session on shared lanes for min/max concurrent limits.
+    ///
+    /// The first `min` sessions start together when min is set; each later
+    /// session may start when session `i - min` ends, but not later than its
+    /// current start. When max is set, session `i` starts no earlier than
+    /// session `i - max` ends. Min pull runs before max delay. Sessions with no
+    /// recorded duration and no timestamp spread are not shifted, but still
+    /// consume a placement slot.
     pub fn apply_pack(&mut self, graph: &mut ConversationGraphData) {
-        let Some(target_count) = self.min_concurrent_sessions else {
+        if self.min_concurrent_sessions.is_none() && self.max_concurrent_sessions.is_none() {
             return;
-        };
-        let Some((session_start, session_end)) = session_bounds(graph) else {
+        }
+        // Immutable pass: occupancy bounds must be computed before any mutation.
+        let Some((session_start, session_end)) = session_occupancy_bounds(graph) else {
             return;
         };
         if session_end == session_start {
+            // Instantaneous (single-turn, zero-duration) session: packing cannot
+            // overlap without collapsing distinct arrivals. Leave the start.
             if self.first_session_start.is_none() {
                 self.first_session_start = Some(session_start);
             }
             self.placed_session_ends.push(session_end);
             return;
         }
-        let target_start = if self.placed_session_ends.is_empty() {
-            self.first_session_start = Some(session_start);
-            session_start
-        } else if (self.placed_session_ends.len() as u64) < target_count {
-            self.first_session_start.unwrap_or(session_start)
-        } else {
-            let idx = self.placed_session_ends.len() - target_count as usize;
-            self.placed_session_ends[idx]
-        };
-        let new_start = session_start.min(target_start);
-        shift_session(graph, session_start - new_start);
-        self.placed_session_ends
-            .push(new_start + (session_end - session_start));
+
+        let mut new_start = self.packed_session_start(session_start);
+        if new_start < session_start {
+            // relative_timestamp is non-negative, so cap the pull at the
+            // session's earliest raw timestamp instead of producing negatives.
+            let earliest_raw = graph_min_timestamp(graph).unwrap_or(0.0);
+            let shift = (session_start - new_start).min(earliest_raw.max(0.0));
+            if shift > 0.0 {
+                shift_session(graph, shift);
+            }
+            new_start = session_start - shift;
+        } else if new_start > session_start {
+            shift_graph_timestamps(graph, new_start - session_start);
+        }
+
+        let duration = session_end - session_start;
+        self.placed_session_ends.push(new_start + duration);
+    }
+
+    /// Compute the packed start for a non-instantaneous session. Min pull runs
+    /// first, then max delay.
+    fn packed_session_start(&mut self, session_start: f64) -> f64 {
+        let mut new_start = session_start;
+        if let Some(min_count) = self.min_concurrent_sessions {
+            if self.placed_session_ends.is_empty() {
+                self.first_session_start = Some(session_start);
+            } else {
+                let min_target = if (self.placed_session_ends.len() as u64) < min_count {
+                    self.first_session_start.unwrap_or(session_start)
+                } else {
+                    self.placed_session_ends[self.placed_session_ends.len() - min_count as usize]
+                };
+                new_start = new_start.min(min_target);
+            }
+        }
+        if let Some(max_count) = self.max_concurrent_sessions {
+            if self.placed_session_ends.len() as u64 >= max_count {
+                // Lanes are indexed by placement order, not earliest free end,
+                // so unequal durations can wait longer than strictly necessary.
+                let max_target =
+                    self.placed_session_ends[self.placed_session_ends.len() - max_count as usize];
+                new_start = new_start.max(max_target);
+            }
+        }
+        new_start
     }
 
     /// Scale all timestamps and recorded durations by `time_scale` (applied
@@ -263,6 +310,92 @@ fn session_bounds(graph: &ConversationGraphData) -> Option<(f64, f64)> {
     Some((graph_min_timestamp(graph)?, graph_max_timestamp(graph)?))
 }
 
+/// Earliest effective start and idle-gap completion time for one session.
+///
+/// Port of upstream `_session_occupancy_bounds`. Runs a monotone fixpoint over
+/// parent dependencies: one pass per turn covers the longest chain even when
+/// children precede parents; a malformed cycle stops silently at the bound
+/// `len + 1` iterations, exactly like upstream.
+fn session_occupancy_bounds(graph: &ConversationGraphData) -> Option<(f64, f64)> {
+    let turns_by_id: HashMap<&str, &ConversationTurnData> = graph
+        .turns
+        .iter()
+        .map(|turn| (turn.node_id.as_str(), turn))
+        .collect();
+    let mut completions: HashMap<&str, f64> = HashMap::new();
+    let mut starts: HashMap<&str, f64> = HashMap::new();
+
+    for _ in 0..=graph.turns.len() {
+        let mut changed = false;
+        for turn in &graph.turns {
+            let Some(turn_start) = timestamp(turn) else {
+                continue;
+            };
+            let effective_start = idle_gap_turn_start(turn, turn_start, &turns_by_id, &completions);
+            starts.insert(turn.node_id.as_str(), effective_start);
+            let completion = effective_start + duration(turn);
+            if completions
+                .get(turn.node_id.as_str())
+                .is_none_or(|previous| completion > *previous)
+            {
+                completions.insert(turn.node_id.as_str(), completion);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let timestamps: Vec<f64> = graph.turns.iter().filter_map(timestamp).collect();
+    if timestamps.is_empty() {
+        return None;
+    }
+    let session_start = starts
+        .values()
+        .copied()
+        .reduce(f64::min)
+        .or_else(|| timestamps.into_iter().reduce(f64::min))?;
+    let session_end = completions
+        .values()
+        .copied()
+        .reduce(f64::max)
+        .unwrap_or(session_start);
+    Some((session_start, session_end))
+}
+
+/// Earliest start for `turn` given parent completions on the trace timeline.
+/// Port of upstream `_idle_gap_turn_start`.
+fn idle_gap_turn_start(
+    turn: &ConversationTurnData,
+    turn_start: f64,
+    turns_by_id: &HashMap<&str, &ConversationTurnData>,
+    completions: &HashMap<&str, f64>,
+) -> f64 {
+    if turn.parents.is_empty() {
+        return turn_start;
+    }
+    let mut parent_starts = Vec::new();
+    for parent in &turn.parents {
+        let Some(parent_turn) = turns_by_id.get(parent.parent_node_id.as_str()) else {
+            continue;
+        };
+        let Some(parent_start) = timestamp(parent_turn) else {
+            continue;
+        };
+        let Some(parent_completion) = completions.get(parent.parent_node_id.as_str()).copied()
+        else {
+            continue;
+        };
+        let gap = turn_start - parent_start - duration(parent_turn);
+        parent_starts.push(parent_completion + gap.max(0.0));
+    }
+    parent_starts
+        .into_iter()
+        .reduce(f64::max)
+        .unwrap_or(turn_start)
+}
+
 fn shift_session(graph: &mut ConversationGraphData, trim: f64) {
     if trim <= 0.0 {
         return;
@@ -344,6 +477,26 @@ mod tests {
             graph_id: None,
             turns,
         }
+    }
+
+    /// Sessions whose turns are independent (no parent links).
+    fn timed(timestamps: &[f64], durations: &[f64]) -> ConversationGraphData {
+        let turns = timestamps
+            .iter()
+            .zip(durations)
+            .enumerate()
+            .map(|(index, (timestamp, duration))| {
+                turn(&format!("n{index}"), &[], Some(*timestamp), Some(*duration))
+            })
+            .collect();
+        ConversationGraphData {
+            graph_id: None,
+            turns,
+        }
+    }
+
+    fn graph_timestamps(graph: &ConversationGraphData) -> Vec<Option<f64>> {
+        graph.turns.iter().map(timestamp).collect()
     }
 
     fn delay(graph: &ConversationGraphData, node_id: &str) -> Option<f64> {
@@ -505,5 +658,289 @@ mod tests {
         calculate_requeue_delays(&mut graph);
 
         assert_eq!(delay(&graph, "n0"), None);
+    }
+
+    fn assert_timestamps(graph: &ConversationGraphData, expected: &[f64]) {
+        let actual = graph_timestamps(graph);
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            let actual = actual.expect("timestamp");
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "expected {expected}, got {actual}"
+            );
+        }
+    }
+
+    /// max staggers equal sessions that all start together into waves of N.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_staggers_equal_sessions_starting_together() {
+        let mut sessions: Vec<ConversationGraphData> =
+            (0..4).map(|_| timed(&[0.0, 10.0], &[0.0, 0.0])).collect();
+        let mut timing = SessionTiming::pack_only(None, Some(2));
+        for session in &mut sessions {
+            timing.apply_pack(session);
+        }
+
+        assert_timestamps(&sessions[0], &[0.0, 10.0]);
+        assert_timestamps(&sessions[1], &[0.0, 10.0]);
+        assert_timestamps(&sessions[2], &[10.0, 20.0]);
+        assert_timestamps(&sessions[3], &[10.0, 20.0]);
+    }
+
+    /// Sessions already within the max cap keep their original starts.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_does_not_delay_when_overlap_below_cap() {
+        let mut first = timed(&[0.0, 40.0], &[0.0, 0.0]);
+        let mut second = timed(&[0.0, 10.0], &[0.0, 0.0]);
+        let mut timing = SessionTiming::pack_only(None, Some(2));
+        timing.apply_pack(&mut first);
+        timing.apply_pack(&mut second);
+
+        assert_timestamps(&first, &[0.0, 40.0]);
+        assert_timestamps(&second, &[0.0, 10.0]);
+    }
+
+    /// Delaying shifts a max-capped session as a unit.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_preserves_intra_session_spacing() {
+        let mut first = timed(&[0.0, 10.0], &[0.0, 0.0]);
+        let mut second = timed(&[0.0, 5.0, 10.0], &[0.0, 0.0, 0.0]);
+        let mut timing = SessionTiming::pack_only(None, Some(1));
+        timing.apply_pack(&mut first);
+        timing.apply_pack(&mut second);
+
+        assert_timestamps(&second, &[10.0, 15.0, 20.0]);
+    }
+
+    /// Unset limits leave every session start unchanged.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn pack_unset_is_noop() {
+        let mut first = timed(&[0.0, 10.0], &[0.0, 0.0]);
+        let mut second = timed(&[0.0, 10.0], &[0.0, 0.0]);
+        let mut timing = SessionTiming::pack_only(None, None);
+        timing.apply_pack(&mut first);
+        timing.apply_pack(&mut second);
+
+        assert_timestamps(&first, &[0.0, 10.0]);
+        assert_timestamps(&second, &[0.0, 10.0]);
+    }
+
+    /// Zero-duration single-turn sessions keep distinct arrivals under max.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_does_not_collapse_zero_duration_sessions() {
+        let mut sessions: Vec<ConversationGraphData> = [0.0, 0.5, 0.0, 0.5]
+            .iter()
+            .map(|timestamp| timed(&[*timestamp], &[0.0]))
+            .collect();
+        let mut timing = SessionTiming::pack_only(None, Some(2));
+        for session in &mut sessions {
+            timing.apply_pack(session);
+        }
+
+        assert_timestamps(&sessions[0], &[0.0]);
+        assert_timestamps(&sessions[1], &[0.5]);
+        assert_timestamps(&sessions[2], &[0.0]);
+        assert_timestamps(&sessions[3], &[0.5]);
+    }
+
+    /// Single-turn sessions with a recorded duration hold their lane.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_staggers_single_turn_sessions_by_recorded_duration() {
+        let mut sessions: Vec<ConversationGraphData> =
+            (0..4).map(|_| timed(&[0.0], &[10.0])).collect();
+        let mut timing = SessionTiming::pack_only(None, Some(2));
+        for session in &mut sessions {
+            timing.apply_pack(session);
+        }
+
+        assert_timestamps(&sessions[0], &[0.0]);
+        assert_timestamps(&sessions[1], &[0.0]);
+        assert_timestamps(&sessions[2], &[10.0]);
+        assert_timestamps(&sessions[3], &[10.0]);
+    }
+
+    /// A serial chain at one timestamp holds its lane for the summed duration.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_holds_lane_for_serial_chain_with_equal_timestamps() {
+        let mut first = chain(&[0.0, 0.0], &[5.0, 3.0]);
+        let mut second = timed(&[0.0], &[1.0]);
+        let mut timing = SessionTiming::pack_only(None, Some(1));
+        timing.apply_pack(&mut first);
+        timing.apply_pack(&mut second);
+
+        assert_timestamps(&second, &[8.0]);
+    }
+
+    /// Parallel branches extend occupancy to the longest completion time.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_holds_lane_for_longest_parallel_branch() {
+        let mut first = ConversationGraphData {
+            graph_id: None,
+            turns: vec![
+                turn("root", &[], Some(0.0), Some(2.0)),
+                turn("left", &["root"], Some(10.0), Some(5.0)),
+                turn("right", &["root"], Some(10.0), Some(8.0)),
+            ],
+        };
+        let mut second = timed(&[0.0], &[1.0]);
+        let mut timing = SessionTiming::pack_only(None, Some(1));
+        timing.apply_pack(&mut first);
+        timing.apply_pack(&mut second);
+
+        assert_timestamps(&second, &[18.0]);
+    }
+
+    /// The occupancy fixpoint converges when children precede parents.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_holds_lane_for_reversed_parent_chain() {
+        let mut first = chain(&[0.0, 0.0], &[5.0, 3.0]);
+        first.turns.reverse();
+        let mut second = timed(&[0.0], &[1.0]);
+        let mut timing = SessionTiming::pack_only(None, Some(1));
+        timing.apply_pack(&mut first);
+        timing.apply_pack(&mut second);
+
+        assert_timestamps(&second, &[8.0]);
+    }
+
+    /// Lane order follows placement, so a third session waits for the first.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_waits_for_insertion_lane_predecessor_with_unequal_durations() {
+        let mut sessions = vec![
+            timed(&[0.0], &[100.0]),
+            timed(&[0.0], &[1.0]),
+            timed(&[0.0], &[1.0]),
+        ];
+        let mut timing = SessionTiming::pack_only(None, Some(2));
+        for session in &mut sessions {
+            timing.apply_pack(session);
+        }
+
+        assert_timestamps(&sessions[2], &[100.0]);
+    }
+
+    /// min packs a sequential trace onto N lanes.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn min_pulls_sequential_trace() {
+        let mut sessions = vec![
+            timed(&[0.0, 10.0], &[0.0, 0.0]),
+            timed(&[20.0, 30.0], &[0.0, 0.0]),
+            timed(&[40.0, 50.0], &[0.0, 0.0]),
+        ];
+        let mut timing = SessionTiming::pack_only(Some(2), Some(4));
+        for session in &mut sessions {
+            timing.apply_pack(session);
+        }
+
+        assert_timestamps(&sessions[0], &[0.0, 10.0]);
+        assert_timestamps(&sessions[1], &[0.0, 10.0]);
+        assert_timestamps(&sessions[2], &[10.0, 20.0]);
+    }
+
+    /// max staggers simultaneous sessions after the min pull has run.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_delays_simultaneous_trace() {
+        let mut sessions: Vec<ConversationGraphData> =
+            (0..5).map(|_| timed(&[0.0, 10.0], &[0.0, 0.0])).collect();
+        let mut timing = SessionTiming::pack_only(Some(2), Some(4));
+        for session in &mut sessions {
+            timing.apply_pack(session);
+        }
+
+        for session in &sessions[..4] {
+            assert_timestamps(session, &[0.0, 10.0]);
+        }
+        assert_timestamps(&sessions[4], &[10.0, 20.0]);
+    }
+
+    /// min holds a lane until the recorded idle-gap completion.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn min_holds_lane_until_recorded_completion() {
+        let mut first = chain(&[0.0, 10.0], &[5.0, 5.0]);
+        let mut second = chain(&[100.0, 110.0], &[5.0, 5.0]);
+        let mut timing = SessionTiming::pack_only(Some(1), None);
+        timing.apply_pack(&mut first);
+        timing.apply_pack(&mut second);
+
+        assert_timestamps(&second, &[15.0, 25.0]);
+    }
+
+    /// The min pull never makes timestamps negative.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn min_earlier_shift_is_clamped_at_zero() {
+        let mut first = timed(&[0.0], &[1.0]);
+        let mut second = ConversationGraphData {
+            graph_id: None,
+            turns: vec![
+                turn("n0", &[], Some(5.0), Some(1.0)),
+                turn("n1", &["n0"], Some(2.0), Some(1.0)),
+            ],
+        };
+        let mut timing = SessionTiming::pack_only(Some(1), None);
+        timing.apply_pack(&mut first);
+        timing.apply_pack(&mut second);
+
+        assert_timestamps(&second, &[3.0, 0.0]);
+    }
+
+    /// A later copy fills an open lane under min.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn pack_after_copy_placement_min_fills_open_lanes() {
+        let mut first = timed(&[0.0, 10.0], &[0.0, 0.0]);
+        let mut second = timed(&[0.0, 10.0], &[0.0, 0.0]);
+        let mut timing = SessionTiming::pack_only(Some(2), None);
+        timing.apply_pack(&mut first);
+        shift_graph_timestamps(&mut second, 10.0);
+        timing.apply_pack(&mut second);
+
+        assert_timestamps(&first, &[0.0, 10.0]);
+        assert_timestamps(&second, &[0.0, 10.0]);
+    }
+
+    /// A later copy placed at the prior end is delayed when max is one.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn pack_after_copy_placement_max_delays() {
+        let mut first = timed(&[0.0, 10.0], &[0.0, 0.0]);
+        let mut second = timed(&[0.0, 10.0], &[0.0, 0.0]);
+        let mut timing = SessionTiming::pack_only(None, Some(1));
+        timing.apply_pack(&mut first);
+        shift_graph_timestamps(&mut second, 10.0);
+        timing.apply_pack(&mut second);
+
+        assert_timestamps(&first, &[0.0, 10.0]);
+        assert_timestamps(&second, &[10.0, 20.0]);
     }
 }

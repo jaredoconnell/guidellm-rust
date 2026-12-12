@@ -489,6 +489,121 @@ fn trace_calculate_requeue_delay_defaults_true_and_serializes_only_when_false() 
     assert!(!trace.calculate_requeue_delay);
 }
 
+/// Trace max_concurrent_sessions survives CLI ArgString parsing.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn trace_max_concurrent_sessions_parses_from_arg_string() {
+    let (_, value) = cli_field(
+        "data",
+        "kind=weka,source.kind=json_file,source.path=traces.jsonl,max_context_len=150000,max_concurrent_sessions=30",
+    )
+    .unwrap();
+    let data: guidellm_config::DataArgs = serde_json::from_value(value).unwrap();
+    let guidellm_config::DataArgs::Weka(cfg) = data else {
+        panic!("expected weka");
+    };
+    assert_eq!(cfg.trace.max_concurrent_sessions, Some(30));
+    assert_eq!(cfg.trace.min_concurrent_sessions, None);
+}
+
+/// The profile `prefetch` key is the same as Python's and round-trips.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn profile_prefetch_is_the_python_id() {
+    use guidellm_config::MinPrefetch;
+
+    let zero: ProfileArgs = serde_json::from_str(r#"{"kind":"replay","prefetch":0}"#).unwrap();
+    assert_eq!(zero.min_prefetch(), MinPrefetch::Count(0));
+    assert_eq!(
+        serde_json::to_value(&zero).unwrap()["prefetch"],
+        serde_json::json!(0)
+    );
+    let all: ProfileArgs = serde_json::from_str(r#"{"kind":"replay","prefetch":"all"}"#).unwrap();
+    assert_eq!(all.min_prefetch(), MinPrefetch::Count(-1));
+    let start: ProfileArgs =
+        serde_json::from_str(r#"{"kind":"replay","prefetch":"start"}"#).unwrap();
+    assert_eq!(start.min_prefetch(), MinPrefetch::Start);
+    let explicit: ProfileArgs = serde_json::from_str(r#"{"kind":"replay","prefetch":3}"#).unwrap();
+    assert_eq!(explicit.min_prefetch(), MinPrefetch::Count(3));
+    assert_eq!(
+        serde_json::to_value(&explicit).unwrap()["prefetch"],
+        serde_json::json!(3)
+    );
+}
+
+/// The old port-only `min_prefetch` CLI key now points at `prefetch`.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn profile_min_prefetch_is_rejected_with_rename_hint() {
+    let spec = RunSpec {
+        backend: Some(
+            "kind=openai_http,target=http://localhost:8000,validate_backend=false".into(),
+        ),
+        profile: Some("kind=replay,min_prefetch=0".into()),
+        data: vec!["kind=synthetic_text,prompt_tokens=1".into()],
+        constraints: vec!["kind=max_requests,count=1".into()],
+        outputs: vec!["kind=console".into()],
+        ..Default::default()
+    };
+    let err = build_run_scenario(&spec).unwrap_err().to_string();
+    assert!(
+        err.contains("min_prefetch was renamed to prefetch"),
+        "unexpected error: {err}"
+    );
+}
+
+fn trace_scenario(data: &str) -> Result<BenchmarkScenario, String> {
+    let mut fields = Map::new();
+    let (k, v) = cli_field("backend", "kind=openai_http,target=http://localhost:8000").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field("profile", "kind=replay").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list("data", &[data.to_string()]).unwrap();
+    fields.insert(k, v);
+    fields.insert(
+        "tokenizer".into(),
+        serde_json::json!({"kind":"huggingface_auto","model":"gpt2"}),
+    );
+    BenchmarkScenario::merge_cli(None, fields, vec![]).map_err(|err| err.to_string())
+}
+
+/// Concurrent-session bounds reject zero and min above max.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn trace_concurrent_session_bounds_validate() {
+    let base = "kind=trace_synthetic,source.kind=json_file,source.path=traces.jsonl";
+    let err = trace_scenario(&format!("{base},max_concurrent_sessions=0")).unwrap_err();
+    assert!(
+        err.contains("max_concurrent_sessions must be >= 1"),
+        "unexpected error: {err}"
+    );
+
+    let err = trace_scenario(&format!("{base},min_concurrent_sessions=0")).unwrap_err();
+    assert!(
+        err.contains("min_concurrent_sessions must be >= 1"),
+        "unexpected error: {err}"
+    );
+
+    let err = trace_scenario(&format!(
+        "{base},min_concurrent_sessions=4,max_concurrent_sessions=2"
+    ))
+    .unwrap_err();
+    assert!(
+        err.contains("min_concurrent_sessions cannot be greater than max_concurrent_sessions"),
+        "unexpected error: {err}"
+    );
+
+    let scenario = trace_scenario(&format!(
+        "{base},min_concurrent_sessions=2,max_concurrent_sessions=4"
+    ))
+    .unwrap();
+    scenario.spec.validate().unwrap();
+}
+
 /// Top-level trace `load_kwargs` merge into a nested Hugging Face `source`.
 ///
 /// ## WRITTEN BY AI ##
@@ -611,7 +726,7 @@ fn users_override_rejects_mismatched_rampup() {
     let err = BenchmarkScenario::merge_cli(None, fields, overrides).unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("warmup/cooldown/rampup/min_prefetch must match"),
+        msg.contains("warmup/cooldown/rampup/prefetch must match"),
         "unexpected error: {msg}"
     );
 }
