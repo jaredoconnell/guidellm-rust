@@ -23,6 +23,9 @@ pub(crate) struct Scan {
     pub audio_parts: u64,
     pub audio_seconds: f64,
     pub detokenize_len: u64,
+    pub modalities_seen: bool,
+    pub modalities_audio: bool,
+    pub modalities_text: bool,
 }
 
 impl Default for Scan {
@@ -43,6 +46,9 @@ impl Default for Scan {
             audio_parts: 0,
             audio_seconds: 0.0,
             detokenize_len: 0,
+            modalities_seen: false,
+            modalities_audio: false,
+            modalities_text: false,
         }
     }
 }
@@ -86,6 +92,7 @@ enum Key {
     Stop,
     Tokens,
     InputAudio,
+    Modalities,
 }
 
 /// Character class used by [`Tok`] to collapse consecutive same-class
@@ -252,6 +259,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self, key: Key) -> Result<(), ScanError> {
+        if key == Key::Modalities {
+            return self.parse_modalities();
+        }
         self.i += 1;
         let outer = self.counting_tokens;
         if key == Key::Tokens {
@@ -283,6 +293,69 @@ impl<'a> Parser<'a> {
             self.tools_depth -= 1;
         }
         Ok(())
+    }
+
+    fn parse_modalities(&mut self) -> Result<(), ScanError> {
+        self.i += 1;
+        self.scan.modalities_seen = true;
+        loop {
+            self.skip_ws()?;
+            if self.peek()? == b']' {
+                self.i += 1;
+                return Ok(());
+            }
+            if self.peek()? == b'"' {
+                let value = self.parse_string_value()?;
+                match value.as_str() {
+                    "audio" => self.scan.modalities_audio = true,
+                    "text" => self.scan.modalities_text = true,
+                    _ => {}
+                }
+            } else {
+                self.parse_value(Key::Other)?;
+            }
+            self.skip_ws()?;
+            match self.peek()? {
+                b',' => self.i += 1,
+                b']' => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                _ => return Err(ScanError),
+            }
+        }
+    }
+
+    fn parse_string_value(&mut self) -> Result<String, ScanError> {
+        if self.peek()? != b'"' {
+            return Err(ScanError);
+        }
+        self.i += 1;
+        let mut out = String::new();
+        while let Some(byte) = self.s.get(self.i).copied() {
+            self.i += 1;
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let Some(escaped) = self.s.get(self.i).copied() else {
+                        return Err(ScanError);
+                    };
+                    self.i += 1;
+                    match escaped {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        _ => return Err(ScanError),
+                    }
+                }
+                byte if byte < 0x80 => out.push(byte as char),
+                _ => return Err(ScanError),
+            }
+        }
+        Err(ScanError)
     }
 
     fn parse_key(&mut self) -> Result<Key, ScanError> {
@@ -324,6 +397,7 @@ impl<'a> Parser<'a> {
                     b"stop" => Key::Stop,
                     b"tokens" => Key::Tokens,
                     b"input_audio" => Key::InputAudio,
+                    b"modalities" => Key::Modalities,
                     _ => Key::Other,
                 });
             }

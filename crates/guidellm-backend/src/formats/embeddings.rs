@@ -34,6 +34,7 @@ pub(crate) fn decode(data: &Value) -> Decoded {
         usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
         response_metrics: None,
         usage_style: UsageStyle::Embeddings,
+        audio_events: Vec::new(),
     }
 }
 

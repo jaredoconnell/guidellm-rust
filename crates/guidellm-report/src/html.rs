@@ -49,9 +49,13 @@ const MODALITIES: &[(&str, &[(&str, &str)])] = &[
         "audio",
         &[
             ("tokens", "Tokens"),
-            ("samples", "Samples"),
+            ("samples", "Frames"),
             ("seconds", "Seconds"),
             ("bytes", "Bytes"),
+            ("ttfp_ms", "TTFP (ms)"),
+            ("rtf", "RTF"),
+            ("underrun_seconds", "Underrun (seconds)"),
+            ("continuity_ok_rate", "Continuity OK rate (0-1)"),
         ],
     ),
     (
@@ -611,10 +615,12 @@ fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
                 let input_p95 = input.get("p95").cloned().unwrap_or(Value::Null);
                 let output_mean = output.get("mean").cloned().unwrap_or(Value::Null);
                 let output_p95 = output.get("p95").cloned().unwrap_or(Value::Null);
-                if [&input_mean, &input_p95, &output_mean, &output_p95]
+                let values = [&input_mean, &input_p95, &output_mean, &output_p95];
+                let all_null = values.iter().all(|v| v.is_null());
+                let all_zero = values
                     .iter()
-                    .all(|v| v.is_null() || v.as_f64() == Some(0.0))
-                {
+                    .all(|v| v.is_null() || v.as_f64() == Some(0.0));
+                if all_null || (*modality != "audio" && all_zero) {
                     continue;
                 }
                 let strategy = run
@@ -637,14 +643,60 @@ fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
                 }));
             }
         }
-        if !metrics_out.is_empty() {
-            modality_sections.insert(
-                (*modality).to_string(),
-                json!({
-                    "label": title_modality(modality),
-                    "metrics": metrics_out,
-                }),
-            );
+        if !metrics_out.is_empty() || *modality == "audio" {
+            let mut section = json!({
+                "label": title_modality(modality),
+                "metrics": metrics_out,
+            });
+            if *modality == "audio" {
+                let summary_rows: Vec<Value> = benchmarks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, benchmark)| {
+                        let run = runs.get(index);
+                        let audio = benchmark
+                            .get("metrics")
+                            .and_then(|metrics| metrics.get("audio"))?;
+                        let seconds = audio
+                            .pointer("/seconds/output/successful")
+                            .filter(|dist| {
+                                dist.get("count").and_then(Value::as_u64).unwrap_or(0) > 0
+                            })
+                            .and_then(|dist| dist.get("total_sum"))
+                            .and_then(Value::as_f64);
+                        let throughput = audio.get("audio_throughput").and_then(Value::as_f64);
+                        let aggregate_rtf = audio.get("aggregate_rtf").and_then(Value::as_f64);
+                        if seconds.is_none() && throughput.is_none() && aggregate_rtf.is_none() {
+                            return None;
+                        }
+                        let strategy = run
+                            .and_then(|r| r.get("label").or_else(|| r.get("strategy")))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        Some(json!({
+                            "strategy": strategy,
+                            "generated_audio_s": seconds,
+                            "measurement_duration_s": benchmark.get("duration"),
+                            "audio_throughput": throughput,
+                            "aggregate_rtf": aggregate_rtf,
+                        }))
+                    })
+                    .collect();
+                if !summary_rows.is_empty() {
+                    section["summary_rows"] = Value::Array(summary_rows);
+                }
+            }
+            if section
+                .get("metrics")
+                .and_then(Value::as_array)
+                .is_some_and(|metrics| !metrics.is_empty())
+                || section
+                    .get("summary_rows")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rows| !rows.is_empty())
+            {
+                modality_sections.insert((*modality).to_string(), section);
+            }
         }
     }
 
@@ -712,14 +764,14 @@ fn python_modality_attr(metrics: &Value, modality: &str, attr: &str) -> Map<Stri
     let mut entry = Map::new();
     let metric_obj = metrics.pointer(&format!("/{modality}/{attr}"));
     for side in ["input", "output"] {
-        if let Some(side_entry) = side_stats(metric_obj, side) {
+        if let Some(side_entry) = side_stats(metric_obj, side, modality) {
             entry.insert(side.to_string(), side_entry);
         }
     }
     entry
 }
 
-fn side_stats(metric_obj: Option<&Value>, side: &str) -> Option<Value> {
+fn side_stats(metric_obj: Option<&Value>, side: &str, modality: &str) -> Option<Value> {
     let dist = metric_obj?.get(side)?;
     let successful = select_distribution(Some(dist), "successful")?;
     let mean_val = successful.get("mean").and_then(Value::as_f64);
@@ -731,7 +783,11 @@ fn side_stats(metric_obj: Option<&Value>, side: &str) -> Option<Value> {
         .get("count")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    if count <= 0.0 && mean_val.unwrap_or(0.0) == 0.0 {
+    if count <= 0.0 {
+        return None;
+    }
+    // Audio keeps measured zeros; other modalities skip all-zero rows.
+    if modality != "audio" && mean_val.unwrap_or(0.0) == 0.0 && p95_val.unwrap_or(0.0) == 0.0 {
         return None;
     }
     Some(json!({

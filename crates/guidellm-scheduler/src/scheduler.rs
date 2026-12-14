@@ -1044,6 +1044,54 @@ async fn execute_graph(
                     .await
             };
 
+            // Deferred audio work runs once per response, after the network
+            // stream ends, and before DAG history clones the response.
+            let outcome = match outcome {
+                Ok(mut outcome) => {
+                    if let Some(capture) = outcome.response.audio_capture.take() {
+                        let timings = outcome.info.timings.clone();
+                        let expected_complete = outcome.info.status == RequestStatus::Completed;
+                        let measured_seconds = outcome.response.output_metrics.audio_seconds;
+                        match tokio::task::spawn_blocking(move || {
+                            guidellm_backend::finalize_audio(
+                                capture,
+                                &timings,
+                                expected_complete,
+                                measured_seconds,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(mut audio)) => {
+                                let has_text = outcome.response.text.is_some()
+                                    || outcome.response.reasoning_text.is_some()
+                                    || outcome.response.tool_calls.is_some();
+                                audio.audio_only = !audio.media.is_empty() && !has_text;
+                                if outcome.response.text.is_none() {
+                                    if let Some(text) = audio.transcript_text.clone() {
+                                        outcome.response.text = Some(text);
+                                    }
+                                }
+                                if !audio.media.is_empty() {
+                                    outcome.response.output_media = Some(audio.media.clone());
+                                }
+                                outcome.response.audio = Some(audio);
+                            }
+                            Ok(Err(err)) => {
+                                outcome.info.status = RequestStatus::Errored;
+                                outcome.info.error = Some(err.to_string());
+                            }
+                            Err(err) => {
+                                outcome.info.status = RequestStatus::Errored;
+                                outcome.info.error = Some(format!("audio finalizer failed: {err}"));
+                            }
+                        }
+                    }
+                    Ok(outcome)
+                }
+                Err(err) => Err(err),
+            };
+
             let info = match outcome {
                 Ok(outcome) => {
                     let mut info = outcome.info;

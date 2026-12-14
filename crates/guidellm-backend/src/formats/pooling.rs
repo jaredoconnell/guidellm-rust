@@ -47,6 +47,7 @@ pub(crate) fn decode(data: &Value) -> Decoded {
         usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
         response_metrics: data.get("metrics").filter(|v| !v.is_null()).cloned(),
         usage_style: UsageStyle::Chat,
+        audio_events: Vec::new(),
     }
 }
 

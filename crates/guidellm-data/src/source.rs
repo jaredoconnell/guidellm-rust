@@ -17,6 +17,7 @@ use crate::feed::{GraphSource, VecSource};
 use crate::files::load_columnar_rows;
 use crate::load_progress::LoadStatus;
 use crate::synthetic::SyntheticTextGenerator;
+use crate::synthetic_audio::SyntheticAudioGenerator;
 use crate::tar_samples::read_tar_prompts;
 use crate::trace::load::{hf_snapshot_paths, load_pooling_graphs, load_trace_graphs};
 use crate::trace::weka_stream::{paths_are_jsonl, weka_start_offsets, WekaJsonlSource};
@@ -40,6 +41,16 @@ struct SyntheticSource {
 }
 
 impl GraphSource for SyntheticSource {
+    fn next_graph(&mut self) -> Result<Option<ConversationGraph>, DataError> {
+        self.generator.next_graph().map(Some)
+    }
+}
+
+struct SyntheticAudioSource {
+    generator: SyntheticAudioGenerator,
+}
+
+impl GraphSource for SyntheticAudioSource {
     fn next_graph(&mut self) -> Result<Option<ConversationGraph>, DataError> {
         self.generator.next_graph().map(Some)
     }
@@ -110,6 +121,18 @@ pub async fn open_graph_source(
             Vec::new(),
         );
         // A positive samples cap makes the source finite. Otherwise it never ends.
+        opened.indefinite = samples.is_none();
+        return Ok(opened);
+    }
+    if let DataArgs::SyntheticAudio(cfg) = first {
+        let generator = SyntheticAudioGenerator::new(cfg.clone(), seed)?;
+        let mut opened = finish(
+            SyntheticAudioSource { generator },
+            samples,
+            cycle,
+            idle_progress(),
+            Vec::new(),
+        );
         opened.indefinite = samples.is_none();
         return Ok(opened);
     }

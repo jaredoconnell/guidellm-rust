@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use futures::stream;
+use guidellm_audio::encode_pcm16_wav;
 use http_body::Body;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -227,7 +229,7 @@ impl State {
             (method.as_str(), path.as_str()),
             (
                 "POST",
-                "/v1/chat/completions" | "/v1/completions" | "/v1/responses"
+                "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/audio/speech"
             )
         );
         if generation && self.over_fail_limit() {
@@ -251,6 +253,7 @@ impl State {
             ("POST", "/v1/audio/transcriptions" | "/v1/audio/translations") => {
                 json(StatusCode::OK, full(self.templates.audio.clone()))
             }
+            ("POST", "/v1/audio/speech") => self.audio_speech(request).await,
             ("POST", "/v1/chat/completions") => self.generate(request, FrameSet::Chat).await,
             ("POST", "/v1/completions") => self.generate(request, FrameSet::Completions).await,
             ("POST", "/v1/responses") => self.generate(request, FrameSet::Responses).await,
@@ -360,6 +363,11 @@ impl State {
             };
             completion_tokens(&self.config, cap)
         };
+        if scan.modalities_audio && !scan.tool_choice_required {
+            return self
+                .finish_audio_chat(scan.stream, !scan.modalities_text, &scan)
+                .await;
+        }
         // Responses usage rides on response.completed even when the client omits
         // stream_options. Chat and completions follow include_usage.
         let include_usage = scan.include_usage || matches!(frames, FrameSet::Responses);
@@ -420,6 +428,244 @@ impl State {
                 sse(self.paced_stream(frames, tokens, usage, include_usage))
             }
         }
+    }
+
+    /// `/v1/audio/speech`: raw WAV/PCM, raw streaming, or SSE.
+    async fn audio_speech(&self, request: Request<Incoming>) -> Response<RespBody> {
+        let body = match self.read_body(request).await {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return json(
+                StatusCode::BAD_REQUEST,
+                full(error_body("Invalid JSON in request body")),
+            );
+        };
+        let Some(body) = value.as_object() else {
+            return json(
+                StatusCode::BAD_REQUEST,
+                full(error_body("Expected a JSON object")),
+            );
+        };
+        let response_format = body
+            .get("response_format")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("wav");
+        if !matches!(response_format, "wav" | "pcm") {
+            return json(
+                StatusCode::BAD_REQUEST,
+                full(error_body("Mock speech supports wav and pcm")),
+            );
+        }
+        let sample_rate = body
+            .get("sample_rate")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(16_000);
+        let Ok(sample_rate) = u32::try_from(sample_rate) else {
+            return json(
+                StatusCode::BAD_REQUEST,
+                full(error_body("sample_rate must be a positive integer")),
+            );
+        };
+        if sample_rate == 0 {
+            return json(
+                StatusCode::BAD_REQUEST,
+                full(error_body("sample_rate must be a positive integer")),
+            );
+        }
+        let stream_format = body
+            .get("stream_format")
+            .and_then(serde_json::Value::as_str);
+        let stream = body
+            .get("stream")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let streaming = matches!(stream_format, Some("audio" | "sse")) || stream;
+
+        let pcm = mock_pcm(sample_rate, 0.4);
+        let wav = encode_pcm16_wav(&pcm, sample_rate, 1).unwrap_or_default();
+        let mime = if response_format == "wav" {
+            "audio/wav"
+        } else {
+            "audio/pcm"
+        };
+
+        if !streaming {
+            return with_speech_headers(
+                respond(
+                    StatusCode::OK,
+                    mime,
+                    full(Bytes::from(if response_format == "wav" {
+                        wav
+                    } else {
+                        pcm
+                    })),
+                ),
+                sample_rate,
+            );
+        }
+
+        if stream_format == Some("audio") {
+            let mut data = if response_format == "wav" {
+                wav.clone()
+            } else {
+                pcm.clone()
+            };
+            if response_format == "wav" {
+                // `wav` already contains the header and all PCM.
+                data = wav;
+            }
+            return with_speech_headers(
+                respond(StatusCode::OK, mime, full(Bytes::from(data))),
+                sample_rate,
+            );
+        }
+
+        let half = pcm.len() / 2;
+        let mut packets = vec![pcm[..half].to_vec(), pcm[half..].to_vec()];
+        if response_format == "wav" {
+            let header = wav
+                .get(..wav.len().saturating_sub(pcm.len()))
+                .unwrap_or(&[])
+                .to_vec();
+            if let Some(first) = packets.first_mut() {
+                let mut with_header = header;
+                with_header.extend_from_slice(first);
+                *first = with_header;
+            }
+        }
+        let mut events = String::new();
+        for packet in &packets {
+            let payload = packet.clone();
+            let event = serde_json::json!({
+                "type": "speech.audio.delta",
+                "audio": STANDARD.encode(payload),
+                "response_format": response_format,
+                "sample_rate": sample_rate,
+                "channels": 1,
+            });
+            events.push_str(&format!("event: speech.audio.delta\ndata: {event}\n\n"));
+        }
+        let done = serde_json::json!({
+            "type": "speech.audio.done",
+            "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "input_token_details": {"text_tokens": 0, "audio_tokens": 0},
+            },
+        });
+        events.push_str(&format!("event: speech.audio.done\ndata: {done}\n\n"));
+        sse(full(Bytes::from(events)))
+    }
+
+    /// Chat-completions audio output for `modalities` containing `"audio"`.
+    async fn finish_audio_chat(
+        &self,
+        stream: bool,
+        audio_only: bool,
+        scan: &crate::scan::Scan,
+    ) -> Response<RespBody> {
+        let sample_rate = 32_000u32;
+        let pcm = mock_pcm(sample_rate, 0.4);
+        let wav = encode_pcm16_wav(&pcm, sample_rate, 1).unwrap_or_default();
+        let completion_tokens = if audio_only { 0 } else { 2 };
+        let prompt_tokens = scan.text_tokens;
+        let usage = serde_json::json!({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        });
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+
+        if !stream {
+            let payload = serde_json::json!({
+                "id": "chatcmpl-mock-audio",
+                "object": "chat.completion",
+                "created": created,
+                "model": self.config.model,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": if audio_only { serde_json::Value::Null } else { serde_json::json!("mock") },
+                        "audio": {
+                            "id": "audio-mock",
+                            "data": STANDARD.encode(&wav),
+                            "transcript": "",
+                        },
+                    },
+                    "audio_metadata": {
+                        "format": "wav",
+                        "sample_rate_hz": sample_rate,
+                        "frame_count": pcm.len() / 2,
+                        "channels": 1,
+                    },
+                    "finish_reason": "stop",
+                }],
+                "usage": usage,
+            });
+            return json(StatusCode::OK, full(Bytes::from(payload.to_string())));
+        }
+
+        let half = pcm.len() / 2;
+        let halves = [&pcm[..half], &pcm[half..]];
+        let mut chunks = String::new();
+        if !audio_only {
+            let text = serde_json::json!({
+                "id": "chatcmpl-mock-audio",
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": self.config.model,
+                "choices": [{"index": 0, "delta": {"content": "mock"}, "finish_reason": null}],
+            });
+            chunks.push_str(&format!("data: {text}\n\n"));
+        }
+        for packet in halves {
+            let packet_wav = encode_pcm16_wav(packet, sample_rate, 1).unwrap_or_default();
+            let chunk = serde_json::json!({
+                "id": "chatcmpl-mock-audio",
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": self.config.model,
+                "modality": "audio",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": STANDARD.encode(packet_wav)},
+                    "audio_metadata": {
+                        "format": "wav",
+                        "sample_rate_hz": sample_rate,
+                        "frame_count": packet.len() / 2,
+                        "channels": 1,
+                    },
+                    "finish_reason": null,
+                }],
+            });
+            chunks.push_str(&format!("data: {chunk}\n\n"));
+        }
+        let finish = serde_json::json!({
+            "id": "chatcmpl-mock-audio",
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": self.config.model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        });
+        chunks.push_str(&format!("data: {finish}\n\n"));
+        let usage_chunk = serde_json::json!({
+            "id": "chatcmpl-mock-audio",
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": self.config.model,
+            "choices": [],
+            "usage": usage,
+        });
+        chunks.push_str(&format!("data: {usage_chunk}\n\n"));
+        chunks.push_str("data: [DONE]\n\n");
+        sse(full(Bytes::from(chunks)))
     }
 
     /// One static tool-call frame, then the same finish/usage tail as an empty
@@ -612,6 +858,35 @@ async fn sleep_if(delay: Duration) {
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
+}
+
+fn mock_pcm(sample_rate: u32, seconds: f64) -> Vec<u8> {
+    let frames = (sample_rate as f64 * seconds).round().max(1.0) as usize;
+    vec![0u8; frames * 2]
+}
+
+fn with_speech_headers(mut response: Response<RespBody>, sample_rate: u32) -> Response<RespBody> {
+    let headers = response.headers_mut();
+    if let Ok(value) = hyper::header::HeaderValue::from_str(&sample_rate.to_string()) {
+        headers.insert("X-Audio-Sample-Rate", value);
+    }
+    headers.insert(
+        "X-Audio-Channels",
+        hyper::header::HeaderValue::from_static("1"),
+    );
+    headers.insert(
+        "x-vllm-omni-input-text-tokens",
+        hyper::header::HeaderValue::from_static("0"),
+    );
+    headers.insert(
+        "x-vllm-omni-input-audio-tokens",
+        hyper::header::HeaderValue::from_static("0"),
+    );
+    headers.insert(
+        "x-vllm-omni-output-tokens",
+        hyper::header::HeaderValue::from_static("0"),
+    );
+    response
 }
 
 fn full(bytes: Bytes) -> RespBody {

@@ -38,6 +38,15 @@ pub struct UsageMetrics {
     pub video_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
+    /// Aggregate token total used only when no per-modality counts exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unclassified_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_samples: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
     /// Output tokens on a tool-only completion (no assistant text).
@@ -116,6 +125,23 @@ impl UsageMetrics {
         }
     }
 
+    /// Sum known modality tokens; fall back to the unclassified aggregate.
+    ///
+    /// Mirrors upstream `UsageMetrics.total_tokens`: a known zero wins, and a
+    /// stored aggregate is only used when there are no modality counts.
+    pub fn known_total_tokens(&self) -> Option<u64> {
+        let known = [
+            self.text_tokens,
+            self.image_tokens,
+            self.video_tokens,
+            self.audio_tokens,
+        ];
+        if known.iter().any(Option::is_some) {
+            return Some(known.into_iter().flatten().sum());
+        }
+        self.unclassified_total_tokens.or(self.total_tokens)
+    }
+
     /// Overlay fields set on `other` onto `self` (`other` wins when present).
     /// Used to merge a backend-reported usage onto an estimated one.
     pub fn merge_prefer_other(&mut self, other: &UsageMetrics) {
@@ -128,8 +154,29 @@ impl UsageMetrics {
         if other.text_characters.is_some() {
             self.text_characters = other.text_characters;
         }
+        if other.image_tokens.is_some() {
+            self.image_tokens = other.image_tokens;
+        }
+        if other.audio_tokens.is_some() {
+            self.audio_tokens = other.audio_tokens;
+        }
+        if other.video_tokens.is_some() {
+            self.video_tokens = other.video_tokens;
+        }
+        if other.audio_samples.is_some() {
+            self.audio_samples = other.audio_samples;
+        }
+        if other.audio_seconds.is_some() {
+            self.audio_seconds = other.audio_seconds;
+        }
+        if other.audio_bytes.is_some() {
+            self.audio_bytes = other.audio_bytes;
+        }
         if other.total_tokens.is_some() {
             self.total_tokens = other.total_tokens;
+        }
+        if other.unclassified_total_tokens.is_some() {
+            self.unclassified_total_tokens = other.unclassified_total_tokens;
         }
         if other.cached_tokens.is_some() {
             self.cached_tokens = other.cached_tokens;
@@ -144,7 +191,7 @@ impl UsageMetrics {
             self.tool_call_count = other.tool_call_count;
         }
         if self.total_tokens.is_none() {
-            self.total_tokens = self.text_tokens;
+            self.total_tokens = self.known_total_tokens();
         }
     }
 }
@@ -204,6 +251,13 @@ pub struct GenerationRequest {
     /// vLLM `/pooling` object (`data` plus optional `priority`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pooling: Option<Value>,
+    /// Audio inputs for this turn (voice-clone reference audio or chat
+    /// `input_audio` parts). Not serialized; pre-encoded base64 is cached.
+    #[serde(skip)]
+    pub audio: Vec<crate::AudioInput>,
+    /// Reference transcript paired with voice-clone audio.
+    #[serde(skip)]
+    pub ref_text: Option<String>,
 }
 
 fn new_request_id() -> String {
@@ -213,15 +267,21 @@ fn new_request_id() -> String {
 impl GenerationRequest {
     /// Build a standard single-turn text request with an estimated token budget.
     pub fn new(text: impl Into<String>, prompt_tokens: u64, output_tokens: Option<u64>) -> Self {
+        let text = text.into();
+        let mut input_metrics = UsageMetrics::from_text_tokens(prompt_tokens);
+        if !text.is_empty() {
+            input_metrics.text_words = Some(text.split_whitespace().count() as u64);
+            input_metrics.text_characters = Some(text.chars().count() as u64);
+        }
         Self {
             request_id: new_request_id(),
             turn_type: TurnType::Standard,
             arguments: GenerationRequestArguments::default(),
-            input_metrics: UsageMetrics::from_text_tokens(prompt_tokens),
+            input_metrics,
             output_metrics: output_tokens
                 .map(UsageMetrics::from_text_tokens)
                 .unwrap_or_default(),
-            text: Some(text.into()),
+            text: Some(text),
             prefix: None,
             messages: None,
             skip_backend: false,
@@ -229,6 +289,8 @@ impl GenerationRequest {
             tool_choice: None,
             tool_responses: Vec::new(),
             pooling: None,
+            audio: Vec::new(),
+            ref_text: None,
         }
     }
 }
@@ -269,6 +331,10 @@ pub struct RequestTimings {
     pub first_request_iteration: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_token_iteration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_audio_iteration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_audio_iteration: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_output_token_iteration: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

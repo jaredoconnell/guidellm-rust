@@ -1,0 +1,18 @@
+[package]
+name = "guidellm-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust audio synthesis, WAV/PCM layout, and codec helpers for GuideLLM Rust"
+
+[dependencies]
+guidellm-schemas = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+flacenc = { workspace = true }
+hound = { workspace = true }
+rand = { workspace = true }
+rusty_mp3 = { workspace = true }
+serde = { workspace = true }
+symphonia = { workspace = true }
+thiserror = { workspace = true }

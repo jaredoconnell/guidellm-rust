@@ -1,14 +1,17 @@
 //! `openai_http` backend: chat + text completions with cancel-safe usage.
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures::StreamExt;
 use guidellm_config::{OpenaiHttpBackendArgs, RequestFormat, BLANK};
 use guidellm_schemas::{
-    GenerationRequest, GenerationRequestArguments, GenerationResponse, RequestInfo, RequestStatus,
-    ToolCall, ToolCallFunction, ToolResultMessage, TurnType, UsageMetrics,
-    DEFAULT_SYNTHETIC_TOOL_RESPONSE, TOOL_CALL_MISSING_STOP,
+    AudioCapture, AudioMetadata, CaptureMode, CapturedChatAudio, CapturedChunk, CapturedEvent,
+    GenerationRequest, GenerationRequestArguments, GenerationResponse, OutputMetricPolicy,
+    RequestInfo, RequestStatus, ToolCall, ToolCallFunction, ToolResultMessage, TurnType,
+    UsageMetrics, DEFAULT_SYNTHETIC_TOOL_RESPONSE, TOOL_CALL_MISSING_STOP,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use reqwest::Client;
@@ -196,6 +199,48 @@ fn raise_nofile_limit() {
 
 /// A generation request after applying `extras` (method/stream/headers/params/
 /// body/files/content), ready to send and record in `request_args`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseMode {
+    Json,
+    RawBody,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    Lines,
+    RawBytes,
+}
+
+/// Endpoint-independent audio hints captured once per request.
+#[derive(Debug, Clone, Default)]
+struct AudioRequestContext {
+    sample_rate_hint: Option<u32>,
+    channels_hint: Option<u32>,
+    requested_format: String,
+    stream_format: Option<String>,
+    audio_requested: bool,
+    speech: bool,
+}
+
+impl AudioRequestContext {
+    fn capture(&self, mode: CaptureMode, streaming: bool) -> AudioCapture {
+        AudioCapture {
+            mode,
+            sample_rate_hint: self.sample_rate_hint,
+            channels_hint: self.channels_hint,
+            requested_format: if self.requested_format.is_empty() {
+                "wav".into()
+            } else {
+                self.requested_format.clone()
+            },
+            stream_format: self.stream_format.clone(),
+            audio_requested: self.audio_requested,
+            streaming,
+            speech: self.speech,
+        }
+    }
+}
+
 struct PreparedRequest {
     body: Value,
     stream: bool,
@@ -204,6 +249,10 @@ struct PreparedRequest {
     params: Option<Map<String, Value>>,
     files: Option<Map<String, Value>>,
     content: Option<Map<String, Value>>,
+    response_mode: ResponseMode,
+    stream_mode: StreamMode,
+    output_policy: OutputMetricPolicy,
+    audio: AudioRequestContext,
 }
 
 /// Effective streaming flag: `extras.stream` overrides `args.stream`.
@@ -280,8 +329,51 @@ impl OpenaiHttpBackend {
         request: &GenerationRequest,
         history: &[HistoryMessage],
     ) -> Result<PreparedRequest, BackendError> {
-        let (body, mut stream) = self.build_body(request, history)?;
         let extras = self.args.extras.as_ref();
+        let format = self.args.request_format;
+        let (body, mut stream, response_mode, stream_mode, output_policy, audio) = if format
+            == RequestFormat::AudioSpeech
+        {
+            let (body, stream, audio) = self.build_speech_body(request)?;
+            let stream_mode = if audio.stream_format.as_deref() == Some("audio") {
+                StreamMode::RawBytes
+            } else {
+                StreamMode::Lines
+            };
+            (
+                body,
+                stream,
+                ResponseMode::RawBody,
+                stream_mode,
+                OutputMetricPolicy::ServerOnly,
+                audio,
+            )
+        } else {
+            let (body, stream) = self.build_body(request, history)?;
+            let audio = AudioRequestContext {
+                sample_rate_hint: self.args.audio_output_sample_rate,
+                channels_hint: self.args.audio_output_channels,
+                requested_format: body
+                    .pointer("/audio/format")
+                    .and_then(Value::as_str)
+                    .unwrap_or("wav")
+                    .to_string(),
+                stream_format: None,
+                audio_requested: body
+                    .get("modalities")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.iter().any(|item| item.as_str() == Some("audio"))),
+                speech: false,
+            };
+            (
+                body,
+                stream,
+                ResponseMode::Json,
+                StreamMode::Lines,
+                OutputMetricPolicy::AllowRequestFallback,
+                audio,
+            )
+        };
         if let Some(extra_stream) = extras.and_then(|extras| extras.stream) {
             stream = extra_stream;
         }
@@ -293,7 +385,112 @@ impl OpenaiHttpBackend {
             params: extras.and_then(|extras| extras.params.clone()),
             files: extras.and_then(|extras| extras.files.clone()),
             content: extras.and_then(|extras| extras.content.clone()),
+            response_mode,
+            stream_mode,
+            output_policy,
+            audio,
         })
+    }
+
+    /// Build the `/v1/audio/speech` body plus its streaming mode and audio hints.
+    fn build_speech_body(
+        &self,
+        request: &GenerationRequest,
+    ) -> Result<(Value, bool, AudioRequestContext), BackendError> {
+        if request.turn_type != TurnType::Standard {
+            return Err(BackendError::Other(
+                "SpeechRequestHandler does not support multiturn".into(),
+            ));
+        }
+
+        let mut body = Map::new();
+        if !self.args.model.is_empty() {
+            body.insert("model".into(), json!(self.args.model));
+        }
+        let mut text_parts = Vec::new();
+        if let Some(prefix) = request.prefix.as_deref().filter(|text| !text.is_empty()) {
+            text_parts.push(prefix);
+        }
+        if let Some(text) = request.text.as_deref().filter(|text| !text.is_empty()) {
+            text_parts.push(text);
+        }
+        if !text_parts.is_empty() {
+            body.insert("input".into(), json!(text_parts.join(" ")));
+        }
+
+        let mut references = Vec::new();
+        for audio in &request.audio {
+            if audio.data.is_empty() {
+                return Err(BackendError::Other(
+                    "Reference audio must contain non-empty bytes".into(),
+                ));
+            }
+            let format = if audio.format.is_empty() {
+                "wav"
+            } else {
+                audio.format.as_str()
+            };
+            let payload = audio
+                .payload_base64
+                .clone()
+                .unwrap_or_else(|| STANDARD.encode(&audio.data));
+            references.push(format!("data:audio/{format};base64,{payload}"));
+        }
+        if let Some(reference) = references.first() {
+            let value = if references.len() == 1 {
+                json!(reference)
+            } else {
+                json!(references)
+            };
+            body.insert("ref_audio".into(), value);
+        }
+
+        let max_new_tokens = request.output_metrics.text_tokens.or(self.args.max_tokens);
+        if let Some(tokens) = max_new_tokens {
+            body.insert("max_new_tokens".into(), json!(tokens));
+        }
+        if let Some(ref_text) = request.ref_text.as_deref().filter(|text| !text.is_empty()) {
+            body.insert("ref_text".into(), json!(ref_text));
+        }
+
+        // Extras merge last so they can override input/ref_audio/ref_text/limits.
+        apply_extras_body(&mut body, self.args.extras.as_ref());
+
+        let response_format = body
+            .get("response_format")
+            .and_then(Value::as_str)
+            .unwrap_or("wav")
+            .to_string();
+        let stream_format = body
+            .get("stream_format")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut stream = false;
+        match stream_format.as_deref() {
+            Some("audio") => stream = true,
+            Some("sse") => {
+                stream = true;
+                body.insert("stream".into(), json!(true));
+            }
+            _ => {
+                if let Some(explicit) = body.get("stream").and_then(Value::as_bool) {
+                    stream = explicit;
+                } else if self.args.stream {
+                    stream = true;
+                    body.insert("stream".into(), json!(true));
+                }
+            }
+        }
+
+        let audio = AudioRequestContext {
+            sample_rate_hint: self.args.audio_output_sample_rate,
+            channels_hint: self.args.audio_output_channels,
+            requested_format: response_format,
+            stream_format,
+            audio_requested: false,
+            speech: true,
+        };
+        Ok((Value::Object(body), stream, audio))
     }
 
     /// Body plus whether this call should read an SSE stream.
@@ -332,12 +529,12 @@ impl OpenaiHttpBackend {
                 build_pooling_body(&self.args, request),
                 effective_stream(&self.args),
             )),
-            RequestFormat::AudioTranscriptions | RequestFormat::AudioTranslations => {
-                Err(BackendError::UnsupportedFormat(
-                    "audio request formats are accepted in saved configs but not executed by this port"
-                        .into(),
-                ))
-            }
+            RequestFormat::AudioTranscriptions
+            | RequestFormat::AudioTranslations
+            | RequestFormat::AudioSpeech => Err(BackendError::UnsupportedFormat(
+                "audio request formats are accepted in saved configs but not executed by this port"
+                    .into(),
+            )),
         }
     }
 }
@@ -591,6 +788,40 @@ fn injection_tool_messages(
 /// Build the `/v1/chat/completions` request body: replays history (or uses
 /// `request.messages` verbatim if recorded), appends tool-result messages for
 /// an injection turn, and sets length caps unless this turn expects tool calls.
+/// User content for chat: text parts plus any `input_audio` parts.
+fn chat_user_content(
+    text: Option<&str>,
+    audio: &[guidellm_schemas::AudioInput],
+    extras: Option<&Map<String, Value>>,
+) -> Option<Value> {
+    let text = text.filter(|text| !text.is_empty());
+    if audio.is_empty() {
+        return text.map(|text| text_content_parts(text, extras));
+    }
+    let mut parts = Vec::new();
+    if let Some(text) = text {
+        if let Value::Array(text_parts) = text_content_parts(text, extras) {
+            parts.extend(text_parts);
+        }
+    }
+    for item in audio {
+        let payload = item
+            .payload_base64
+            .clone()
+            .unwrap_or_else(|| STANDARD.encode(&item.data));
+        let format = if item.format.is_empty() {
+            "wav"
+        } else {
+            item.format.as_str()
+        };
+        parts.push(json!({
+            "type": "input_audio",
+            "input_audio": {"data": payload, "format": format},
+        }));
+    }
+    Some(Value::Array(parts))
+}
+
 fn build_chat_body(
     args: &OpenaiHttpBackendArgs,
     request: &GenerationRequest,
@@ -616,10 +847,12 @@ fn build_chat_body(
         for message in history {
             messages.push(history_message_json(message, content_extras));
         }
-        if let Some(text) = &request.text {
+        if let Some(content) =
+            chat_user_content(request.text.as_deref(), &request.audio, content_extras)
+        {
             messages.push(json!({
                 "role": "user",
-                "content": text_content_parts(text, content_extras),
+                "content": content,
             }));
         }
         messages
@@ -764,9 +997,37 @@ struct StreamState {
     request_start: Option<f64>,
     /// Partial tool calls keyed by stream index.
     tool_calls: Vec<ToolCall>,
+    /// Cheap audio capture for deferred finalization.
+    audio_events: Vec<CapturedEvent>,
+    /// Arrival timestamp of the chunk currently being processed.
+    arrival_s: f64,
+    audio_requested: bool,
+    choice_finished: bool,
+    stream_done: bool,
+    request_iterations: u64,
+    first_request_iteration: Option<f64>,
+    last_request_iteration: Option<f64>,
 }
 
 impl StreamState {
+    /// Compile text/tool output and attach any cheap audio capture.
+    fn into_response(
+        mut self,
+        request: &GenerationRequest,
+        history: &[HistoryMessage],
+        usage_style: UsageStyle,
+        audio: &AudioRequestContext,
+        policy: OutputMetricPolicy,
+    ) -> GenerationResponse {
+        let mut response = self.compile(request, history, usage_style);
+        response.output_policy = policy;
+        if !self.audio_events.is_empty() || self.audio_requested {
+            let events = std::mem::take(&mut self.audio_events);
+            response.audio_capture = Some(audio.capture(CaptureMode::Sse { events }, true));
+        }
+        response
+    }
+
     /// Process one SSE `data:` line. Returns `Ok(true)` once the stream is done
     /// (`[DONE]` sentinel for chat/completions, or the Responses step `done`
     /// flag), and `Err` when the response violates the completion contract.
@@ -787,6 +1048,10 @@ impl StreamState {
         }
         let data = line.trim_start_matches("data:").trim();
         if data == "[DONE]" {
+            if is_chat && (self.audio_requested || !self.audio_events.is_empty()) {
+                self.stream_done = true;
+                self.audio_events.push(CapturedEvent::ChatDone);
+            }
             return Ok(true);
         }
         let Ok(chunk) = serde_json::from_str::<Value>(data) else {
@@ -811,17 +1076,94 @@ impl StreamState {
                 self.response_metrics = Some(metrics.clone());
             }
         }
-        let content = if is_chat {
+
+        let audio_chat = format == RequestFormat::ChatCompletions;
+        let choice_index = chunk
+            .pointer("/choices/0/index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        let audio_metadata = audio_chat
+            .then(|| chunk.pointer("/choices/0/audio_metadata"))
+            .flatten()
+            .and_then(parse_audio_metadata);
+        if audio_chat {
+            if let Some(finish) = chunk.pointer("/choices/0/finish_reason") {
+                if !finish.is_null() && (self.audio_requested || !self.audio_events.is_empty()) {
+                    self.choice_finished = true;
+                    self.audio_events.push(CapturedEvent::ChatChoiceFinished);
+                }
+            }
+        }
+
+        let mut content = if is_chat {
             chunk
                 .pointer("/choices/0/delta/content")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
+                .map(str::to_string)
         } else {
             chunk
                 .pointer("/choices/0/text")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
+                .map(str::to_string)
         };
+
+        if audio_chat {
+            let modality_audio = chunk.get("modality").and_then(Value::as_str) == Some("audio");
+            if modality_audio {
+                if let Some(audio) = content.take() {
+                    if !audio.is_empty() {
+                        self.audio_requested = true;
+                        self.audio_events.push(CapturedEvent::ChatAudio {
+                            arrival_s: self.arrival_s,
+                            choice_index,
+                            data_base64: Some(audio),
+                            audio: None,
+                            metadata: audio_metadata.clone(),
+                            malformed: None,
+                        });
+                    }
+                }
+            }
+            if let Some(audio) = chunk
+                .pointer("/choices/0/delta/audio")
+                .and_then(Value::as_object)
+            {
+                let data = audio
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .filter(|data| !data.is_empty())
+                    .map(str::to_string);
+                let captured = CapturedChatAudio {
+                    id: audio.get("id").and_then(Value::as_str).map(str::to_string),
+                    transcript: audio
+                        .get("transcript")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string),
+                    expires_at: audio.get("expires_at").and_then(Value::as_f64),
+                    format: audio
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                };
+                if data.is_some()
+                    || captured.id.is_some()
+                    || captured.transcript.is_some()
+                    || captured.expires_at.is_some()
+                {
+                    self.audio_requested = true;
+                    self.audio_events.push(CapturedEvent::ChatAudio {
+                        arrival_s: self.arrival_s,
+                        choice_index,
+                        data_base64: data,
+                        audio: Some(captured),
+                        metadata: audio_metadata.clone(),
+                        malformed: None,
+                    });
+                }
+            }
+        }
+
         if is_chat {
             if let Some(reasoning) = reasoning_field(chunk.pointer("/choices/0/delta")) {
                 self.note_reasoning();
@@ -1001,6 +1343,7 @@ impl StreamState {
             usage: self.usage.clone(),
             response_metrics: self.response_metrics.clone(),
             usage_style,
+            audio_events: self.audio_events.clone(),
         };
         finish_response(request, history, &decoded)
     }
@@ -1019,19 +1362,266 @@ fn reasoning_field(value: Option<&Value>) -> Option<String> {
     })
 }
 
+enum SpeechEvent {
+    Delta {
+        audio_base64: String,
+        format: Option<String>,
+        sample_rate: Option<u32>,
+        channels: Option<u32>,
+    },
+    Done {
+        usage: Option<Value>,
+        duration: Option<f64>,
+    },
+    DoneMarker,
+}
+
+/// Parse one speech SSE `data:` line. Non-data/blank lines yield `None`.
+fn speech_sse_event(line: &str) -> Result<Option<SpeechEvent>, String> {
+    let line = line.trim();
+    if line.is_empty() || !line.starts_with("data:") {
+        return Ok(None);
+    }
+    let payload = line.trim_start_matches("data:").trim();
+    if payload == "[DONE]" {
+        return Ok(Some(SpeechEvent::DoneMarker));
+    }
+    let data: Value = serde_json::from_str(payload)
+        .map_err(|err| format!("invalid speech SSE payload: {err}"))?;
+    match data.get("type").and_then(Value::as_str) {
+        Some("speech.audio.delta") => {
+            let audio = data.get("audio").and_then(Value::as_str).ok_or_else(|| {
+                "[UNUSABLE_BACKEND_RESPONSE] speech audio delta missing base64 'audio'".to_string()
+            })?;
+            if audio.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(SpeechEvent::Delta {
+                audio_base64: audio.to_string(),
+                format: data
+                    .get("response_format")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                sample_rate: data
+                    .get("sample_rate")
+                    .and_then(Value::as_u64)
+                    .and_then(|rate| u32::try_from(rate).ok()),
+                channels: data
+                    .get("channels")
+                    .and_then(Value::as_u64)
+                    .and_then(|channels| u32::try_from(channels).ok()),
+            }))
+        }
+        Some("speech.audio.done") => Ok(Some(SpeechEvent::Done {
+            usage: data.get("usage").filter(|usage| !usage.is_null()).cloned(),
+            duration: data
+                .get("duration")
+                .and_then(Value::as_f64)
+                .filter(|duration| duration.is_finite() && *duration >= 0.0),
+        })),
+        Some("speech.audio.error") => Err(format!(
+            "Streaming speech response returned an error: {}",
+            data.get("error")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "unknown".into())
+        )),
+        _ => {
+            if let Some(error) = data.get("error").filter(|error| !error.is_null()) {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| error.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| error.to_string());
+                return Err(format!("Streaming response returned an error: {message}"));
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn speech_stream_usage(
+    usage: Option<&Value>,
+    duration: Option<f64>,
+    audio_bytes: Option<usize>,
+) -> (UsageMetrics, UsageMetrics) {
+    let mut input = UsageMetrics::default();
+    let mut output = UsageMetrics {
+        audio_bytes: audio_bytes.map(|bytes| bytes as u64),
+        ..Default::default()
+    };
+    if let Some(usage) = usage {
+        if let Some(details) = usage.get("input_token_details") {
+            input.text_tokens = details.get("text_tokens").and_then(Value::as_u64);
+            input.audio_tokens = details.get("audio_tokens").and_then(Value::as_u64);
+        }
+        output.audio_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+    }
+    output.audio_seconds = duration;
+    (input, output)
+}
+
+fn lower_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_ascii_lowercase(), value.to_string()))
+        })
+        .collect()
+}
+
+fn header_u64(headers: &BTreeMap<String, String>, name: &str) -> Option<u64> {
+    headers.get(name)?.trim().parse().ok()
+}
+
+fn header_f64(headers: &BTreeMap<String, String>, name: &str) -> Option<f64> {
+    let value = headers.get(name)?.trim().parse::<f64>().ok()?;
+    value.is_finite().then_some(value)
+}
+
+/// Measured usage from vLLM-Omni speech response headers.
+fn speech_usage_from_headers(
+    headers: &BTreeMap<String, String>,
+    body_len: usize,
+) -> (UsageMetrics, UsageMetrics) {
+    let input = UsageMetrics {
+        text_tokens: header_u64(headers, "x-vllm-omni-input-text-tokens"),
+        audio_tokens: header_u64(headers, "x-vllm-omni-input-audio-tokens"),
+        ..Default::default()
+    };
+    let output = UsageMetrics {
+        audio_tokens: header_u64(headers, "x-vllm-omni-output-tokens"),
+        audio_seconds: header_f64(headers, "x-audio-duration-seconds"),
+        audio_bytes: Some(body_len as u64),
+        ..Default::default()
+    };
+    (input, output)
+}
+
+/// Parse chat `choice.audio_metadata`; invalid fields stay unknown.
+fn parse_audio_metadata(value: &Value) -> Option<AudioMetadata> {
+    let map = value.as_object()?;
+    Some(AudioMetadata {
+        format: map
+            .get("format")
+            .and_then(Value::as_str)
+            .filter(|format| !format.is_empty())
+            .map(str::to_string),
+        sample_rate_hz: map
+            .get("sample_rate_hz")
+            .and_then(Value::as_u64)
+            .and_then(|rate| u32::try_from(rate).ok())
+            .filter(|rate| *rate > 0),
+        frame_count: map.get("frame_count").and_then(Value::as_u64),
+        channels: map
+            .get("channels")
+            .and_then(Value::as_u64)
+            .and_then(|channels| u32::try_from(channels).ok())
+            .filter(|channels| *channels > 0),
+    })
+}
+
 /// Decode a non-streamed `/v1/chat/completions` JSON response.
 fn decode_chat(data: &Value) -> crate::formats::Decoded {
-    let raw_text = data
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str());
+    let choice = data.pointer("/choices/0");
+    let message = choice.and_then(|choice| choice.get("message"));
+    let mut text_parts = Vec::new();
+    if let Some(content) = message.and_then(|message| message.get("content")) {
+        match content {
+            Value::String(text) => {
+                if !text.is_empty() {
+                    text_parts.push(text.clone());
+                }
+            }
+            Value::Array(parts) => {
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            if !text.is_empty() {
+                                text_parts.push(text.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let text = {
+        let joined = text_parts.join("");
+        (!joined.is_empty()).then_some(joined)
+    };
+
+    let mut audio_events = Vec::new();
+    if let Some(audio) = message.and_then(|message| message.get("audio")) {
+        let metadata = choice
+            .and_then(|choice| choice.get("audio_metadata"))
+            .and_then(parse_audio_metadata);
+        match audio {
+            Value::Object(map) => {
+                let data = map
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .filter(|data| !data.is_empty());
+                let captured = CapturedChatAudio {
+                    id: map.get("id").and_then(Value::as_str).map(str::to_string),
+                    transcript: map
+                        .get("transcript")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string),
+                    expires_at: map.get("expires_at").and_then(Value::as_f64),
+                    format: map
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                };
+                let malformed = if data.is_none() {
+                    Some(
+                        "[UNUSABLE_BACKEND_RESPONSE] message.audio present but missing a non-empty string 'data' field"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                audio_events.push(CapturedEvent::ChatAudio {
+                    arrival_s: 0.0,
+                    choice_index: choice
+                        .and_then(|choice| choice.get("index"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32,
+                    data_base64: data.map(str::to_string),
+                    audio: Some(captured),
+                    metadata,
+                    malformed,
+                });
+            }
+            _ => audio_events.push(CapturedEvent::ChatAudio {
+                arrival_s: 0.0,
+                choice_index: 0,
+                data_base64: None,
+                audio: None,
+                metadata,
+                malformed: Some(
+                    "[UNUSABLE_BACKEND_RESPONSE] message.audio present but not a dictionary object"
+                        .to_string(),
+                ),
+            }),
+        }
+    }
+
     crate::formats::Decoded {
-        text: raw_text.filter(|text| !text.is_empty()).map(str::to_string),
-        reasoning: reasoning_field(data.pointer("/choices/0/message")),
-        tool_calls: parse_tool_calls(data.pointer("/choices/0/message/tool_calls")),
+        text,
+        reasoning: reasoning_field(message),
+        tool_calls: parse_tool_calls(message.and_then(|message| message.get("tool_calls"))),
         response_id: data.get("id").and_then(|v| v.as_str()).map(str::to_string),
         usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
         response_metrics: data.get("metrics").filter(|v| !v.is_null()).cloned(),
         usage_style: UsageStyle::Chat,
+        audio_events,
     }
 }
 
@@ -1046,6 +1636,7 @@ fn decode_completions(data: &Value) -> crate::formats::Decoded {
         usage: data.get("usage").filter(|v| !v.is_null()).cloned(),
         response_metrics: data.get("metrics").filter(|v| !v.is_null()).cloned(),
         usage_style: UsageStyle::Chat,
+        audio_events: Vec::new(),
     }
 }
 
@@ -1090,6 +1681,7 @@ fn finish_response(
         response_metrics: decoded.response_metrics.clone(),
         tool_calls: decoded.tool_calls.clone(),
         injected_tool_messages: injection_tool_messages(request, history),
+        ..Default::default()
     }
 }
 
@@ -1117,18 +1709,44 @@ fn apply_missing_tool_call(
     }
 }
 
-/// Prefer a token count nested under a `*_details` object, falling back to
-/// a top-level field (servers vary in which shape they report).
-fn token_field(usage: &Value, details: &str, detail_key: &str, top_key: &str) -> Option<u64> {
-    usage
-        .get(details)
-        .and_then(|d| d.get(detail_key))
-        .and_then(Value::as_u64)
-        .or_else(|| usage.get(top_key).and_then(|v| v.as_u64()))
-}
-
 /// Map a server `usage` object (shape depends on `style`) plus the decoded
 /// text into input/output [`UsageMetrics`].
+fn usage_details<'a>(usage: &'a Value, key: &str) -> Option<&'a Map<String, Value>> {
+    usage.get(key).and_then(Value::as_object)
+}
+
+fn modality_tokens(details: Option<&Map<String, Value>>, name: &str) -> Option<u64> {
+    let details = details?;
+    details
+        .get("multimodal_tokens")
+        .and_then(Value::as_object)
+        .and_then(|multimodal| multimodal.get(name))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            let key = format!("{name}_tokens");
+            details.get(key.as_str()).and_then(Value::as_u64)
+        })
+}
+
+fn split_text_tokens(
+    details: Option<&Map<String, Value>>,
+    text_key: &str,
+    aggregate: Option<u64>,
+) -> Option<u64> {
+    if let Some(text) = details
+        .and_then(|details| details.get(text_key))
+        .and_then(Value::as_u64)
+    {
+        return Some(text);
+    }
+    let aggregate = aggregate?;
+    let modality_sum = ["image", "video", "audio"]
+        .iter()
+        .filter_map(|name| modality_tokens(details, name))
+        .sum::<u64>();
+    Some(aggregate.saturating_sub(modality_sum))
+}
+
 fn extract_metrics(
     usage: Option<&Value>,
     text: &str,
@@ -1146,49 +1764,65 @@ fn extract_metrics(
                 return (input, output);
             }
             UsageStyle::Chat => {
-                if let Some(p) =
-                    token_field(u, "prompt_tokens_details", "prompt_tokens", "prompt_tokens")
-                {
-                    input.text_tokens = Some(p);
-                    input.total_tokens = Some(p);
-                }
-                if let Some(c) = u
-                    .get("prompt_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(|v| v.as_u64())
-                {
-                    input.cached_tokens = Some(c);
-                }
-                if let Some(c) = token_field(
-                    u,
-                    "completion_tokens_details",
-                    "completion_tokens",
-                    "completion_tokens",
-                ) {
-                    output.text_tokens = Some(c);
-                    output.total_tokens = Some(c);
-                }
+                let input_details = usage_details(u, "prompt_tokens_details");
+                let output_details = usage_details(u, "completion_tokens_details");
+                let prompt_aggregate = u.get("prompt_tokens").and_then(Value::as_u64);
+                let completion_aggregate = u.get("completion_tokens").and_then(Value::as_u64);
+
+                input.image_tokens = modality_tokens(input_details, "image");
+                input.video_tokens = modality_tokens(input_details, "video");
+                input.audio_tokens = modality_tokens(input_details, "audio");
+                input.audio_seconds = input_details
+                    .and_then(|details| details.get("seconds"))
+                    .and_then(Value::as_f64);
+                input.text_tokens =
+                    split_text_tokens(input_details, "prompt_tokens", prompt_aggregate);
+                input.total_tokens = prompt_aggregate.or(input.known_total_tokens());
+                input.cached_tokens = input_details
+                    .and_then(|details| details.get("cached_tokens"))
+                    .and_then(Value::as_u64);
+
+                output.image_tokens = modality_tokens(output_details, "image");
+                output.video_tokens = modality_tokens(output_details, "video");
+                output.audio_tokens = modality_tokens(output_details, "audio");
+                output.audio_seconds = output_details
+                    .and_then(|details| details.get("seconds"))
+                    .and_then(Value::as_f64);
+                output.text_tokens =
+                    split_text_tokens(output_details, "completion_tokens", completion_aggregate);
+                output.total_tokens = completion_aggregate.or(output.known_total_tokens());
             }
             UsageStyle::Responses => {
-                if let Some(p) =
-                    token_field(u, "input_tokens_details", "text_tokens", "input_tokens")
-                {
-                    input.text_tokens = Some(p);
-                    input.total_tokens = Some(p);
-                }
-                if let Some(c) = u
-                    .get("input_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(|v| v.as_u64())
-                {
-                    input.cached_tokens = Some(c);
-                }
-                if let Some(c) =
-                    token_field(u, "output_tokens_details", "text_tokens", "output_tokens")
-                {
-                    output.text_tokens = Some(c);
-                    output.total_tokens = Some(c);
-                }
+                let input_details = usage_details(u, "input_tokens_details");
+                let output_details = usage_details(u, "output_tokens_details");
+                input.image_tokens = modality_tokens(input_details, "image");
+                input.video_tokens = modality_tokens(input_details, "video");
+                input.audio_tokens = modality_tokens(input_details, "audio");
+                input.audio_seconds = input_details
+                    .and_then(|details| details.get("seconds"))
+                    .and_then(Value::as_f64);
+                input.text_tokens = split_text_tokens(
+                    input_details,
+                    "text_tokens",
+                    u.get("input_tokens").and_then(Value::as_u64),
+                );
+                input.total_tokens = u.get("input_tokens").and_then(Value::as_u64);
+                input.cached_tokens = input_details
+                    .and_then(|details| details.get("cached_tokens"))
+                    .and_then(Value::as_u64);
+
+                output.image_tokens = modality_tokens(output_details, "image");
+                output.video_tokens = modality_tokens(output_details, "video");
+                output.audio_tokens = modality_tokens(output_details, "audio");
+                output.audio_seconds = output_details
+                    .and_then(|details| details.get("seconds"))
+                    .and_then(Value::as_f64);
+                output.text_tokens = split_text_tokens(
+                    output_details,
+                    "text_tokens",
+                    u.get("output_tokens").and_then(Value::as_u64),
+                );
+                output.total_tokens = u.get("output_tokens").and_then(Value::as_u64);
             }
         }
     }
@@ -1356,9 +1990,31 @@ impl Backend for OpenaiHttpBackend {
                     request_args: request_args.clone(),
                 });
             }
+            let headers = lower_headers(resp.headers());
             let raw = resp.bytes().await.map_err(|e| http_error(&e))?;
             info.timings.request_end = Some(now());
             info.timings.resolve_end = Some(now());
+
+            if prepared.response_mode == ResponseMode::RawBody {
+                info.status = RequestStatus::Completed;
+                let (input, output) = speech_usage_from_headers(&headers, raw.len());
+                let capture = prepared
+                    .audio
+                    .capture(CaptureMode::Body { data: raw, headers }, false);
+                return Ok(ResolveOutcome {
+                    response: GenerationResponse {
+                        request_id: Some(request.request_id.clone()),
+                        input_metrics: input,
+                        output_metrics: output,
+                        output_policy: prepared.output_policy,
+                        audio_capture: Some(capture),
+                        ..Default::default()
+                    },
+                    info,
+                    request_args: request_args.clone(),
+                });
+            }
+
             let data: Value = serde_json::from_slice(&raw).map_err(|e| http_error(&e))?;
             if matches!(
                 format,
@@ -1380,7 +2036,9 @@ impl Backend for OpenaiHttpBackend {
                 RequestFormat::Pooling => decode_pooling(&data),
                 RequestFormat::ChatCompletions => decode_chat(&data),
                 RequestFormat::Completions => decode_completions(&data),
-                RequestFormat::AudioTranscriptions | RequestFormat::AudioTranslations => {
+                RequestFormat::AudioTranscriptions
+                | RequestFormat::AudioTranslations
+                | RequestFormat::AudioSpeech => {
                     return Err(BackendError::UnsupportedFormat(
                         "audio request formats are accepted in saved configs but not executed by this port"
                             .into(),
@@ -1388,7 +2046,16 @@ impl Backend for OpenaiHttpBackend {
                 }
             };
             info.status = RequestStatus::Completed;
-            let response = finish_response(request, history, &decoded);
+            let mut response = finish_response(request, history, &decoded);
+            response.output_policy = prepared.output_policy;
+            if !decoded.audio_events.is_empty() || prepared.audio.audio_requested {
+                response.audio_capture = Some(prepared.audio.capture(
+                    CaptureMode::Sse {
+                        events: decoded.audio_events,
+                    },
+                    false,
+                ));
+            }
             apply_missing_tool_call(
                 &mut info,
                 request,
@@ -1436,8 +2103,211 @@ impl Backend for OpenaiHttpBackend {
             });
         }
 
+        if prepared.stream_mode == StreamMode::RawBytes {
+            let start = info.timings.request_start.unwrap_or_else(now);
+            let headers = lower_headers(resp.headers());
+            let mut byte_stream = resp.bytes_stream();
+            let mut chunks: Vec<CapturedChunk> = Vec::new();
+            let mut cancelled = false;
+            let mut first_iteration = None;
+            let mut last_iteration = None;
+            let mut iterations = 0u64;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cancelled = true;
+                        break;
+                    }
+                    next = byte_stream.next() => {
+                        match next {
+                            Some(Ok(chunk)) => {
+                                if chunk.is_empty() {
+                                    continue;
+                                }
+                                let iter_time = now();
+                                first_iteration.get_or_insert(iter_time);
+                                last_iteration = Some(iter_time);
+                                iterations += 1;
+                                chunks.push(CapturedChunk {
+                                    arrival_s: (iter_time - start).max(0.0),
+                                    data: chunk,
+                                });
+                            }
+                            Some(Err(err)) => {
+                                if cancel.is_cancelled() {
+                                    cancelled = true;
+                                } else {
+                                    info.status = RequestStatus::Errored;
+                                    info.error = Some(error_chain(&err));
+                                }
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            let total_bytes: usize = chunks.iter().map(|chunk| chunk.data.len()).sum();
+            info.timings.request_end = Some(now());
+            info.timings.resolve_end = Some(now());
+            info.timings.first_request_iteration = first_iteration;
+            info.timings.last_request_iteration = last_iteration;
+            info.timings.request_iterations = iterations;
+            // Raw streaming carries no usage event/headers upstream; leave
+            // input tokens to the request estimate so prompt accounting works.
+            let input = UsageMetrics::default();
+            let output = UsageMetrics {
+                audio_bytes: Some(total_bytes as u64),
+                ..Default::default()
+            };
+            let capture = prepared
+                .audio
+                .capture(CaptureMode::Raw { chunks, headers }, true);
+            if info.status != RequestStatus::Errored {
+                info.status = if cancelled {
+                    RequestStatus::Cancelled
+                } else {
+                    RequestStatus::Completed
+                };
+            }
+            return Ok(ResolveOutcome {
+                response: GenerationResponse {
+                    request_id: Some(request.request_id.clone()),
+                    input_metrics: input,
+                    output_metrics: output,
+                    output_policy: prepared.output_policy,
+                    audio_capture: Some(capture),
+                    ..Default::default()
+                },
+                info,
+                request_args,
+            });
+        }
+
+        if format == RequestFormat::AudioSpeech {
+            let start = info.timings.request_start.unwrap_or_else(now);
+            let mut byte_stream = resp.bytes_stream();
+            let mut buf = String::new();
+            let mut events = Vec::new();
+            let mut usage = None;
+            let mut duration = None;
+            let mut cancelled = false;
+            let mut error = None;
+            let mut first_iteration = None;
+            let mut last_iteration = None;
+            let mut iterations = 0u64;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        cancelled = true;
+                        break;
+                    }
+                    next = byte_stream.next() => {
+                        match next {
+                            Some(Ok(chunk)) => {
+                                let iter_time = now();
+                                first_iteration.get_or_insert(iter_time);
+                                last_iteration = Some(iter_time);
+                                iterations += 1;
+                                buf.push_str(&String::from_utf8_lossy(&chunk));
+                                let mut consumed = 0;
+                                let mut terminal = false;
+                                while let Some(idx) = buf[consumed..].find('\n') {
+                                    let line_end = consumed + idx;
+                                    let line = &buf[consumed..line_end];
+                                    consumed = line_end + 1;
+                                    match speech_sse_event(line) {
+                                        Ok(Some(SpeechEvent::Delta {
+                                            audio_base64,
+                                            format,
+                                            sample_rate,
+                                            channels,
+                                        })) => events.push(CapturedEvent::SpeechDelta {
+                                            arrival_s: (iter_time - start).max(0.0),
+                                            audio_base64,
+                                            format,
+                                            sample_rate,
+                                            channels,
+                                        }),
+                                        Ok(Some(SpeechEvent::Done {
+                                            usage: stream_usage,
+                                            duration: stream_duration,
+                                        })) => {
+                                            usage = stream_usage.clone();
+                                            duration = stream_duration;
+                                            events.push(CapturedEvent::SpeechDone {
+                                                usage: stream_usage,
+                                                duration: stream_duration,
+                                            });
+                                            terminal = true;
+                                            break;
+                                        }
+                                        Ok(Some(SpeechEvent::DoneMarker)) => {
+                                            terminal = true;
+                                            break;
+                                        }
+                                        Ok(None) => {}
+                                        Err(message) => {
+                                            error = Some(message);
+                                            terminal = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                buf.drain(..consumed);
+                                if terminal {
+                                    break;
+                                }
+                            }
+                            Some(Err(err)) => {
+                                if cancel.is_cancelled() {
+                                    cancelled = true;
+                                } else {
+                                    error = Some(error_chain(&err));
+                                }
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            info.timings.request_end = Some(now());
+            info.timings.resolve_end = Some(now());
+            info.timings.first_request_iteration = first_iteration;
+            info.timings.last_request_iteration = last_iteration;
+            info.timings.request_iterations = iterations;
+            let (input, output) = speech_stream_usage(usage.as_ref(), duration, None);
+            let capture = prepared.audio.capture(CaptureMode::Sse { events }, true);
+            if let Some(message) = error {
+                info.status = RequestStatus::Errored;
+                info.error = Some(message);
+            } else {
+                info.status = if cancelled {
+                    RequestStatus::Cancelled
+                } else {
+                    RequestStatus::Completed
+                };
+            }
+            return Ok(ResolveOutcome {
+                response: GenerationResponse {
+                    request_id: Some(request.request_id.clone()),
+                    input_metrics: input,
+                    output_metrics: output,
+                    output_policy: prepared.output_policy,
+                    audio_capture: Some(capture),
+                    ..Default::default()
+                },
+                info,
+                request_args,
+            });
+        }
+
         let mut state = StreamState {
             request_start: info.timings.request_start,
+            audio_requested: prepared.audio.audio_requested,
             ..Default::default()
         };
         let mut byte_stream = resp.bytes_stream();
@@ -1454,6 +2324,13 @@ impl Backend for OpenaiHttpBackend {
                 next = byte_stream.next() => {
                     match next {
                         Some(Ok(chunk)) => {
+                            let iter_time = now();
+                            state.first_request_iteration.get_or_insert(iter_time);
+                            state.last_request_iteration = Some(iter_time);
+                            state.request_iterations += 1;
+                            state.arrival_s = (iter_time
+                                - state.request_start.unwrap_or(iter_time))
+                            .max(0.0);
                             buffer.push_str(&String::from_utf8_lossy(&chunk));
                             // Scan with a cursor and drain all fully-consumed
                             // lines once per chunk, instead of once per line.
@@ -1472,10 +2349,12 @@ impl Backend for OpenaiHttpBackend {
                                         info.status = RequestStatus::Errored;
                                         info.error = Some(message.to_string());
                                         return Ok(ResolveOutcome {
-                                            response: state.compile(
+                                            response: state.into_response(
                                                 request,
                                                 history,
                                                 usage_style,
+                                                &prepared.audio,
+                                                prepared.output_policy,
                                             ),
                                             info,
                                             request_args,
@@ -1490,7 +2369,13 @@ impl Backend for OpenaiHttpBackend {
                                     apply_stream_timings(&mut info, &state);
                                     info.status = RequestStatus::Completed;
                                     info.timings.resolve_end = Some(now());
-                                    let response = state.compile(request, history, usage_style);
+                                    let response = state.into_response(
+                                        request,
+                                        history,
+                                        usage_style,
+                                        &prepared.audio,
+                                        prepared.output_policy,
+                                    );
                                     apply_missing_tool_call(
                                         &mut info,
                                         request,
@@ -1518,7 +2403,13 @@ impl Backend for OpenaiHttpBackend {
                             info.timings.resolve_end = Some(now());
                             apply_stream_timings(&mut info, &state);
                             return Ok(ResolveOutcome {
-                                response: state.compile(request, history, usage_style),
+                                response: state.into_response(
+                                    request,
+                                    history,
+                                    usage_style,
+                                    &prepared.audio,
+                                    prepared.output_policy,
+                                ),
                                 info,
                                 request_args: request_args.clone(),
                             });
@@ -1547,7 +2438,13 @@ impl Backend for OpenaiHttpBackend {
         info.timings.resolve_end = Some(now());
 
         // Critical: compile partial usage before surfacing cancel.
-        let response = state.compile(request, history, usage_style);
+        let response = state.into_response(
+            request,
+            history,
+            usage_style,
+            &prepared.audio,
+            prepared.output_policy,
+        );
         if let Some(message) = contract_error {
             info.status = RequestStatus::Errored;
             info.error = Some(message.to_string());
@@ -1580,11 +2477,9 @@ fn apply_stream_timings(info: &mut RequestInfo, state: &StreamState) {
     info.timings.first_output_token_iteration = state.first_output_token_at;
     info.timings.last_token_iteration = state.last_token_at;
     info.timings.token_iterations = state.token_iterations;
-    if state.token_iterations > 0 {
-        info.timings.request_iterations = 1;
-        info.timings.first_request_iteration = state.request_start;
-        info.timings.last_request_iteration = state.last_token_at.or(info.timings.request_end);
-    }
+    info.timings.request_iterations = state.request_iterations;
+    info.timings.first_request_iteration = state.first_request_iteration;
+    info.timings.last_request_iteration = state.last_request_iteration;
 }
 
 #[cfg(test)]
@@ -2121,6 +3016,10 @@ mod extras_tests {
             params: Some(map(json!({"probe": "1"}))),
             files: None,
             content: None,
+            response_mode: ResponseMode::Json,
+            stream_mode: StreamMode::Lines,
+            output_policy: OutputMetricPolicy::AllowRequestFallback,
+            audio: AudioRequestContext::default(),
         };
         let value: Value =
             serde_json::from_str(&encode_request_args(&prepared)).expect("request args");

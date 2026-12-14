@@ -520,6 +520,8 @@ pub async fn benchmark_with_deps(
         let end_time = strategy_metrics.end_time.unwrap_or(window.request_end);
         let scheduler_metrics = guidellm_report::SchedulerMetrics {
             start_time: window.request_start,
+            schedule_start_time: window.request_start,
+            schedule_end_time: end_time,
             request_start_time: window.request_start,
             measure_start_time: window.measure_start,
             measure_end_time: window.measure_end,
@@ -528,6 +530,10 @@ pub async fn benchmark_with_deps(
             requests_made: metrics.request_totals.clone(),
             generation_delay,
             runtime_scheduling_lag: guidellm_schemas::PyDistribution::from_samples(
+                &scheduler.runtime_scheduling_lags(),
+                scenario.spec.metrics.confidence,
+            ),
+            worker_loop_lag: guidellm_schemas::PyDistribution::from_samples(
                 &scheduler.runtime_scheduling_lags(),
                 scenario.spec.metrics.confidence,
             ),
@@ -814,6 +820,7 @@ fn strategy_report_value(strategy: &StrategyConfig) -> serde_json::Value {
 pub fn _data_kind(data: &DataArgs) -> &'static str {
     match data {
         DataArgs::SyntheticText(_) => "synthetic_text",
+        DataArgs::SyntheticAudio(_) => "synthetic_audio",
         DataArgs::JsonFile(_) => "json_file",
         DataArgs::ParquetFile(_) => "parquet_file",
         DataArgs::TextFile(_) => "text_file",

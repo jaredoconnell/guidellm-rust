@@ -6,8 +6,10 @@ license.workspace = true
 description = "High-throughput OpenAI-compatible mock server for GuideLLM"
 
 [dependencies]
+base64 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
+guidellm-audio = { workspace = true }
 guidellm-tokenizer = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
@@ -17,6 +19,7 @@ libc = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

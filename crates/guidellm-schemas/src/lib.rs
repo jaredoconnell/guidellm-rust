@@ -1,5 +1,6 @@
 //! Shared GuideLLM types for requests, responses, timings, and conversation graphs.
 
+mod audio;
 mod conversation;
 mod metrics;
 mod python_metrics;
@@ -10,6 +11,7 @@ mod sampler;
 mod warnings;
 mod window;
 
+pub use audio::*;
 pub use conversation::*;
 pub use metrics::{
     evaluate_goodput, DistributionStats, GenerativeMetrics, GoodputOutcome, GoodputSlo,

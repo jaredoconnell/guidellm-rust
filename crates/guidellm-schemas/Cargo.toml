@@ -6,6 +6,7 @@ license.workspace = true
 description = "Shared GuideLLM request/response and conversation graph types"
 
 [dependencies]
+bytes = { workspace = true }
 indexmap = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }

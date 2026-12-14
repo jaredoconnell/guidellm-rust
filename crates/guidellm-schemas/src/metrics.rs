@@ -437,19 +437,30 @@ impl ToolCallMetrics {
     fn from_successful(stats: &[GenerativeRequestStats]) -> Self {
         let tokens = stats
             .iter()
-            .filter_map(|item| item.output_metrics.tool_call_tokens.map(|n| n as f64))
+            .filter_map(|item| {
+                item.output_metrics
+                    .measured
+                    .tool_call_tokens
+                    .map(|n| n as f64)
+            })
             .collect();
         let mixed = stats
             .iter()
             .filter_map(|item| {
                 item.output_metrics
+                    .measured
                     .mixed_content_tool_tokens
                     .map(|n| n as f64)
             })
             .collect();
         let count = stats
             .iter()
-            .filter_map(|item| item.output_metrics.tool_call_count.map(|n| n as f64))
+            .filter_map(|item| {
+                item.output_metrics
+                    .measured
+                    .tool_call_count
+                    .map(|n| n as f64)
+            })
             .collect();
         Self {
             tokens: DistributionStats::from_samples(tokens),
@@ -664,16 +675,31 @@ struct BucketAcc {
 impl BucketAcc {
     /// Fold one request's usage/timings into the running token, latency, and
     /// text-size samples for this status bucket (successful/incomplete/errored).
-    fn update(&mut self, input: &UsageMetrics, output: &UsageMetrics, info: &crate::RequestInfo) {
+    ///
+    /// Missing token counts are omitted from distributions rather than coerced
+    /// to zero; measured zeros remain real samples.
+    fn update(
+        &mut self,
+        input: &UsageMetrics,
+        output: &UsageMetrics,
+        info: &crate::RequestInfo,
+        output_text_tokens: Option<u64>,
+    ) {
         self.request_count += 1;
-        let in_tokens = input.total_tokens.or(input.text_tokens).unwrap_or(0);
-        let out_tokens = output.total_tokens.or(output.text_tokens).unwrap_or(0);
-        self.input_tokens += in_tokens;
-        self.output_tokens += out_tokens;
-        self.input_token_samples.push(in_tokens as f64);
-        self.output_token_samples.push(out_tokens as f64);
-        self.total_token_samples
-            .push((in_tokens + out_tokens) as f64);
+        let in_tokens = input.known_total_tokens();
+        let out_tokens = output.known_total_tokens();
+        if let Some(tokens) = in_tokens {
+            self.input_tokens += tokens;
+            self.input_token_samples.push(tokens as f64);
+        }
+        if let Some(tokens) = out_tokens {
+            self.output_tokens += tokens;
+            self.output_token_samples.push(tokens as f64);
+        }
+        if let (Some(input_tokens), Some(output_tokens)) = (in_tokens, out_tokens) {
+            self.total_token_samples
+                .push((input_tokens + output_tokens) as f64);
+        }
 
         if let Some(w) = input.text_words {
             self.input_words.push(w as f64);
@@ -709,13 +735,15 @@ impl BucketAcc {
         ) {
             self.ttfo_ms.push((first - start) * 1000.0);
         }
-        if let (Some(first), Some(last)) = (
+        // TPOT/ITL are text-token timings; audio-only output has no text tokens.
+        if let (Some(first), Some(last), Some(text_tokens)) = (
             info.timings.first_token_iteration,
             info.timings.last_token_iteration,
+            output_text_tokens.or(output.text_tokens),
         ) {
-            if out_tokens > 1 {
+            if text_tokens > 1 {
                 let gen_s = (last - first).max(0.0);
-                let tpot = (gen_s / (out_tokens - 1) as f64) * 1000.0;
+                let tpot = (gen_s / (text_tokens - 1) as f64) * 1000.0;
                 self.tpot_ms.push(tpot);
                 self.itl_ms.push(tpot);
                 self.itl_sum_ms += tpot;
@@ -889,15 +917,23 @@ impl MetricsAccumulator {
     /// the window bounds and the appropriate status bucket.
     pub fn update(&mut self, result: &RequestResult) {
         let completed = result.info.status == RequestStatus::Completed;
-        let (input, output) = match &result.response {
-            Some(resp) => resp.compile_stats(
-                &result.request,
-                self.prefer_response_metrics,
-                completed,
-                result.info.timings.token_iterations,
-            ),
+        let resolved = match &result.response {
+            Some(resp) => {
+                let policy = if resp.audio.as_ref().is_some_and(|audio| audio.audio_only) {
+                    crate::OutputMetricPolicy::ServerOnly
+                } else {
+                    resp.output_policy
+                };
+                resp.resolve_usage(
+                    &result.request,
+                    self.prefer_response_metrics,
+                    completed,
+                    result.info.timings.token_iterations,
+                    policy,
+                )
+            }
             None => {
-                if completed {
+                let (input, output) = if completed {
                     (
                         result.request.input_metrics.clone(),
                         result.request.output_metrics.clone(),
@@ -907,6 +943,17 @@ impl MetricsAccumulator {
                         result.request.input_metrics.clone(),
                         UsageMetrics::default(),
                     )
+                };
+                crate::ResolvedUsage {
+                    input,
+                    output,
+                    output_text_tokens: result.request.output_metrics.text_tokens,
+                    input_source: crate::UsageSource::RequestEstimate,
+                    output_source: if completed {
+                        crate::UsageSource::RequestEstimate
+                    } else {
+                        crate::UsageSource::None
+                    },
                 }
             }
         };
@@ -928,22 +975,38 @@ impl MetricsAccumulator {
             self.end = Some(self.end.map_or(t, |e| e.max(t)));
         }
 
-        // `input`/`output` were already computed above; avoid recomputing
-        // them inside `from_result` via a second `compile_stats` call.
-        let stats =
-            GenerativeRequestStats::from_result_with_metrics(result, input.clone(), output.clone());
-        self.terminal.push(stats.clone());
+        let stats = GenerativeRequestStats::from_resolved(result, resolved.clone());
+        // Metrics only need measurements; never retain media on every terminal
+        // request. Sampled report buckets keep their own copy below.
+        let mut terminal_stats = stats.clone();
+        terminal_stats.output_media = None;
+        self.terminal.push(terminal_stats);
         match result.info.status {
             RequestStatus::Completed => {
-                self.successful.update(&input, &output, &result.info);
+                self.successful.update(
+                    &resolved.input,
+                    &resolved.output,
+                    &result.info,
+                    resolved.output_text_tokens,
+                );
                 Self::maybe_keep(self.sample_size, &mut self.successful_requests, stats);
             }
             RequestStatus::Cancelled if result.info.timings.resolve_start.is_some() => {
-                self.incomplete.update(&input, &output, &result.info);
+                self.incomplete.update(
+                    &resolved.input,
+                    &resolved.output,
+                    &result.info,
+                    resolved.output_text_tokens,
+                );
                 Self::maybe_keep(self.sample_size, &mut self.incomplete_requests, stats);
             }
             RequestStatus::Errored => {
-                self.errored.update(&input, &output, &result.info);
+                self.errored.update(
+                    &resolved.input,
+                    &resolved.output,
+                    &result.info,
+                    resolved.output_text_tokens,
+                );
                 Self::maybe_keep(self.sample_size, &mut self.errored_requests, stats);
             }
             _ => {}
@@ -1215,7 +1278,12 @@ fn bucket_from(
 ) -> StatusMetrics {
     let mut bucket = BucketAcc::default();
     for stats in requests {
-        bucket.update(&stats.input_metrics, &stats.output_metrics, &stats.info);
+        bucket.update(
+            &stats.input_metrics.measured,
+            &stats.output_metrics.measured,
+            &stats.info,
+            stats.output_text_tokens,
+        );
     }
     bucket.ttft_ms.clear();
     bucket.ttft_sum_ms = 0.0;

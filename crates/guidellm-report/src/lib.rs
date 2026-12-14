@@ -212,6 +212,12 @@ impl Default for SchedulerState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchedulerMetrics {
     pub start_time: f64,
+    /// Schedule window start (upstream `schedule_start_time`).
+    #[serde(default)]
+    pub schedule_start_time: f64,
+    /// Schedule window end (upstream `schedule_end_time`).
+    #[serde(default)]
+    pub schedule_end_time: f64,
     pub request_start_time: f64,
     pub measure_start_time: f64,
     pub measure_end_time: f64,
@@ -220,8 +226,11 @@ pub struct SchedulerMetrics {
     pub requests_made: guidellm_schemas::TurnTotals,
     pub generation_delay: guidellm_schemas::PyDistribution,
     /// How late the benchmark runtime's timer woke, in seconds.
-    #[serde(default = "empty_distribution", alias = "worker_loop_lag")]
+    #[serde(default = "empty_distribution")]
     pub runtime_scheduling_lag: guidellm_schemas::PyDistribution,
+    /// Upstream name for the same measurement (`worker_loop_lag`).
+    #[serde(default = "empty_distribution")]
+    pub worker_loop_lag: guidellm_schemas::PyDistribution,
     /// Per-worker busy fraction sampled during the run.
     #[serde(default = "empty_distribution")]
     pub runtime_worker_busy_ratio: guidellm_schemas::PyDistribution,
@@ -268,6 +277,8 @@ impl Default for SchedulerMetrics {
     fn default() -> Self {
         Self {
             start_time: 0.0,
+            schedule_start_time: 0.0,
+            schedule_end_time: 0.0,
             request_start_time: 0.0,
             measure_start_time: 0.0,
             measure_end_time: 0.0,
@@ -276,6 +287,7 @@ impl Default for SchedulerMetrics {
             requests_made: guidellm_schemas::TurnTotals::default(),
             generation_delay: guidellm_schemas::PyDistribution::from_samples(&[], None),
             runtime_scheduling_lag: empty_distribution(),
+            worker_loop_lag: empty_distribution(),
             runtime_worker_busy_ratio: empty_distribution(),
             runtime_global_queue_depth: empty_distribution(),
             queued_time_avg: -1.0,
@@ -742,6 +754,83 @@ fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, Re
                     } else {
                         String::new()
                     },
+                );
+            }
+        }
+        for (group, key) in [
+            ("Audio Tokens", "audio/tokens"),
+            ("Audio Frames", "audio/samples"),
+            ("Audio Seconds", "audio/seconds"),
+            ("Audio Bytes", "audio/bytes"),
+            ("Audio TTFP (ms)", "audio/ttfp_ms"),
+            ("Audio RTF", "audio/rtf"),
+            ("Audio Underrun (seconds)", "audio/underrun_seconds"),
+            ("Audio Continuity OK rate (0-1)", "audio/continuity_ok_rate"),
+        ] {
+            let dist_key = format!("{key}/output");
+            let present = dist_count(metrics, &dist_key, "successful") > 0;
+            for stat in ["mean", "median", "p50", "p95"] {
+                let label = match stat {
+                    "mean" => "Mean",
+                    "median" => "Median",
+                    "p50" => "p50",
+                    _ => "p95",
+                };
+                let pointer = if stat.starts_with('p') {
+                    format!("/{dist_key}/successful/percentiles/{stat}")
+                } else {
+                    format!("/{dist_key}/successful/{stat}")
+                };
+                add(
+                    &mut cols,
+                    group,
+                    "Successful Output",
+                    label,
+                    if present {
+                        json_string(metrics.and_then(|m| m.pointer(&pointer)))
+                    } else {
+                        String::new()
+                    },
+                );
+            }
+        }
+        let audio = metrics.and_then(|metrics| metrics.get("audio"));
+        let generated_audio = audio
+            .filter(|_| dist_count(metrics, "audio/seconds/output", "successful") > 0)
+            .and_then(|audio| audio.pointer("/seconds/output/successful/total_sum"));
+        let throughput = audio.and_then(|audio| audio.get("audio_throughput"));
+        let aggregate_rtf = audio.and_then(|audio| audio.get("aggregate_rtf"));
+        if generated_audio.is_some() || throughput.is_some() || aggregate_rtf.is_some() {
+            add(
+                &mut cols,
+                "Audio Summary",
+                "Generated Output Audio",
+                "Sec",
+                json_string(generated_audio),
+            );
+            add(
+                &mut cols,
+                "Audio Summary",
+                "Measured Benchmark Duration",
+                "Sec",
+                json_string(bench.get("duration")),
+            );
+            if throughput.is_some() {
+                add(
+                    &mut cols,
+                    "Audio Summary",
+                    "Audio Throughput",
+                    "audio sec / wall sec",
+                    json_string(throughput),
+                );
+            }
+            if aggregate_rtf.is_some() {
+                add(
+                    &mut cols,
+                    "Audio Summary",
+                    "Aggregate RTF",
+                    "Ratio",
+                    json_string(aggregate_rtf),
                 );
             }
         }

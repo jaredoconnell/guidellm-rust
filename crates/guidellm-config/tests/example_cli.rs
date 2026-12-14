@@ -55,6 +55,48 @@ fn parse_sync_dag_example() {
     }
 }
 
+/// Synthetic audio ArgString parses into the upstream config shape.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn parse_synthetic_audio_args() {
+    let mut fields = Map::new();
+    let (k, v) = cli_field(
+        "backend",
+        "kind=openai_http,target=http://localhost:8000,request_format=/v1/audio/speech",
+    )
+    .unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field("profile", "kind=synchronous").unwrap();
+    fields.insert(k, v);
+    let (k, v) = cli_field_list(
+        "data",
+        &["kind=synthetic_audio,duration_seconds=0.25,sample_rate=24000,content=noise,format=flac"
+            .into()],
+    )
+    .unwrap();
+    fields.insert(k, v);
+
+    let scenario = BenchmarkScenario::merge_cli(None, fields, vec![]).unwrap();
+    scenario.spec.validate().unwrap();
+    match &scenario.spec.data[0] {
+        guidellm_config::DataArgs::SyntheticAudio(audio) => {
+            assert!((audio.duration_seconds - 0.25).abs() < 1e-9);
+            assert_eq!(audio.sample_rate, 24_000);
+            assert_eq!(
+                audio.content,
+                guidellm_schemas::SyntheticAudioContent::Noise
+            );
+            assert_eq!(audio.format, guidellm_schemas::AudioFormat::Flac);
+        }
+        _ => panic!("expected synthetic_audio"),
+    }
+    assert_eq!(
+        scenario.spec.backend.as_openai().request_format,
+        guidellm_config::RequestFormat::AudioSpeech
+    );
+}
+
 /// Second example: concurrent streams + constraint seconds list overrides.
 ///
 /// ## WRITTEN BY AI ##

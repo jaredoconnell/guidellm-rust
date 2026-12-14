@@ -9,8 +9,11 @@ description = "Synthetic text and conversation graph data for GuideLLM Rust"
 guidellm-config = { workspace = true }
 guidellm-schemas = { workspace = true }
 guidellm-tokenizer = { workspace = true }
+guidellm-audio = { workspace = true }
 arrow = { workspace = true }
 arrow-json = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
 csv = { workspace = true }
 hf-hub = { workspace = true }
 parquet = { workspace = true }

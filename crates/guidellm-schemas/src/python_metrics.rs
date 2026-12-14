@@ -255,32 +255,78 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
     let pick = |f: fn(&GenerativeRequestStats) -> Option<f64>| {
         status_from(successful, incomplete, errored, confidence, f)
     };
-    // Upstream coalesces missing token counts to zero; cache metrics below
-    // keep `None` because an unreported cached count is not a measured zero.
-    let prompt_token_count = pick(|s| Some(s.prompt_tokens.unwrap_or(0) as f64));
-    let output_token_count = pick(|s| Some(s.output_tokens.unwrap_or(0) as f64));
-    let total_token_count = pick(|s| Some(s.total_tokens.unwrap_or(0) as f64));
+    // Missing token counts are omitted, not recorded as invented zeros.
+    let prompt_token_count = pick(|s| s.prompt_tokens.map(|n| n as f64));
+    let output_token_count = pick(|s| s.output_tokens.map(|n| n as f64));
+    let total_token_count = pick(|s| s.total_tokens.map(|n| n as f64));
     let cached_token_count = pick(|s| s.cached_tokens.map(|n| n as f64));
     let prefix_cache_hit_rate = pick(|s| s.prefix_cache_hit_rate);
     // E2E, TPOT, and ITL omit missing measurements rather than recording an
     // invented zero. This is narrower than upstream's `or 0.0` coalescing and
     // keeps counts honest when a request has no timing.
     let request_latency = pick(|s| s.request_latency);
-    let text_tokens = summary_pair(&prompt_token_count, &output_token_count, &total_token_count);
+    let prompt_tokens_per_second = rate_status(
+        successful.iter(),
+        incomplete.iter(),
+        errored.iter(),
+        measure_start,
+        measure_end,
+        |stats| stats.prompt_tokens_timing().into_iter().collect(),
+    );
+    let output_tokens_per_second = rate_status(
+        successful.iter(),
+        incomplete.iter(),
+        errored.iter(),
+        measure_start,
+        measure_end,
+        |stats| stats.output_tokens_timings(),
+    );
+    let tokens_per_second = rate_status(
+        successful.iter(),
+        incomplete.iter(),
+        errored.iter(),
+        measure_start,
+        measure_end,
+        |stats| stats.total_tokens_timings(),
+    );
+    let text_tokens = summary_pair(
+        &prompt_token_count,
+        &output_token_count,
+        &total_token_count,
+        Some(&prompt_tokens_per_second),
+        Some(&output_tokens_per_second),
+        Some(&tokens_per_second),
+    );
     let text = json!({
         "tokens": text_tokens,
-        "words": word_char_summary(successful, incomplete, errored, confidence, true),
-        "characters": word_char_summary(successful, incomplete, errored, confidence, false),
+        "words": word_char_summary(
+            successful,
+            incomplete,
+            errored,
+            confidence,
+            measure_start,
+            measure_end,
+            true,
+        ),
+        "characters": word_char_summary(
+            successful,
+            incomplete,
+            errored,
+            confidence,
+            measure_start,
+            measure_end,
+            false,
+        ),
     });
     let tool_call = json!({
         "tokens": tool_summary(successful, incomplete, errored, confidence, |s| {
-            s.output_metrics.tool_call_tokens.map(|n| n as f64)
+            s.output_metrics.measured.tool_call_tokens.map(|n| n as f64)
         }),
         "mixed_tokens": tool_summary(successful, incomplete, errored, confidence, |s| {
-            s.output_metrics.mixed_content_tool_tokens.map(|n| n as f64)
+            s.output_metrics.measured.mixed_content_tool_tokens.map(|n| n as f64)
         }),
         "count": tool_summary(successful, incomplete, errored, confidence, |s| {
-            s.output_metrics.tool_call_count.map(|n| n as f64)
+            s.output_metrics.measured.tool_call_count.map(|n| n as f64)
         }),
     });
 
@@ -342,41 +388,20 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
         time_to_first_output_token_ms: pick(|s| s.time_to_first_output_token_ms),
         time_per_output_token_ms: weighted_status(successful, incomplete, errored, |s| {
             s.time_per_output_token_ms
-                .zip(s.output_tokens)
+                .zip(s.output_text_tokens)
                 .map(|(tpot, tokens)| (tpot, tokens as f64))
         }),
         inter_token_latency_ms: weighted_status(successful, incomplete, errored, |s| {
             s.inter_token_latency_ms
-                .zip(s.output_tokens)
+                .zip(s.output_text_tokens)
                 .map(|(itl, tokens)| (itl, (tokens as f64 - 1.0).max(0.0)))
         }),
         // Websocket RTT is unused. The keys are still required, so they are empty.
         time_to_last_round_trip_ms: zero_status(),
         avg_round_trip_time_ms: zero_status(),
-        prompt_tokens_per_second: rate_status(
-            successful.iter(),
-            incomplete.iter(),
-            errored.iter(),
-            measure_start,
-            measure_end,
-            |stats| stats.prompt_tokens_timing().into_iter().collect(),
-        ),
-        output_tokens_per_second: rate_status(
-            successful.iter(),
-            incomplete.iter(),
-            errored.iter(),
-            measure_start,
-            measure_end,
-            |stats| stats.output_tokens_timings(),
-        ),
-        tokens_per_second: rate_status(
-            successful.iter(),
-            incomplete.iter(),
-            errored.iter(),
-            measure_start,
-            measure_end,
-            |stats| stats.total_tokens_timings(),
-        ),
+        prompt_tokens_per_second,
+        output_tokens_per_second,
+        tokens_per_second,
         output_tokens_per_iteration: flat_status(successful, incomplete, errored, None, |s| {
             s.output_tokens_timings()
                 .into_iter()
@@ -393,7 +418,14 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
         // Modality blocks are raw JSON so unused inners stay null without extra types.
         image: json!({"tokens": null, "images": null, "pixels": null, "bytes": null}),
         video: json!({"tokens": null, "frames": null, "seconds": null, "bytes": null}),
-        audio: json!({"tokens": null, "samples": null, "seconds": null, "bytes": null}),
+        audio: audio_summary(
+            successful,
+            incomplete,
+            errored,
+            confidence,
+            measure_start,
+            measure_end,
+        ),
         tool_call,
         turns,
         slo_attainment: attainment,
@@ -600,16 +632,19 @@ fn summary_pair(
     input: &StatusDistribution,
     output: &StatusDistribution,
     total: &StatusDistribution,
+    input_per_second: Option<&StatusDistribution>,
+    output_per_second: Option<&StatusDistribution>,
+    total_per_second: Option<&StatusDistribution>,
 ) -> MetricsSummary {
     MetricsSummary {
         input: Some(input.clone()),
-        input_per_second: None,
+        input_per_second: input_per_second.cloned(),
         input_concurrency: None,
         output: Some(output.clone()),
-        output_per_second: None,
+        output_per_second: output_per_second.cloned(),
         output_concurrency: None,
         total: Some(total.clone()),
-        total_per_second: None,
+        total_per_second: total_per_second.cloned(),
         total_concurrency: None,
     }
 }
@@ -619,15 +654,17 @@ fn word_char_summary(
     incomplete: &[GenerativeRequestStats],
     errored: &[GenerativeRequestStats],
     confidence: Option<f64>,
+    measure_start: f64,
+    measure_end: f64,
     words: bool,
 ) -> Option<MetricsSummary> {
     let input = if words {
         status_from(successful, incomplete, errored, confidence, |s| {
-            s.input_metrics.text_words.map(|n| n as f64)
+            s.input_metrics.measured.text_words.map(|n| n as f64)
         })
     } else {
         status_from(successful, incomplete, errored, confidence, |s| {
-            s.input_metrics.text_characters.map(|n| n as f64)
+            s.input_metrics.measured.text_characters.map(|n| n as f64)
         })
     };
     if input.total.as_ref().is_some_and(|p| p.count == 0) {
@@ -635,19 +672,47 @@ fn word_char_summary(
     }
     let output = if words {
         status_from(successful, incomplete, errored, confidence, |s| {
-            s.output_metrics.text_words.map(|n| n as f64)
+            s.output_metrics.measured.text_words.map(|n| n as f64)
         })
     } else {
         status_from(successful, incomplete, errored, confidence, |s| {
-            s.output_metrics.text_characters.map(|n| n as f64)
+            s.output_metrics.measured.text_characters.map(|n| n as f64)
         })
     };
+    let rate = |input_side: bool| {
+        rate_status(
+            successful.iter(),
+            incomplete.iter(),
+            errored.iter(),
+            measure_start,
+            measure_end,
+            move |stats| {
+                let value = if input_side {
+                    if words {
+                        stats.input_metrics.measured.text_words
+                    } else {
+                        stats.input_metrics.measured.text_characters
+                    }
+                } else if words {
+                    stats.output_metrics.measured.text_words
+                } else {
+                    stats.output_metrics.measured.text_characters
+                };
+                match (stats.request_end_time, value) {
+                    (Some(at), Some(value)) => vec![(at, value as f64)],
+                    _ => Vec::new(),
+                }
+            },
+        )
+    };
+    let input_per_second = rate(true);
+    let output_per_second = rate(false);
     Some(MetricsSummary {
         input: Some(input),
-        input_per_second: None,
+        input_per_second: dist_if_any(input_per_second),
         input_concurrency: None,
         output: Some(output),
-        output_per_second: None,
+        output_per_second: dist_if_any(output_per_second),
         output_concurrency: None,
         total: None,
         total_per_second: None,
@@ -676,6 +741,287 @@ fn tool_summary(
         total: None,
         total_per_second: None,
         total_concurrency: None,
+    })
+}
+
+fn dist_if_any(dist: StatusDistribution) -> Option<StatusDistribution> {
+    if dist.total.as_ref().is_some_and(|value| value.count > 0) {
+        Some(dist)
+    } else {
+        None
+    }
+}
+
+fn combined_status(
+    successful: &[GenerativeRequestStats],
+    incomplete: &[GenerativeRequestStats],
+    errored: &[GenerativeRequestStats],
+    confidence: Option<f64>,
+    input: impl Fn(&GenerativeRequestStats) -> Option<f64>,
+    output: impl Fn(&GenerativeRequestStats) -> Option<f64>,
+) -> StatusDistribution {
+    let collect = |items: &[GenerativeRequestStats]| {
+        let mut samples = values(items, &input);
+        samples.extend(values(items, &output));
+        samples
+    };
+    from_groups(
+        &collect(successful),
+        &collect(incomplete),
+        &collect(errored),
+        confidence,
+    )
+}
+
+fn metric_rate(
+    successful: &[GenerativeRequestStats],
+    incomplete: &[GenerativeRequestStats],
+    errored: &[GenerativeRequestStats],
+    start: f64,
+    end: f64,
+    pick: impl Fn(&GenerativeRequestStats) -> Option<f64> + Copy,
+) -> Option<StatusDistribution> {
+    dist_if_any(rate_status(
+        successful.iter(),
+        incomplete.iter(),
+        errored.iter(),
+        start,
+        end,
+        |stats| match (stats.request_end_time, pick(stats)) {
+            (Some(at), Some(value)) => vec![(at, value)],
+            _ => Vec::new(),
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audio_metric_summary(
+    successful: &[GenerativeRequestStats],
+    incomplete: &[GenerativeRequestStats],
+    errored: &[GenerativeRequestStats],
+    confidence: Option<f64>,
+    measure_start: f64,
+    measure_end: f64,
+    input_pick: impl Fn(&GenerativeRequestStats) -> Option<f64> + Copy,
+    output_pick: impl Fn(&GenerativeRequestStats) -> Option<f64> + Copy,
+) -> Value {
+    let input = dist_if_any(status_from(
+        successful, incomplete, errored, confidence, input_pick,
+    ));
+    let output = dist_if_any(status_from(
+        successful,
+        incomplete,
+        errored,
+        confidence,
+        output_pick,
+    ));
+    let total = if input.is_some() && output.is_some() {
+        Some(combined_status(
+            successful,
+            incomplete,
+            errored,
+            confidence,
+            input_pick,
+            output_pick,
+        ))
+    } else {
+        None
+    };
+    let input_per_second = metric_rate(
+        successful,
+        incomplete,
+        errored,
+        measure_start,
+        measure_end,
+        input_pick,
+    );
+    let output_per_second = metric_rate(
+        successful,
+        incomplete,
+        errored,
+        measure_start,
+        measure_end,
+        output_pick,
+    );
+    json!({
+        "input": input,
+        "input_per_second": input_per_second,
+        "input_concurrency": Value::Null,
+        "output": output,
+        "output_per_second": output_per_second,
+        "output_concurrency": Value::Null,
+        "total": total,
+        "total_per_second": Value::Null,
+        "total_concurrency": Value::Null,
+    })
+}
+
+fn audio_summary(
+    successful: &[GenerativeRequestStats],
+    incomplete: &[GenerativeRequestStats],
+    errored: &[GenerativeRequestStats],
+    confidence: Option<f64>,
+    measure_start: f64,
+    measure_end: f64,
+) -> Value {
+    let tokens = audio_metric_summary(
+        successful,
+        incomplete,
+        errored,
+        confidence,
+        measure_start,
+        measure_end,
+        |stats| {
+            stats
+                .input_metrics
+                .measured
+                .audio_tokens
+                .map(|value| value as f64)
+        },
+        |stats| {
+            stats
+                .output_metrics
+                .measured
+                .audio_tokens
+                .map(|value| value as f64)
+        },
+    );
+    let samples = audio_metric_summary(
+        successful,
+        incomplete,
+        errored,
+        confidence,
+        measure_start,
+        measure_end,
+        |stats| {
+            stats
+                .input_metrics
+                .resolved_audio_samples()
+                .map(|value| value as f64)
+        },
+        |stats| {
+            stats
+                .output_metrics
+                .resolved_audio_samples()
+                .map(|value| value as f64)
+        },
+    );
+    let seconds = audio_metric_summary(
+        successful,
+        incomplete,
+        errored,
+        confidence,
+        measure_start,
+        measure_end,
+        |stats| stats.input_metrics.resolved_audio_seconds(),
+        |stats| stats.output_metrics.resolved_audio_seconds(),
+    );
+    let bytes = audio_metric_summary(
+        successful,
+        incomplete,
+        errored,
+        confidence,
+        measure_start,
+        measure_end,
+        |stats| {
+            stats
+                .input_metrics
+                .resolved_audio_bytes()
+                .map(|value| value as f64)
+        },
+        |stats| {
+            stats
+                .output_metrics
+                .resolved_audio_bytes()
+                .map(|value| value as f64)
+        },
+    );
+    let ttfp_ms = audio_metric_summary(
+        successful,
+        incomplete,
+        errored,
+        confidence,
+        measure_start,
+        measure_end,
+        |_| None,
+        |stats| stats.output_metrics.derived_audio.ttfp_ms,
+    );
+    let rtf = audio_metric_summary(
+        successful,
+        incomplete,
+        errored,
+        confidence,
+        measure_start,
+        measure_end,
+        |_| None,
+        |stats| stats.output_metrics.derived_audio.rtf.or(stats.audio_rtf),
+    );
+    let underrun = audio_metric_summary(
+        successful,
+        incomplete,
+        errored,
+        confidence,
+        measure_start,
+        measure_end,
+        |_| None,
+        |stats| stats.output_metrics.derived_audio.underrun_seconds,
+    );
+    let continuity = audio_metric_summary(
+        successful,
+        incomplete,
+        errored,
+        confidence,
+        measure_start,
+        measure_end,
+        |_| None,
+        |stats| {
+            stats
+                .output_metrics
+                .derived_audio
+                .continuity_ok
+                .map(|ok| u8::from(ok) as f64)
+        },
+    );
+
+    let output_seconds: Vec<f64> = successful
+        .iter()
+        .filter_map(|stats| stats.output_metrics.resolved_audio_seconds())
+        .collect();
+    let window = measure_end - measure_start;
+    let audio_throughput = if !output_seconds.is_empty() && window.is_finite() && window > 0.0 {
+        let total: f64 = output_seconds.iter().sum();
+        total.is_finite().then_some(total / window)
+    } else {
+        None
+    };
+
+    let mut weighted_rtf = 0.0;
+    let mut paired_seconds = 0.0;
+    for stats in successful {
+        let Some(duration) = stats.output_metrics.resolved_audio_seconds() else {
+            continue;
+        };
+        let Some(rtf) = stats.output_metrics.derived_audio.rtf.or(stats.audio_rtf) else {
+            continue;
+        };
+        if duration.is_finite() && duration > 0.0 && rtf.is_finite() && rtf >= 0.0 {
+            weighted_rtf += rtf * duration;
+            paired_seconds += duration;
+        }
+    }
+    let aggregate_rtf = (paired_seconds > 0.0).then_some(weighted_rtf / paired_seconds);
+
+    json!({
+        "tokens": tokens,
+        "samples": samples,
+        "seconds": seconds,
+        "bytes": bytes,
+        "ttfp_ms": ttfp_ms,
+        "rtf": rtf,
+        "underrun_seconds": underrun,
+        "continuity_ok_rate": continuity,
+        "audio_throughput": audio_throughput,
+        "aggregate_rtf": aggregate_rtf,
     })
 }
 

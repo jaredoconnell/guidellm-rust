@@ -1,0 +1,9 @@
+{
+  "backend": "kind=openai_http,target=http://localhost:8000",
+  "profile": "kind=synchronous",
+  "data": [
+    "kind=synthetic_audio,duration_seconds=0.2,sample_rate=16000,content=sine,format=wav"
+  ],
+  "constraints": ["kind=max_requests,count=10"],
+  "outputs": ["kind=json,path=benchmarks.json"]
+}

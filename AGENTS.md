@@ -34,6 +34,7 @@ How this port is built (do not reopen without asking):
 | `crates/guidellm-cli` | Binary entrypoint |
 | `crates/guidellm-config` | ArgString, scenarios, overrides |
 | `crates/guidellm-schemas` | Requests, graphs, metrics |
+| `crates/guidellm-audio` | Pure-Rust audio synthesis, PCM/WAV layout, codecs |
 | `crates/guidellm-tokenizer` | Hugging Face `tokenizers` + `hf-hub` |
 | `crates/guidellm-data` | Synthetic DAG generation |
 | `crates/guidellm-backend` | OpenAI HTTP + SSE |

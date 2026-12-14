@@ -1,8 +1,142 @@
 //! Per-request stats matching Python `GenerativeRequestStats` JSON shape.
+//!
+//! Measured wire values and post-computed audio values stay separate at
+//! runtime (`ReportUsageMetrics`); the custom serializer joins them only when
+//! producing the Python-shaped report.
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
 
-use crate::{GenerationResponse, RequestInfo, RequestResult, RequestStatus, UsageMetrics};
+use crate::{
+    DerivedAudioMetrics, OutputMedia, RequestInfo, RequestResult, RequestStatus, ResolvedUsage,
+    UsageMetrics,
+};
+
+/// Measured usage plus derived audio measurements for one direction.
+#[derive(Debug, Clone, Default)]
+pub struct ReportUsageMetrics {
+    /// Wire-reported / request-estimated usage.
+    pub measured: UsageMetrics,
+    /// Post-computed audio values. Kept separate on purpose.
+    pub derived_audio: DerivedAudioMetrics,
+}
+
+impl ReportUsageMetrics {
+    pub fn measured_only(measured: UsageMetrics) -> Self {
+        Self {
+            measured,
+            derived_audio: DerivedAudioMetrics::default(),
+        }
+    }
+
+    /// Precedence for overlapping fields: server-reported wins over derived.
+    pub fn resolved_audio_samples(&self) -> Option<u64> {
+        self.measured
+            .audio_samples
+            .or_else(|| self.derived_audio.resolved_samples())
+    }
+
+    pub fn resolved_audio_seconds(&self) -> Option<f64> {
+        self.measured
+            .audio_seconds
+            .or_else(|| self.derived_audio.resolved_seconds())
+    }
+
+    pub fn resolved_audio_bytes(&self) -> Option<u64> {
+        self.measured
+            .audio_bytes
+            .or_else(|| self.derived_audio.resolved_bytes())
+    }
+
+    fn to_value(&self) -> Value {
+        let mut map = match serde_json::to_value(&self.measured) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        if let Some(value) = self.resolved_audio_samples() {
+            map.insert("audio_samples".into(), Value::from(value));
+        }
+        if let Some(value) = self.resolved_audio_seconds() {
+            map.insert("audio_seconds".into(), Value::from(value));
+        }
+        if let Some(value) = self.resolved_audio_bytes() {
+            map.insert("audio_bytes".into(), Value::from(value));
+        }
+        if let Some(value) = self.derived_audio.ttfp_ms {
+            map.insert("audio_ttfp_ms".into(), Value::from(value));
+        }
+        if let Some(value) = self.derived_audio.rtf {
+            map.insert("audio_rtf".into(), Value::from(value));
+        }
+        if let Some(value) = self.derived_audio.underrun_seconds {
+            map.insert("audio_underrun_seconds".into(), Value::from(value));
+        }
+        if let Some(value) = self.derived_audio.continuity_ok {
+            map.insert("audio_continuity_ok".into(), Value::from(u8::from(value)));
+        }
+        Value::Object(map)
+    }
+
+    fn from_value(value: Value) -> Self {
+        let measured: UsageMetrics = serde_json::from_value(value.clone()).unwrap_or_default();
+        let mut derived = DerivedAudioMetrics::default();
+        if let Some(v) = value.get("audio_ttfp_ms").and_then(Value::as_f64) {
+            derived.ttfp_ms = Some(v);
+        }
+        if let Some(v) = value.get("audio_rtf").and_then(Value::as_f64) {
+            derived.rtf = Some(v);
+        }
+        if let Some(v) = value.get("audio_underrun_seconds").and_then(Value::as_f64) {
+            derived.underrun_seconds = Some(v);
+        }
+        if let Some(v) = value.get("audio_continuity_ok").and_then(Value::as_u64) {
+            derived.continuity_ok = Some(v != 0);
+        }
+        Self {
+            measured,
+            derived_audio: derived,
+        }
+    }
+}
+
+impl Serialize for ReportUsageMetrics {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.to_value() {
+            Value::Object(map) => {
+                let mut ser = serializer.serialize_map(Some(map.len()))?;
+                for (key, value) in map {
+                    ser.serialize_entry(&key, &value)?;
+                }
+                ser.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ReportUsageMetrics {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ReportUsageMetrics;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a usage metrics object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+                let mut map = Map::new();
+                while let Some((key, value)) = access.next_entry::<String, Value>()? {
+                    map.insert(key, value);
+                }
+                Ok(ReportUsageMetrics::from_value(Value::Object(map)))
+            }
+        }
+        deserializer.deserialize_map(V).map_err(de::Error::custom)
+    }
+}
 
 /// One request's stats as written under `benchmark.requests.{successful,errored,incomplete}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,9 +155,12 @@ pub struct GenerativeRequestStats {
     pub reasoning_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<serde_json::Value>,
+    /// Generated media packets (retention policy may clear these).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_media: Option<Vec<OutputMedia>>,
     pub info: RequestInfo,
-    pub input_metrics: UsageMetrics,
-    pub output_metrics: UsageMetrics,
+    pub input_metrics: ReportUsageMetrics,
+    pub output_metrics: ReportUsageMetrics,
     /// Backend-reported per-request metrics, unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_metrics: Option<serde_json::Value>,
@@ -50,6 +187,9 @@ pub struct GenerativeRequestStats {
     pub time_per_output_token_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inter_token_latency_ms: Option<f64>,
+    /// Report-only audio RTF: derived value or request-latency fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rtf: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_per_second: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +212,9 @@ pub struct GenerativeRequestStats {
     /// `request_end - targeted_start`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_scheduled_latency: Option<f64>,
+    /// Text-token fallback used for TPOT/ITL; internal, not serialized.
+    #[serde(skip)]
+    pub output_text_tokens: Option<u64>,
 }
 
 /// Status-bucketed request samples, matching Python `benchmark.requests`.
@@ -89,44 +232,60 @@ pub struct BenchmarkRequests {
 }
 
 impl GenerativeRequestStats {
-    /// Build report-ready stats from a terminal request result, computing
-    /// input/output usage metrics first (see [`GenerationResponse::compile_stats`]).
+    /// Build report-ready stats from a terminal request result. The response's
+    /// policy (or audio-only status) decides whether request estimates may fill
+    /// missing output.
     pub fn from_result(result: &RequestResult, prefer_response_metrics: bool) -> Self {
         let completed = result.info.status == RequestStatus::Completed;
-        let (input, output) = match &result.response {
-            Some(resp) => resp.compile_stats(
-                &result.request,
-                prefer_response_metrics,
-                completed,
-                result.info.timings.token_iterations,
-            ),
-            None if completed => (
-                result.request.input_metrics.clone(),
-                result.request.output_metrics.clone(),
-            ),
-            None => (
-                result.request.input_metrics.clone(),
-                UsageMetrics::default(),
-            ),
+        let resolved = match &result.response {
+            Some(resp) => {
+                let policy = if resp.audio.as_ref().is_some_and(|audio| audio.audio_only) {
+                    crate::OutputMetricPolicy::ServerOnly
+                } else {
+                    resp.output_policy
+                };
+                resp.resolve_usage(
+                    &result.request,
+                    prefer_response_metrics,
+                    completed,
+                    result.info.timings.token_iterations,
+                    policy,
+                )
+            }
+            None if completed => ResolvedUsage {
+                input: result.request.input_metrics.clone(),
+                output: result.request.output_metrics.clone(),
+                output_text_tokens: result.request.output_metrics.text_tokens,
+                input_source: crate::UsageSource::RequestEstimate,
+                output_source: crate::UsageSource::RequestEstimate,
+            },
+            None => ResolvedUsage {
+                input: result.request.input_metrics.clone(),
+                output: UsageMetrics::default(),
+                output_text_tokens: None,
+                input_source: crate::UsageSource::RequestEstimate,
+                output_source: crate::UsageSource::None,
+            },
         };
-        Self::from_result_with_metrics(result, input, output)
+        Self::from_resolved(result, resolved)
     }
 
-    /// Same as `from_result`, but takes already-computed `(input, output)`
-    /// usage metrics. Lets callers that already ran `compile_stats` (e.g.
-    /// `MetricsAccumulator::update`) avoid recomputing it.
-    pub fn from_result_with_metrics(
-        result: &RequestResult,
-        input: UsageMetrics,
-        output: UsageMetrics,
-    ) -> Self {
+    /// Build stats from usage that a caller already resolved (avoids a second
+    /// policy resolution in the accumulator).
+    pub fn from_resolved(result: &RequestResult, resolved: ResolvedUsage) -> Self {
         let mut info = result.info.clone();
-        // Python serializes these computed fields on RequestInfo.
         info.started_at = info.timings.request_start.or(info.timings.resolve_start);
         info.completed_at = info.timings.request_end.or(info.timings.resolve_end);
 
-        let prompt_tokens = input.total_tokens.or(input.text_tokens);
-        let output_tokens = output.total_tokens.or(output.text_tokens).or_else(|| {
+        let response = result.response.as_ref();
+        let finalized = response.and_then(|resp| resp.audio.as_ref());
+        let audio_only = finalized.is_some_and(|audio| audio.audio_only);
+        let derived_audio = finalized
+            .map(|audio| audio.metrics.clone())
+            .unwrap_or_default();
+
+        let prompt_tokens = resolved.input.known_total_tokens();
+        let output_tokens = resolved.output.known_total_tokens().or_else(|| {
             let n = result.info.timings.token_iterations;
             if n > 0 {
                 Some(n)
@@ -138,7 +297,7 @@ impl GenerativeRequestStats {
             (None, None) => None,
             (p, o) => Some(p.unwrap_or(0) + o.unwrap_or(0)),
         };
-        let cached_tokens = input.cached_tokens;
+        let cached_tokens = resolved.input.cached_tokens;
         let prefix_cache_hit_rate = match (cached_tokens, prompt_tokens) {
             (Some(cached), Some(prompt)) if prompt > 0 => Some(cached as f64 / prompt as f64),
             _ => None,
@@ -157,6 +316,7 @@ impl GenerativeRequestStats {
         let last_token = result.info.timings.last_token_iteration;
         let first_output = result.info.timings.first_output_token_iteration;
         let token_iterations = result.info.timings.token_iterations;
+        let output_text_tokens = resolved.output_text_tokens;
 
         let time_to_first_token_ms = match (first_token, start) {
             (Some(f), Some(s)) => Some(1000.0 * (f - s)),
@@ -166,12 +326,14 @@ impl GenerativeRequestStats {
             (Some(f), Some(s)) => Some(1000.0 * (f - s)),
             _ => None,
         };
-        let time_per_output_token_ms = match (start, last_token.or(request_end_time), output_tokens)
-        {
-            (Some(s), Some(last), Some(out)) if out > 0 => Some(1000.0 * (last - s) / out as f64),
-            _ => None,
-        };
-        let inter_token_latency_ms = match (first_token, last_token, output_tokens) {
+        let time_per_output_token_ms =
+            match (start, last_token.or(request_end_time), output_text_tokens) {
+                (Some(s), Some(last), Some(out)) if out > 0 => {
+                    Some(1000.0 * (last - s) / out as f64)
+                }
+                _ => None,
+            };
+        let inter_token_latency_ms = match (first_token, last_token, output_text_tokens) {
             (Some(f), Some(l), Some(out)) if out > 1 => Some(1000.0 * (l - f) / (out - 1) as f64),
             _ => None,
         };
@@ -212,11 +374,30 @@ impl GenerativeRequestStats {
             _ => None,
         };
 
-        let response_id = result
-            .response
-            .as_ref()
-            .and_then(|r: &GenerationResponse| r.response_id.clone())
-            .or_else(|| result.response.as_ref().and_then(|r| r.request_id.clone()));
+        // Report-only resolution for overlapping audio fields.
+        let mut output_report = ReportUsageMetrics {
+            measured: resolved.output.clone(),
+            derived_audio,
+        };
+        if audio_only {
+            output_report.measured.text_tokens = None;
+            output_report.measured.text_words = None;
+            output_report.measured.text_characters = None;
+        }
+        let audio_rtf = output_report.derived_audio.rtf.or_else(|| {
+            let duration = output_report.resolved_audio_seconds()?;
+            if duration <= 0.0 {
+                return None;
+            }
+            request_latency.map(|latency| latency / duration)
+        });
+        if audio_rtf.is_some() {
+            output_report.derived_audio.rtf = audio_rtf;
+        }
+
+        let response_id = response
+            .and_then(|r| r.response_id.clone())
+            .or_else(|| response.and_then(|r| r.request_id.clone()));
 
         Self {
             type_: "generative_request_stats".into(),
@@ -226,12 +407,9 @@ impl GenerativeRequestStats {
                 // Fallback: serialize stored request arguments if backend didn't set args.
                 serde_json::to_string(&result.request.arguments).ok()
             }),
-            output: result.response.as_ref().and_then(|r| r.text.clone()),
-            reasoning_output: result
-                .response
-                .as_ref()
-                .and_then(|r| r.reasoning_text.clone()),
-            tool_calls: result.response.as_ref().and_then(|response| {
+            output: response.and_then(|r| r.text.clone()),
+            reasoning_output: response.and_then(|r| r.reasoning_text.clone()),
+            tool_calls: response.and_then(|response| {
                 response.tool_calls.as_ref().and_then(|calls| {
                     if calls.is_empty() {
                         None
@@ -240,13 +418,11 @@ impl GenerativeRequestStats {
                     }
                 })
             }),
+            output_media: response.and_then(|r| r.output_media.clone()),
             info,
-            input_metrics: input,
-            output_metrics: output,
-            response_metrics: result
-                .response
-                .as_ref()
-                .and_then(|response| response.response_metrics.clone()),
+            input_metrics: ReportUsageMetrics::measured_only(resolved.input),
+            output_metrics: output_report,
+            response_metrics: response.and_then(|r| r.response_metrics.clone()),
             request_start_time,
             request_end_time,
             request_latency,
@@ -258,6 +434,7 @@ impl GenerativeRequestStats {
             time_to_first_token_ms,
             time_per_output_token_ms,
             inter_token_latency_ms,
+            audio_rtf,
             tokens_per_second,
             output_tokens_per_second,
             time_to_first_output_token_ms,
@@ -267,6 +444,7 @@ impl GenerativeRequestStats {
             turn_predecessor_delay,
             turn_scheduling_delay,
             request_scheduled_latency,
+            output_text_tokens,
         }
     }
 

@@ -212,6 +212,8 @@ fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io:
     writeln!(out)?;
     print_python_text_metrics(out, benches, color)?;
     writeln!(out)?;
+    print_python_audio_metrics(out, benches, color)?;
+    writeln!(out)?;
     print_python_request_counts(out, benches, color)?;
     writeln!(out)?;
     print_python_latency(out, benches, color)?;
@@ -985,73 +987,291 @@ fn print_python_run_summary(
 }
 
 /// `Text Metrics Statistics` table from raw Python-shaped JSON.
+///
+/// Groups with no observations are omitted, matching Rich's empty-column drop.
 fn print_python_text_metrics(
     out: &mut impl Write,
     benches: &[Value],
     color: bool,
 ) -> io::Result<()> {
-    let headers = vec![
-        vec!["Benchmark", "Strategy", ""],
-        vec!["Input Tokens", "Per Request", "Mdn"],
-        vec!["", "", "p95"],
-        vec!["", "Per Second", "Mdn"],
-        vec!["", "", "Mean"],
-        vec!["Output Tokens", "Per Request", "Mdn"],
-        vec!["", "", "p95"],
-        vec!["", "Per Second", "Mdn"],
-        vec!["", "", "Mean"],
-        vec!["Input Words", "Per Request", "Mdn"],
-        vec!["", "", "p95"],
-        vec!["Output Words", "Per Request", "Mdn"],
-        vec!["", "", "p95"],
-        vec!["Input Characters", "Per Request", "Mdn"],
-        vec!["", "", "p95"],
-        vec!["Output Characters", "Per Request", "Mdn"],
-        vec!["", "", "p95"],
-    ];
-    let mut rows = Vec::new();
-    for b in benches {
-        let m = b.get("metrics").unwrap_or(&Value::Null);
-        let in_tok = py_status_dist(m, "text/tokens/input", "successful")
-            .or_else(|| m.pointer("/text/tokens/input/successful"));
-        // Prefer modality path; fall back to prompt/output_token_count.
-        let in_tok = in_tok.or_else(|| py_status_dist(m, "prompt_token_count", "successful"));
-        let out_tok = m
-            .pointer("/text/tokens/output/successful")
-            .or_else(|| py_status_dist(m, "output_token_count", "successful"));
-        let in_tok_s = m.pointer("/text/tokens/input_per_second/successful");
-        let out_tok_s = m.pointer("/text/tokens/output_per_second/successful");
-        let in_w = m.pointer("/text/words/input/successful");
-        let out_w = m.pointer("/text/words/output/successful");
-        let in_c = m.pointer("/text/characters/input/successful");
-        let out_c = m.pointer("/text/characters/output/successful");
-        rows.push(vec![
-            strategy_from_value(b),
-            fmt_num(py_median(in_tok), 1),
-            fmt_num(py_p95(in_tok), 1),
-            fmt_num(py_median(in_tok_s), 1),
-            fmt_num(py_mean(in_tok_s), 1),
-            fmt_num(py_median(out_tok), 1),
-            fmt_num(py_p95(out_tok), 1),
-            fmt_num(py_median(out_tok_s), 1),
-            fmt_num(py_mean(out_tok_s), 1),
-            fmt_num(py_median(in_w), 1),
-            fmt_num(py_p95(in_w), 1),
-            fmt_num(py_median(out_w), 1),
-            fmt_num(py_p95(out_w), 1),
-            fmt_num(py_median(in_c), 1),
-            fmt_num(py_p95(in_c), 1),
-            fmt_num(py_median(out_c), 1),
-            fmt_num(py_p95(out_c), 1),
-        ]);
+    let groups = ["tokens", "words", "characters"];
+    let selected: Vec<(&str, &str)> = groups
+        .iter()
+        .flat_map(|group| {
+            ["input", "output"].into_iter().filter_map(move |side| {
+                let present = benches.iter().any(|bench| {
+                    let metrics = bench.get("metrics").unwrap_or(&Value::Null);
+                    let dist = metrics
+                        .pointer(&format!("/text/{group}/{side}/successful"))
+                        .or_else(|| match (*group, side) {
+                            ("tokens", "input") => {
+                                metrics.pointer("/prompt_token_count/successful")
+                            }
+                            ("tokens", "output") => {
+                                metrics.pointer("/output_token_count/successful")
+                            }
+                            _ => None,
+                        });
+                    let rate =
+                        metrics.pointer(&format!("/text/{group}/{side}_per_second/successful"));
+                    py_count(dist) > 0 || py_count(rate) > 0
+                });
+                present.then_some((*group, side))
+            })
+        })
+        .collect();
+
+    let label_for = |group: &str| match group {
+        "tokens" => "Tokens",
+        "words" => "Words",
+        _ => "Characters",
+    };
+    let mut headers: Vec<Vec<String>> =
+        vec![vec!["Benchmark".into(), "Strategy".into(), "".into()]];
+    for &(group, side) in &selected {
+        let label = format!("{} {}", title_case(side), label_for(group));
+        headers.push(vec![label, "Per Request".into(), "Mdn".into()]);
+        headers.push(vec!["".into(), "".into(), "p95".into()]);
+        headers.push(vec!["".into(), "Per Second".into(), "Mdn".into()]);
+        headers.push(vec!["".into(), "".into(), "Mean".into()]);
     }
-    print_table(
+    let mut rows = Vec::new();
+    for bench in benches {
+        let metrics = bench.get("metrics").unwrap_or(&Value::Null);
+        let mut row = vec![strategy_from_value(bench)];
+        for &(group, side) in &selected {
+            let dist = metrics
+                .pointer(&format!("/text/{group}/{side}/successful"))
+                .or_else(|| match (group, side) {
+                    ("tokens", "input") => metrics.pointer("/prompt_token_count/successful"),
+                    ("tokens", "output") => metrics.pointer("/output_token_count/successful"),
+                    _ => None,
+                });
+            let rate = metrics.pointer(&format!("/text/{group}/{side}_per_second/successful"));
+            row.push(fmt_num(py_median(dist), 1));
+            row.push(fmt_num(py_p95(dist), 1));
+            row.push(fmt_num(py_median(rate), 1));
+            row.push(fmt_num(py_mean(rate), 1));
+        }
+        rows.push(row);
+    }
+    print_owned_table(
         out,
         "Text Metrics Statistics (Completed Requests)",
         &headers,
         &rows,
         color,
     )
+}
+
+/// Audio usage and generation tables from raw Python-shaped JSON.
+fn print_python_audio_metrics(
+    out: &mut impl Write,
+    benches: &[Value],
+    color: bool,
+) -> io::Result<()> {
+    let groups = [
+        ("tokens", "Tokens"),
+        ("samples", "Frames"),
+        ("seconds", "Seconds"),
+        ("bytes", "Bytes"),
+    ];
+    let has_audio = benches.iter().any(|bench| {
+        let metrics = bench.get("metrics").unwrap_or(&Value::Null);
+        groups.iter().any(|(key, _)| {
+            py_count(metrics.pointer(&format!("/audio/{key}/output/successful"))) > 0
+                || py_count(metrics.pointer(&format!("/audio/{key}/input/successful"))) > 0
+        }) || py_count(metrics.pointer("/audio/ttfp_ms/output/successful")) > 0
+    });
+    if !has_audio {
+        return Ok(());
+    }
+
+    // Python drops columns/groups that have no observations (Rich removes
+    // empty columns). Only include a direction when at least one benchmark
+    // reported it.
+    let selected: Vec<(&str, &str)> = groups
+        .iter()
+        .flat_map(|(key, _)| {
+            ["input", "output"].into_iter().filter_map(move |side| {
+                let present = benches.iter().any(|bench| {
+                    let metrics = bench.get("metrics").unwrap_or(&Value::Null);
+                    py_count(metrics.pointer(&format!("/audio/{key}/{side}/successful"))) > 0
+                        || py_count(
+                            metrics.pointer(&format!("/audio/{key}/{side}_per_second/successful")),
+                        ) > 0
+                });
+                present.then_some((*key, side))
+            })
+        })
+        .collect();
+
+    if !selected.is_empty() {
+        let mut headers: Vec<Vec<String>> =
+            vec![vec!["Benchmark".into(), "Strategy".into(), "".into()]];
+        for &(key, side) in &selected {
+            let label = match key {
+                "tokens" => "Tokens",
+                "samples" => "Frames",
+                "seconds" => "Seconds",
+                _ => "Bytes",
+            };
+            let group = format!("{} {}", title_case(side), label);
+            headers.push(vec![group.clone(), "Per Request".into(), "Mdn".into()]);
+            headers.push(vec!["".into(), "".into(), "p95".into()]);
+            headers.push(vec!["".into(), "Per Second".into(), "Mdn".into()]);
+            headers.push(vec!["".into(), "".into(), "Mean".into()]);
+        }
+        let mut rows = Vec::new();
+        for bench in benches {
+            let metrics = bench.get("metrics").unwrap_or(&Value::Null);
+            let mut row = vec![strategy_from_value(bench)];
+            for &(key, side) in &selected {
+                let dist = metrics.pointer(&format!("/audio/{key}/{side}/successful"));
+                let rate = metrics.pointer(&format!("/audio/{key}/{side}_per_second/successful"));
+                row.push(fmt_num(py_median(dist), 1));
+                row.push(fmt_num(py_p95(dist), 1));
+                row.push(fmt_num(py_median(rate), 1));
+                row.push(fmt_num(py_mean(rate), 1));
+            }
+            rows.push(row);
+        }
+        print_owned_table(
+            out,
+            "Audio Metrics Statistics (Completed Requests)",
+            &headers,
+            &rows,
+            color,
+        )?;
+    }
+
+    let generation = [
+        ("ttfp_ms", "Audio TTFP", "ms"),
+        ("rtf", "Audio RTF", "Ratio"),
+        ("underrun_seconds", "Audio Underrun", "Sec"),
+    ];
+    let mut headers: Vec<Vec<String>> =
+        vec![vec!["Benchmark".into(), "Strategy".into(), "".into()]];
+    for (_, label, unit) in generation {
+        headers.push(vec![label.into(), unit.into(), "Mdn".into()]);
+        headers.push(vec!["".into(), "".into(), "Mean".into()]);
+        headers.push(vec!["".into(), "".into(), "p95".into()]);
+    }
+    headers.push(vec![
+        "Continuity OK".into(),
+        "Rate 0-1".into(),
+        "Mean".into(),
+    ]);
+    let mut rows = Vec::new();
+    for bench in benches {
+        let metrics = bench.get("metrics").unwrap_or(&Value::Null);
+        let mut row = vec![strategy_from_value(bench)];
+        for (key, _, _) in generation {
+            let dist = metrics.pointer(&format!("/audio/{key}/output/successful"));
+            if py_count(dist) == 0 {
+                row.push("-".into());
+                row.push("-".into());
+                row.push("-".into());
+            } else {
+                row.push(fmt_num(py_median(dist), 3));
+                row.push(fmt_num(py_mean(dist), 3));
+                row.push(fmt_num(py_p95(dist), 3));
+            }
+        }
+        let continuity = metrics.pointer("/audio/continuity_ok_rate/output/successful");
+        row.push(if py_count(continuity) == 0 {
+            "-".into()
+        } else {
+            fmt_num(py_mean(continuity), 3)
+        });
+        rows.push(row);
+    }
+    print_owned_table(
+        out,
+        "Audio Generation Statistics (Completed Requests)",
+        &headers,
+        &rows,
+        color,
+    )?;
+
+    let mut summary_rows = Vec::new();
+    for bench in benches {
+        let metrics = bench.get("metrics").unwrap_or(&Value::Null);
+        let seconds = metrics.pointer("/audio/seconds/output/successful");
+        let generated = (py_count(seconds) > 0)
+            .then(|| py_total_sum(seconds))
+            .flatten();
+        let throughput = py_f64(metrics.pointer("/audio/audio_throughput"));
+        let aggregate_rtf = py_f64(metrics.pointer("/audio/aggregate_rtf"));
+        if generated.is_none() && throughput.is_none() && aggregate_rtf.is_none() {
+            continue;
+        }
+        summary_rows.push(vec![
+            strategy_from_value(bench),
+            fmt_num(generated, 3),
+            fmt_num(py_f64(bench.get("duration")), 3),
+            fmt_num(throughput, 3),
+            fmt_num(aggregate_rtf, 3),
+        ]);
+    }
+    if !summary_rows.is_empty() {
+        let headers = vec![
+            vec![
+                "Benchmark".to_string(),
+                "Strategy".to_string(),
+                "".to_string(),
+            ],
+            vec![
+                "Audio summary".into(),
+                "Generated output audio".into(),
+                "Sec".into(),
+            ],
+            vec![
+                "Audio summary".into(),
+                "Measured duration".into(),
+                "Sec".into(),
+            ],
+            vec![
+                "Audio summary".into(),
+                "Audio throughput".into(),
+                "audio s / wall s".into(),
+            ],
+            vec![
+                "Audio summary".into(),
+                "Aggregate RTF".into(),
+                "Ratio".into(),
+            ],
+        ];
+        print_owned_table(
+            out,
+            "Audio Benchmark Summary",
+            &headers,
+            &summary_rows,
+            color,
+        )?;
+    }
+    Ok(())
+}
+
+fn print_owned_table(
+    out: &mut impl Write,
+    title: &str,
+    headers: &[Vec<String>],
+    rows: &[Vec<String>],
+    color: bool,
+) -> io::Result<()> {
+    let borrowed: Vec<Vec<&str>> = headers
+        .iter()
+        .map(|header| header.iter().map(String::as_str).collect())
+        .collect();
+    print_table(out, title, &borrowed, rows, color)
+}
+
+fn title_case(side: &str) -> &'static str {
+    match side {
+        "input" => "Input",
+        _ => "Output",
+    }
 }
 
 /// `Request Token Statistics` table from raw Python-shaped JSON.

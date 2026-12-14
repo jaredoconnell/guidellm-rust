@@ -7,8 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use guidellm_schemas::{
-    default_warning_rules, GenerationRequestArguments, GoodputSlo, TransientPhaseConfig,
-    WarningRuleArgs,
+    default_warning_rules, AudioFormat, GenerationRequestArguments, GoodputSlo,
+    SyntheticAudioContent, TransientPhaseConfig, WarningRuleArgs,
 };
 
 /// A registry value that stays typed when this port knows the `kind`, and keeps
@@ -216,6 +216,12 @@ pub struct OpenaiHttpBackendArgs {
     /// that must contain `{reasoning}`.
     #[serde(default, skip_serializing_if = "MultiturnReasoning::is_disabled")]
     pub multiturn_reasoning: MultiturnReasoning,
+    /// Output sample rate for headerless PCM speech responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output_sample_rate: Option<u32>,
+    /// Output channel count for headerless PCM speech responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output_channels: Option<u32>,
 }
 
 /// How reasoning text from a previous turn is formatted into history.
@@ -271,6 +277,8 @@ pub enum RequestFormat {
     AudioTranscriptions,
     #[serde(rename = "/v1/audio/translations")]
     AudioTranslations,
+    #[serde(rename = "/v1/audio/speech")]
+    AudioSpeech,
 }
 
 impl RequestFormat {
@@ -284,6 +292,7 @@ impl RequestFormat {
             Self::Pooling => "/pooling",
             Self::AudioTranscriptions => "/v1/audio/transcriptions",
             Self::AudioTranslations => "/v1/audio/translations",
+            Self::AudioSpeech => "/v1/audio/speech",
         }
     }
 }
@@ -323,6 +332,7 @@ pub const DEFAULT_API_PATHS: &[(&str, &str)] = &[
     ("/v1/responses", "v1/responses"),
     ("/v1/audio/transcriptions", "v1/audio/transcriptions"),
     ("/v1/audio/translations", "v1/audio/translations"),
+    ("/v1/audio/speech", "v1/audio/speech"),
     ("/pooling", "pooling"),
 ];
 
@@ -383,6 +393,8 @@ impl Default for OpenaiHttpBackendArgs {
             extras: None,
             tool_call_missing_behavior: default_tool_call_missing(),
             multiturn_reasoning: MultiturnReasoning::default(),
+            audio_output_sample_rate: None,
+            audio_output_channels: None,
         }
     }
 }
@@ -1403,6 +1415,7 @@ pub struct DbFileDataArgs {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DataArgs {
     SyntheticText(SyntheticTextDataArgs),
+    SyntheticAudio(SyntheticAudioDataArgs),
     /// Local JSON array or JSONL file. Nested `source` for traces.
     #[serde(rename = "json_file")]
     JsonFile(FileDataArgs),
@@ -1467,7 +1480,7 @@ impl DataArgs {
     }
 
     pub fn is_synthetic(&self) -> bool {
-        matches!(self, Self::SyntheticText(_))
+        matches!(self, Self::SyntheticText(_) | Self::SyntheticAudio(_))
     }
 }
 
@@ -1726,6 +1739,43 @@ fn default_output_token_attrs() -> Vec<String> {
         "gen_ai.usage.output_tokens".into(),
         "gen_ai.usage.completion_tokens".into(),
     ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyntheticAudioDataArgs {
+    /// Duration of each generated clip in seconds.
+    #[serde(default = "default_audio_duration_seconds")]
+    pub duration_seconds: f64,
+    /// Sample rate of generated audio in hertz.
+    #[serde(default = "default_audio_sample_rate")]
+    pub sample_rate: u32,
+    /// Waveform content to generate.
+    #[serde(default)]
+    pub content: SyntheticAudioContent,
+    /// Encoded output format. `ogg`/`aac` parse for parity but are rejected by
+    /// this port at data-source construction.
+    #[serde(default)]
+    pub format: AudioFormat,
+}
+
+impl SyntheticAudioDataArgs {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.duration_seconds <= 0.0 {
+            return Err("synthetic_audio duration_seconds must be > 0".into());
+        }
+        if self.sample_rate == 0 {
+            return Err("synthetic_audio sample_rate must be > 0".into());
+        }
+        Ok(())
+    }
+}
+
+fn default_audio_duration_seconds() -> f64 {
+    1.0
+}
+
+fn default_audio_sample_rate() -> u32 {
+    16_000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2136,6 +2186,7 @@ where
 fn data_kind_name(data: &DataArgs) -> &'static str {
     match data {
         DataArgs::SyntheticText(_) => "synthetic_text",
+        DataArgs::SyntheticAudio(_) => "synthetic_audio",
         DataArgs::JsonFile(_) => "json_file",
         DataArgs::ParquetFile(_) => "parquet_file",
         DataArgs::TextFile(_) => "text_file",
@@ -2346,6 +2397,7 @@ impl BenchmarkArgs {
         for d in self.data.iter() {
             match d {
                 DataArgs::SyntheticText(s) => s.validate()?,
+                DataArgs::SyntheticAudio(s) => s.validate()?,
                 DataArgs::JsonFile(file)
                 | DataArgs::ParquetFile(file)
                 | DataArgs::TextFile(file)

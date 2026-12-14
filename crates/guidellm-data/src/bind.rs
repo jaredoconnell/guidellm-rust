@@ -4,8 +4,12 @@
 
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use bytes::Bytes;
 use guidellm_config::DataColumnMapperArgs;
-use guidellm_schemas::{ConversationGraph, ConversationTurnData, GenerationRequest, UsageMetrics};
+use guidellm_schemas::{
+    AudioInput, ConversationGraph, ConversationTurnData, GenerationRequest, UsageMetrics,
+};
 use serde_json::{json, Map, Value};
 use tracing::warn;
 use uuid::Uuid;
@@ -20,6 +24,8 @@ pub(crate) struct FieldBinding {
     pub input_tokens: Option<String>,
     pub output_tokens: Option<String>,
     pub tools: Option<String>,
+    pub audio: Option<String>,
+    pub ref_text: Option<String>,
 }
 
 const PROMPT_COLUMNS: &[&str] = &["prompt", "instruction", "question", "input", "text"];
@@ -28,6 +34,8 @@ const MESSAGE_COLUMNS: &[&str] = &["messages", "chat_messages"];
 const INPUT_TOKEN_COLUMNS: &[&str] = &["prompt_tokens_count", "input_tokens_count"];
 const OUTPUT_TOKEN_COLUMNS: &[&str] = &["output_tokens_count", "completion_tokens_count"];
 const TOOL_COLUMNS: &[&str] = &["tools", "functions", "tool_definitions"];
+const AUDIO_COLUMNS: &[&str] = &["audio", "sound", "voice", "speech", "wav", "mp3"];
+const REF_TEXT_COLUMNS: &[&str] = &["ref_text", "reference_text"];
 
 impl FieldBinding {
     /// Resolve which column fills each request role, preferring an explicit
@@ -46,13 +54,15 @@ impl FieldBinding {
             input_tokens: pick(columns, &explicit.input_tokens, INPUT_TOKEN_COLUMNS)?,
             output_tokens: pick(columns, &explicit.output_tokens, OUTPUT_TOKEN_COLUMNS)?,
             tools: pick(columns, &explicit.tools, TOOL_COLUMNS)?,
+            audio: pick(columns, &explicit.audio, AUDIO_COLUMNS)?,
+            ref_text: pick(columns, &explicit.ref_text, REF_TEXT_COLUMNS)?,
         };
         if force_text_prompt && explicit.prompt.is_empty() {
             binding.prompt = Some("text".into());
         }
-        if binding.prompt.is_none() && binding.messages.is_none() {
+        if binding.prompt.is_none() && binding.messages.is_none() && binding.audio.is_none() {
             return Err(DataError::Message(format!(
-                "no prompt or messages column in [{}]",
+                "no prompt, messages, or audio column in [{}]",
                 columns.join(", ")
             )));
         }
@@ -67,6 +77,8 @@ struct ExplicitRoles {
     input_tokens: Vec<String>,
     output_tokens: Vec<String>,
     tools: Vec<String>,
+    audio: Vec<String>,
+    ref_text: Vec<String>,
 }
 
 /// Extract user-configured column names per role from a `generative_column_mapper`.
@@ -82,6 +94,8 @@ fn explicit_roles(mapper: Option<&DataColumnMapperArgs>) -> ExplicitRoles {
             input_tokens: Vec::new(),
             output_tokens: Vec::new(),
             tools: Vec::new(),
+            audio: Vec::new(),
+            ref_text: Vec::new(),
         };
     };
     ExplicitRoles {
@@ -91,6 +105,8 @@ fn explicit_roles(mapper: Option<&DataColumnMapperArgs>) -> ExplicitRoles {
         input_tokens: mapping_names(mappings, "prompt_tokens_count_column"),
         output_tokens: mapping_names(mappings, "output_tokens_count_column"),
         tools: mapping_names(mappings, "tools_column"),
+        audio: mapping_names(mappings, "audio_column"),
+        ref_text: mapping_names(mappings, "ref_text_column"),
     }
 }
 
@@ -155,6 +171,8 @@ struct PartialRequest {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     tools: Option<Vec<Value>>,
+    audio: Vec<AudioInput>,
+    ref_text: Option<String>,
 }
 
 /// Zip rows across one or more columnar tables (same index across tables
@@ -273,6 +291,14 @@ fn partial_from_row(
         Some(value) if !value.is_null() => Some(string_value(value)?),
         _ => None,
     };
+    let audio = match binding.audio.as_deref().and_then(|name| row.get(name)) {
+        Some(value) if !value.is_null() => parse_audio_column(value)?,
+        _ => Vec::new(),
+    };
+    let ref_text = match binding.ref_text.as_deref().and_then(|name| row.get(name)) {
+        Some(value) if !value.is_null() => Some(string_value(value)?),
+        _ => None,
+    };
     Ok(PartialRequest {
         text,
         prefix,
@@ -280,6 +306,8 @@ fn partial_from_row(
         input_tokens: optional_u64(row, binding.input_tokens.as_deref())?,
         output_tokens: optional_u64(row, binding.output_tokens.as_deref())?,
         tools: optional_tools(row, binding.tools.as_deref())?,
+        audio,
+        ref_text,
     })
 }
 
@@ -292,6 +320,8 @@ fn merge_partials(parts: Vec<PartialRequest>) -> Option<GenerationRequest> {
     let mut input_tokens = None;
     let mut output_tokens = None;
     let mut tools = None;
+    let mut audio = Vec::new();
+    let mut ref_text = None;
     for part in parts {
         if text.is_none() {
             text = part.text;
@@ -311,9 +341,13 @@ fn merge_partials(parts: Vec<PartialRequest>) -> Option<GenerationRequest> {
         if tools.is_none() {
             tools = part.tools;
         }
+        audio.extend(part.audio);
+        if ref_text.is_none() {
+            ref_text = part.ref_text;
+        }
     }
     let text_empty = text.as_deref().is_none_or(str::is_empty);
-    if text_empty && messages.is_none() {
+    if text_empty && messages.is_none() && audio.is_empty() {
         return None;
     }
     let mut input = UsageMetrics::default();
@@ -334,6 +368,8 @@ fn merge_partials(parts: Vec<PartialRequest>) -> Option<GenerationRequest> {
     request.messages = messages;
     request.input_metrics = input;
     request.tools = tools;
+    request.audio = audio;
+    request.ref_text = ref_text;
     Some(request)
 }
 
@@ -347,6 +383,246 @@ fn add_text_metrics(metrics: &mut UsageMetrics, text: &str) {
         Some(metrics.text_characters.unwrap_or(0) + text.chars().count() as u64);
     metrics.text_words =
         Some(metrics.text_words.unwrap_or(0) + text.split_whitespace().count() as u64);
+}
+
+fn parse_audio_column(value: &Value) -> Result<Vec<AudioInput>, DataError> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                if let Some(input) = parse_audio_item(item)? {
+                    out.push(input);
+                }
+            }
+            Ok(out)
+        }
+        other => Ok(parse_audio_item(other)?.into_iter().collect()),
+    }
+}
+
+fn parse_audio_item(value: &Value) -> Result<Option<AudioInput>, DataError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) => parse_audio_string(text),
+        Value::Object(map) => parse_audio_object(map),
+        _ => Err(DataError::Message(
+            "audio column items must be strings or objects".into(),
+        )),
+    }
+}
+
+fn parse_audio_string(text: &str) -> Result<Option<AudioInput>, DataError> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if let Some((bytes, mime_format, payload)) = decode_data_uri(text) {
+        let format = mime_format.unwrap_or_else(|| "wav".into());
+        return Ok(Some(build_audio_input(
+            Bytes::from(bytes),
+            format,
+            Some(payload),
+            None,
+            None,
+            None,
+        )));
+    }
+    // A local path is accepted; URLs are not fetched by this port.
+    let path = std::path::Path::new(text);
+    if path.is_file() {
+        let bytes = std::fs::read(path).map_err(|err| {
+            DataError::Message(format!("failed to read audio file '{text}': {err}"))
+        })?;
+        let format = audio_format_from_path(path);
+        let payload = STANDARD.encode(&bytes);
+        return Ok(Some(build_audio_input(
+            Bytes::from(bytes),
+            format,
+            Some(payload),
+            None,
+            None,
+            None,
+        )));
+    }
+    if let Some(payload) = decode_base64(text) {
+        return Ok(Some(build_audio_input(
+            Bytes::from(payload.clone()),
+            "wav".into(),
+            Some(text.to_string()),
+            None,
+            None,
+            None,
+        )));
+    }
+    Err(DataError::Message(format!(
+        "audio string is not a data URI, existing file, or base64 payload: {}",
+        &text[..text.len().min(32)]
+    )))
+}
+
+fn parse_audio_object(map: &Map<String, Value>) -> Result<Option<AudioInput>, DataError> {
+    if let Some(path) = map
+        .get("path")
+        .or_else(|| map.get("file"))
+        .or_else(|| map.get("url"))
+        .and_then(Value::as_str)
+    {
+        if path.starts_with("http://") || path.starts_with("https://") {
+            return Err(DataError::Message(
+                "audio URLs are not fetched by this port; use a local path or base64 data".into(),
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|err| {
+            DataError::Message(format!("failed to read audio file '{path}': {err}"))
+        })?;
+        let format = map
+            .get("format")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| audio_format_from_path(std::path::Path::new(path)));
+        let payload = STANDARD.encode(&bytes);
+        return Ok(Some(build_audio_input(
+            Bytes::from(bytes),
+            format,
+            Some(payload),
+            Some(map),
+            None,
+            None,
+        )));
+    }
+
+    let raw = map
+        .get("bytes")
+        .or_else(|| map.get("data"))
+        .or_else(|| map.get("audio"));
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw {
+        Value::String(text) => {
+            if let Some((bytes, mime_format, payload)) = decode_data_uri(text) {
+                let format = map
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or(mime_format)
+                    .unwrap_or_else(|| "wav".into());
+                return Ok(Some(build_audio_input(
+                    Bytes::from(bytes),
+                    format,
+                    Some(payload),
+                    Some(map),
+                    None,
+                    None,
+                )));
+            }
+            let Some(bytes) = decode_base64(text) else {
+                return Err(DataError::Message(
+                    "audio object data is not valid base64".into(),
+                ));
+            };
+            let format = map
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("wav")
+                .to_string();
+            Ok(Some(build_audio_input(
+                Bytes::from(bytes),
+                format,
+                Some(text.clone()),
+                Some(map),
+                None,
+                None,
+            )))
+        }
+        Value::Array(items) => {
+            let mut bytes = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(byte) = item.as_u64().and_then(|n| u8::try_from(n).ok()) else {
+                    return Err(DataError::Message(
+                        "audio object byte arrays must contain 0..=255 integers".into(),
+                    ));
+                };
+                bytes.push(byte);
+            }
+            let format = map
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("wav")
+                .to_string();
+            let payload = STANDARD.encode(&bytes);
+            Ok(Some(build_audio_input(
+                Bytes::from(bytes),
+                format,
+                Some(payload),
+                Some(map),
+                None,
+                None,
+            )))
+        }
+        Value::Object(_) => parse_audio_object(raw.as_object().unwrap_or(map)),
+        _ => Err(DataError::Message(
+            "audio object data must be a string, byte array, or nested object".into(),
+        )),
+    }
+}
+
+fn build_audio_input(
+    data: Bytes,
+    format: String,
+    payload_base64: Option<String>,
+    map: Option<&Map<String, Value>>,
+    transcript: Option<String>,
+    _unused: Option<()>,
+) -> AudioInput {
+    let map = map.cloned().unwrap_or_default();
+    let file_name = map
+        .get("file_name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mimetype = map
+        .get("mimetype")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("audio/{format}"));
+    AudioInput {
+        audio_bytes: Some(data.len() as u64),
+        data,
+        format,
+        file_name,
+        mimetype: Some(mimetype),
+        audio_samples: map.get("audio_samples").and_then(Value::as_u64),
+        audio_seconds: map.get("audio_seconds").and_then(Value::as_f64),
+        transcript: transcript.or_else(|| {
+            map.get("transcript")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }),
+        payload_base64,
+    }
+}
+
+fn decode_data_uri(text: &str) -> Option<(Vec<u8>, Option<String>, String)> {
+    let rest = text.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(";base64,")?;
+    let bytes = decode_base64(payload)?;
+    let format = meta
+        .strip_prefix("audio/")
+        .or_else(|| meta.split('/').nth(1))
+        .map(str::to_string);
+    Some((bytes, format, payload.to_string()))
+}
+
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    STANDARD.decode(text.trim()).ok()
+}
+
+fn audio_format_from_path(path: &std::path::Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .filter(|ext| matches!(ext.as_str(), "wav" | "mp3" | "flac" | "ogg" | "aac"))
+        .unwrap_or_else(|| "wav".into())
 }
 
 fn string_value(value: &Value) -> Result<String, DataError> {

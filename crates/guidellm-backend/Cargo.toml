@@ -7,8 +7,10 @@ description = "OpenAI HTTP backend with streaming and cancel-safe usage accounti
 
 [dependencies]
 async-trait = { workspace = true }
+base64 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
+guidellm-audio = { workspace = true }
 guidellm-config = { workspace = true }
 guidellm-schemas = { workspace = true }
 libc = { workspace = true }

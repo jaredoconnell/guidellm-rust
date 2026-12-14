@@ -8,7 +8,7 @@ pub(crate) use embeddings::build_embeddings_body;
 pub(crate) use pooling::build_pooling_body;
 pub(crate) use responses::build_responses_body;
 
-use guidellm_schemas::ToolCall;
+use guidellm_schemas::{CapturedEvent, ToolCall};
 use serde_json::Value;
 
 /// Which usage field names a decoded payload uses.
@@ -32,6 +32,8 @@ pub(crate) struct Decoded {
     pub usage: Option<Value>,
     pub response_metrics: Option<Value>,
     pub usage_style: UsageStyle,
+    /// Raw audio events captured for deferred finalization.
+    pub audio_events: Vec<CapturedEvent>,
 }
 
 /// One Responses SSE `data:` line, applied by the shared stream accumulator.
