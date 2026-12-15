@@ -454,10 +454,29 @@ fn parse_audio_string(text: &str) -> Result<Option<AudioInput>, DataError> {
             None,
         )));
     }
+    // Slice by chars, not bytes: a 32-byte prefix can split a multi-byte
+    // character and panic on untrusted column text.
+    let preview: String = text.chars().take(32).collect();
     Err(DataError::Message(format!(
-        "audio string is not a data URI, existing file, or base64 payload: {}",
-        &text[..text.len().min(32)]
+        "audio string is not a data URI, existing file, or base64 payload: {preview}"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Invalid audio strings are previewed by chars, not raw bytes.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn invalid_audio_preview_is_char_safe() {
+        // 31 ASCII bytes followed by a two-byte character: a 32-byte slice would
+        // split the character.
+        let text = format!("{}é", "x".repeat(31));
+        let error = parse_audio_string(&text).unwrap_err().to_string();
+        assert!(error.contains('é'));
+    }
 }
 
 fn parse_audio_object(map: &Map<String, Value>) -> Result<Option<AudioInput>, DataError> {

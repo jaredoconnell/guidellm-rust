@@ -432,7 +432,13 @@ async fn load_source(
 }
 
 /// Read either a top-level JSON array of objects or newline-delimited JSON
-/// (one object per line), auto-detected from the first non-whitespace char.
+/// (one object per line), auto-detected from the first non-whitespace char:
+/// `[` selects the array path, anything else selects JSONL.
+///
+/// Leading blank lines are skipped by concatenating them with the first content
+/// line; the recorded line number is the first non-blank line so parse errors
+/// still point at a real row. The row cap is checked before each parse so N
+/// means exactly N rows.
 pub(crate) fn read_json_rows(
     path: &Path,
     status: &mut Option<&mut dyn LoadStatus>,
@@ -502,9 +508,15 @@ pub(crate) fn read_json_rows(
     report_load_status(status, format!("Parsing {file_label}"));
 
     let mut rows = Vec::new();
-    rows.push(parse_jsonl_object(path, first_line_no, trimmed_first)?);
+    if max_rows != Some(0) {
+        rows.push(parse_jsonl_object(path, first_line_no, trimmed_first)?);
+    }
     let mut line_no = first_line_no;
     for line in reader.lines() {
+        // Check before reading/parsing so a limit of N parses exactly N rows.
+        if max_rows.is_some_and(|limit| rows.len() >= limit) {
+            break;
+        }
         line_no += 1;
         let line = line.map_err(|e| DataError::Message(format!("read {}: {e}", path.display())))?;
         let trimmed = line.trim();
@@ -512,9 +524,6 @@ pub(crate) fn read_json_rows(
             continue;
         }
         rows.push(parse_jsonl_object(path, line_no, trimmed)?);
-        if max_rows.is_some_and(|limit| rows.len() >= limit) {
-            break;
-        }
         let now = Instant::now();
         if crate::load_progress::should_log_periodic_progress(
             rows.len(),
@@ -642,6 +651,10 @@ pub(crate) async fn load_hf_rows(
     );
     let mut rows = Vec::new();
     for (file_index, file) in selected.into_iter().enumerate() {
+        // Stop before downloading another file once the row cap is reached.
+        if max_conversations.is_some_and(|limit| rows.len() >= limit) {
+            break;
+        }
         report_load_status(
             status,
             format!(
@@ -661,9 +674,6 @@ pub(crate) async fn load_hf_rows(
             .map_err(|e| {
                 DataError::Message(format!("huggingface dataset '{repo}' file '{file}': {e}"))
             })?;
-        if max_conversations.is_some_and(|limit| rows.len() >= limit) {
-            break;
-        }
         let row_limit = max_conversations.map(|limit| limit.saturating_sub(rows.len()));
         let before = rows.len();
         if file.ends_with(".parquet") {

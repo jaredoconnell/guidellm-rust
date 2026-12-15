@@ -116,6 +116,38 @@ fn starvation_warns_when_the_buffer_is_empty() {
     assert!(handle.join().unwrap().is_some());
 }
 
+struct Infinite {
+    next: u64,
+}
+
+impl GraphSource for Infinite {
+    fn next_graph(&mut self) -> Result<Option<ConversationGraph>, guidellm_data::DataError> {
+        self.next += 1;
+        Ok(Some(one_turn(&format!("g{}", self.next))))
+    }
+}
+
+/// Indefinite feeds reclaim consumed graphs instead of growing forever.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn indefinite_feed_compacts_consumed_graphs() {
+    let feed = GraphFeed::spawn(0, 4, false, Box::new(Infinite { next: 0 }), idle_progress());
+    feed.retain_prefetch_cap();
+    feed.wait_ready().unwrap();
+    let mut cursor = feed.cursor();
+    for _ in 0..2000 {
+        assert!(cursor.next_graph().is_some());
+    }
+    // At most one compaction batch (256) plus the prefetch window (4) remains.
+    assert!(
+        feed.produced() < 300,
+        "produced {} graphs after consuming 2000",
+        feed.produced()
+    );
+    feed.stop();
+}
+
 struct WordTokenizer;
 
 impl Tokenizer for WordTokenizer {

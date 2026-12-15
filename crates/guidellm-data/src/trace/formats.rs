@@ -59,9 +59,9 @@ fn num(row: &Map<String, Value>, key: &str) -> Result<f64, DataError> {
 
 fn u64_col(row: &Map<String, Value>, key: &str) -> Result<u64, DataError> {
     let n = num(row, key)?;
-    if n < 0.0 {
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
         return Err(DataError::Message(format!(
-            "trace token counts must be non-negative, got {key}={n}"
+            "trace token counts must be finite non-negative integers, got {key}={n}"
         )));
     }
     Ok(n as u64)
@@ -70,8 +70,8 @@ fn u64_col(row: &Map<String, Value>, key: &str) -> Result<u64, DataError> {
 fn optional_num(row: &Map<String, Value>, key: &str) -> Option<f64> {
     let value = row.get(key)?;
     match value {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(n) => n.as_f64().filter(|n| n.is_finite()),
+        Value::String(s) => s.trim().parse().ok().filter(|n: &f64| n.is_finite()),
         _ => None,
     }
 }
@@ -271,8 +271,18 @@ fn hash_ids(row: &Map<String, Value>, column: &str) -> Result<Vec<i64>, DataErro
     arr.iter()
         .map(|v| {
             v.as_i64()
-                .or_else(|| v.as_u64().map(|n| n as i64))
-                .or_else(|| v.as_f64().map(|n| n as i64))
+                .or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok()))
+                .or_else(|| {
+                    v.as_f64().and_then(|n| {
+                        // Reject NaN/inf and fractional values rather than
+                        // silently generating a bogus zero or truncated id.
+                        (n.is_finite()
+                            && n.fract() == 0.0
+                            && n >= i64::MIN as f64
+                            && n <= i64::MAX as f64)
+                            .then_some(n as i64)
+                    })
+                })
                 .ok_or_else(|| DataError::Message("hash ids must be integers".into()))
         })
         .collect()
@@ -495,7 +505,9 @@ fn absolute_times_items(
     relative: bool,
 ) -> Vec<f64> {
     if let WekaRequestItems::Single(row) = items {
-        if let Some(raw) = row.get(ts).and_then(Value::as_f64) {
+        // Reuse `optional_num` so numeric strings are accepted here too; the
+        // chain path already does, and mixing the two shifted relative times.
+        if let Some(raw) = optional_num(row, ts) {
             return vec![if relative { spawn + raw } else { raw }];
         }
         return Vec::new();
@@ -578,6 +590,13 @@ fn emit_chain(
     }
 }
 
+/// Flatten one WEKA request/subagent chain into turn specs.
+///
+/// Subagent entries recurse with their own relative timestamps and contribute
+/// their specs to the same chain. `pending_join` tracks child chains that have
+/// not yet returned a terminal node so the next turn can wait on all of them.
+/// Returns the specs plus the last node id, which the caller uses as the parent
+/// of the next sibling chain.
 fn emit_chain_values(
     request_values: &[Value],
     ctx: &ChainCtx<'_>,
@@ -687,7 +706,7 @@ fn emit_chain_values(
             output_tokens: u64_col(obj, &cols.output)?,
             trace_duration: weka_duration(obj, &cols.duration),
             think_time: optional_num(obj, "think_time"),
-            hash_ids: hash_ids(obj, &cols.hash_ids).unwrap_or_default(),
+            hash_ids: hash_ids(obj, &cols.hash_ids)?,
             absolute_t: if ctx.relative {
                 ctx.spawn + raw_t
             } else {
@@ -895,6 +914,12 @@ fn specs_to_graph(
 const NON_LLM: &[&str] = &["invoke_agent", "execute_tool", "embeddings"];
 const LLM_OPS: &[&str] = &["chat", "generate", "text_completion"];
 
+/// Convert OTEL span rows into conversation graphs.
+///
+/// Spans are grouped into conversations, filtered to LLM operations, and
+/// ordered by timestamp. Tool-call and tool-result spans are paired into
+/// synthetic injection turns so a replayed conversation includes the tool round
+/// trip. Relative timestamps are anchored on the earliest LLM span per group.
 pub fn otel(
     rows: &[Map<String, Value>],
     cfg: &OtelTraceArgs,
@@ -1167,6 +1192,17 @@ fn chrono_lite(value: &str) -> Option<f64> {
     let hour: u32 = t.next()?.parse().ok()?;
     let min: u32 = t.next()?.parse().ok()?;
     let sec: f64 = t.next().unwrap_or("0").parse().ok()?;
+    // Validate ranges before `days_from_civil`: a zero day would underflow
+    // `day - 1`, and bogus months/days silently produce a wrong epoch.
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || !sec.is_finite()
+        || !(0.0..60.0).contains(&sec)
+    {
+        return None;
+    }
     Some(
         days_from_civil(year, month, day) as f64 * 86400.0
             + hour as f64 * 3600.0
@@ -1175,6 +1211,9 @@ fn chrono_lite(value: &str) -> Option<f64> {
     )
 }
 
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+///
+/// Callers must pass a validated `month`/`day`; `day - 1` is unsigned.
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year } as i64;
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -1509,5 +1548,38 @@ mod single_turn_progress_tests {
         let t0 = Instant::now();
         let later = t0 + Duration::from_secs(5);
         assert!(should_log_single_turn_progress(1, 10_000, t0, later));
+    }
+
+    /// Invalid ISO-8601 fields are rejected instead of underflowing or
+    /// silently producing a wrong epoch.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn timestamp_parser_rejects_invalid_fields() {
+        assert!(chrono_lite("2024-13-01T00:00:00").is_none());
+        assert!(chrono_lite("2024-00-10T00:00:00").is_none());
+        assert!(chrono_lite("2024-01-00T00:00:00").is_none());
+        assert!(chrono_lite("2024-01-01T24:00:00").is_none());
+        assert!(chrono_lite("2024-01-01T00:60:00").is_none());
+        assert!(chrono_lite("2024-01-01T00:00:00").is_some());
+    }
+
+    /// Token-count and hash-id columns reject NaN and fractional values.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn numeric_columns_reject_non_integral_values() {
+        let mut row = Map::new();
+        row.insert("n".into(), Value::String("NaN".into()));
+        assert!(u64_col(&row, "n").is_err());
+        row.insert("n".into(), Value::from(1.5));
+        assert!(u64_col(&row, "n").is_err());
+        row.insert("n".into(), Value::from(3));
+        assert_eq!(u64_col(&row, "n").unwrap(), 3);
+
+        row.insert("ids".into(), serde_json::json!([1.5]));
+        assert!(hash_ids(&row, "ids").is_err());
+        row.insert("ids".into(), serde_json::json!([1, 2]));
+        assert_eq!(hash_ids(&row, "ids").unwrap(), vec![1, 2]);
     }
 }

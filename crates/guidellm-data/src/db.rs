@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use rusqlite::types::ValueRef;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Number, Value};
 
 use crate::DataError;
@@ -20,8 +20,13 @@ struct SqliteDatabase {
 
 impl SqlRows for SqliteDatabase {
     fn query(&self, sql: &str) -> Result<Vec<Map<String, Value>>, DataError> {
-        let connection = Connection::open(&self.path)
-            .map_err(|e| DataError::Message(format!("sqlite {}: {e}", self.path.display())))?;
+        // Datasets are inputs: never create, attach, or mutate the configured
+        // database as a side effect of running a query.
+        let connection = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| DataError::Message(format!("sqlite {}: {e}", self.path.display())))?;
         let mut statement = connection
             .prepare(sql)
             .map_err(|e| DataError::Message(format!("sqlite query: {e}")))?;
@@ -151,4 +156,39 @@ fn percent_decode(input: &str) -> Result<String, DataError> {
         index += 1;
     }
     String::from_utf8(out).map_err(|e| DataError::Message(format!("invalid database URI: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Queries read the database without being able to mutate it.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn sqlite_queries_are_read_only() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("guidellm-db-{}-{stamp}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let connection = Connection::open(&path).expect("create temp db");
+            connection
+                .execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+                .expect("seed temp db");
+        }
+
+        let database = SqliteDatabase { path: path.clone() };
+        let rows = database.query("SELECT x FROM t").expect("select");
+        assert_eq!(rows[0]["x"], 1);
+        assert!(
+            database.query("INSERT INTO t VALUES (2)").is_err(),
+            "read-only connection must reject writes"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

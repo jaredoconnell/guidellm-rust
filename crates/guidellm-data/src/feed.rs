@@ -6,7 +6,7 @@
 //! producer finishes. `prefetch_factor` is how many graphs may sit ahead of the
 //! cursor; it does not delay the clock.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -50,6 +50,9 @@ struct Inner {
     prefetch_factor: u32,
     /// Set once a cursor exists, so preload can fill `min_prefetch` first.
     cursor_started: AtomicBool,
+    /// Live cursors. Consumed graphs are compacted only when there is one, so
+    /// another cursor's absolute index cannot be invalidated.
+    active_cursors: AtomicUsize,
     cycle: bool,
     /// Set by [`GraphFeed::stop`] and [`FeedControl::stop`]. The producer exits
     /// at the next graph boundary, and cursors stop instead of cycling.
@@ -112,6 +115,7 @@ impl GraphFeed {
             indefinite: AtomicBool::new(false),
             prefetch_factor,
             cursor_started: AtomicBool::new(false),
+            active_cursors: AtomicUsize::new(0),
             cycle,
             stop: AtomicBool::new(false),
             in_progress,
@@ -228,6 +232,7 @@ impl GraphFeed {
     }
 
     pub fn cursor(&self) -> FeedCursor {
+        self.inner.active_cursors.fetch_add(1, Ordering::SeqCst);
         self.inner.cursor_started.store(true, Ordering::SeqCst);
         if let Ok(mut state) = self.inner.state.lock() {
             state.backpressure = self.inner.prefetch_factor > 0;
@@ -400,6 +405,7 @@ impl FeedCursor {
                 if state.backpressure {
                     state.released = self.index;
                 }
+                compact_consumed(&self.inner, &mut self.index, &mut state);
                 drop(state);
                 self.inner.cv.notify_all();
                 return Some(graph);
@@ -429,8 +435,29 @@ impl FeedCursor {
     }
 }
 
+/// Drop the prefix the cursor has already returned, but only for an indefinite,
+/// non-cycling source with a single cursor.
+///
+/// Without this, an indefinite producer appends forever and the consumed prefix
+/// is never reclaimed. Compaction runs in batches (every `COMPACT_AFTER` graphs)
+/// so the `Vec` shift is amortized.
+fn compact_consumed(inner: &Inner, index: &mut usize, state: &mut FeedState) {
+    const COMPACT_AFTER: usize = 256;
+    if !inner.indefinite.load(Ordering::SeqCst)
+        || inner.cycle
+        || inner.active_cursors.load(Ordering::SeqCst) != 1
+        || *index < COMPACT_AFTER
+    {
+        return;
+    }
+    state.graphs.drain(..*index);
+    state.released = 0;
+    *index = 0;
+}
+
 impl Drop for FeedCursor {
     fn drop(&mut self) {
+        self.inner.active_cursors.fetch_sub(1, Ordering::SeqCst);
         if self.released_backpressure {
             return;
         }
