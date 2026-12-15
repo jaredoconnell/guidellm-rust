@@ -38,6 +38,9 @@ pub fn compute_audio_continuity(
         return AudioContinuity::TRIVIALLY_CONTINUOUS;
     }
 
+    // `buffer_empty_at_s` is when the consumer would exhaust everything
+    // received so far. If the next chunk arrives later, the player starved;
+    // record the gap, count one underrun, and restart the buffer at arrival.
     let mut buffer_empty_at_s = chunk_arrival_times_s[0] + chunk_bytes[0] as f64 / bytes_per_second;
     let mut max_underrun_s: f64 = 0.0;
     let mut event_count: u64 = 0;
@@ -54,6 +57,7 @@ pub fn compute_audio_continuity(
         buffer_empty_at_s += *bytes as f64 / bytes_per_second;
     }
 
+    // The clip is continuous when no single underrun exceeds the threshold.
     AudioContinuity {
         max_underrun_seconds: max_underrun_s,
         underrun_event_count: event_count,

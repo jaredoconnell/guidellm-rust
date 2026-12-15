@@ -24,6 +24,12 @@ pub struct DecodedAudio {
 }
 
 /// Decode a compressed audio payload just enough to count frames and duration.
+///
+/// Symphonia probes the container (using `format_hint` only as a hint), then
+/// decodes every packet to sum frame counts. Probe/setup failures are fatal;
+/// per-packet IO or decode errors are skipped so one damaged frame does not
+/// discard the whole clip. The reported rate/channels come from decoded
+/// signaling, not the container header.
 pub fn decode_with_metadata(
     data: &[u8],
     format_hint: Option<&str>,
@@ -80,6 +86,8 @@ pub fn decode_with_metadata(
                 channels = spec.channels().count() as u32;
                 frames += decoded.frames() as u64;
             }
+            // A single damaged packet is recoverable: keep counting the rest of
+            // the stream rather than failing the whole clip.
             Err(SymphoniaError::IoError(_)) | Err(SymphoniaError::DecodeError(_)) => continue,
             Err(err) => return Err(AudioError::Codec(err.to_string())),
         }
@@ -140,8 +148,13 @@ fn encode_mp3(pcm16: &[u8], sample_rate: u32) -> Result<Vec<u8>, AudioError> {
         .map_err(|err| AudioError::Codec(err.to_string()))?;
     encoder.finish();
     let mut out = Vec::new();
-    while let Ok(packet) = encoder.next_packet() {
-        out.extend_from_slice(&packet);
+    loop {
+        match encoder.next_packet() {
+            Ok(packet) => out.extend_from_slice(&packet),
+            // `finish` was called, so Eof is the only expected terminal state.
+            Err(rusty_mp3::Error::Eof) => break,
+            Err(err) => return Err(AudioError::Codec(err.to_string())),
+        }
     }
     Ok(out)
 }

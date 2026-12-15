@@ -19,11 +19,27 @@ pub struct SyntheticAudioRequest {
     pub row_index: u64,
 }
 
+/// Ten minutes is far beyond realistic benchmark clips but still bounds a bad
+/// configuration's allocation.
+const MAX_SYNTHETIC_AUDIO_SECONDS: f64 = 600.0;
+/// Hard sample cap (~400 MB of mono PCM16) for extreme sample rates.
+const MAX_SYNTHETIC_SAMPLES: u64 = 200_000_000;
+
+/// Synthesize a deterministic PCM16 clip and encode it.
+///
+/// The RNG seed mixes the dataset seed with the row index, so the same row
+/// always produces identical bytes. Duration and sample count are bounded so a
+/// non-finite or extreme configuration cannot trigger an unbounded allocation.
 pub fn synthesize_audio(request: SyntheticAudioRequest) -> Result<AudioInput, AudioError> {
-    if request.duration_seconds <= 0.0 {
+    if !request.duration_seconds.is_finite() || request.duration_seconds <= 0.0 {
         return Err(AudioError::Invalid(
-            "duration_seconds must be positive".into(),
+            "duration_seconds must be a finite positive value".into(),
         ));
+    }
+    if request.duration_seconds > MAX_SYNTHETIC_AUDIO_SECONDS {
+        return Err(AudioError::Invalid(format!(
+            "duration_seconds must be <= {MAX_SYNTHETIC_AUDIO_SECONDS}"
+        )));
     }
     if request.sample_rate == 0 {
         return Err(AudioError::Invalid("sample_rate must be positive".into()));
@@ -32,21 +48,33 @@ pub fn synthesize_audio(request: SyntheticAudioRequest) -> Result<AudioInput, Au
         return Err(AudioError::UnsupportedSynthesis(request.format.as_str()));
     }
 
-    let num_samples =
-        ((request.duration_seconds * request.sample_rate as f64).round() as u64).max(1);
+    let sample_count = (request.duration_seconds * request.sample_rate as f64)
+        .round()
+        .max(1.0);
+    if !sample_count.is_finite() || sample_count > MAX_SYNTHETIC_SAMPLES as f64 {
+        return Err(AudioError::Invalid(
+            "synthetic audio is too large to allocate".into(),
+        ));
+    }
+    let num_samples = sample_count as u64;
+    let sample_count = usize::try_from(num_samples)
+        .map_err(|_| AudioError::Invalid("synthetic audio is too large to allocate".into()))?;
+    let pcm_bytes = sample_count
+        .checked_mul(2)
+        .ok_or_else(|| AudioError::Invalid("synthetic audio is too large to allocate".into()))?;
     let seed = request
         .seed
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(request.row_index.wrapping_mul(0xBF58_476D_1CE4_E5B9));
     let mut rng = StdRng::seed_from_u64(seed);
 
-    let mut pcm16 = Vec::with_capacity(num_samples as usize * 2);
+    let mut pcm16 = Vec::with_capacity(pcm_bytes);
     match request.content {
         SyntheticAudioContent::Silence => {
-            pcm16.resize(num_samples as usize * 2, 0);
+            pcm16.resize(pcm_bytes, 0);
         }
         SyntheticAudioContent::Noise => {
-            for _ in 0..num_samples {
+            for _ in 0..sample_count {
                 let value: f32 = rng.gen_range(-0.3..=0.3);
                 pcm16.extend_from_slice(&to_pcm16(value));
             }
@@ -54,7 +82,7 @@ pub fn synthesize_audio(request: SyntheticAudioRequest) -> Result<AudioInput, Au
         SyntheticAudioContent::Sine => {
             let frequency_hz: f64 = rng.gen_range(220.0..=880.0);
             let rate = request.sample_rate as f64;
-            for index in 0..num_samples {
+            for index in 0..sample_count {
                 let t = index as f64 / rate;
                 let value = (0.3 * (2.0 * std::f64::consts::PI * frequency_hz * t).sin()) as f32;
                 pcm16.extend_from_slice(&to_pcm16(value));
@@ -121,6 +149,35 @@ mod tests {
         assert_eq!(first.mimetype.as_deref(), Some("audio/wav"));
         assert_eq!(first.file_name.as_deref(), Some("synthetic_audio_81_4.wav"));
         assert!(first.payload_base64.is_some());
+    }
+
+    /// Non-finite and oversized durations are rejected before allocation.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn rejects_non_finite_and_oversized_durations() {
+        let mut nan = request(0, SyntheticAudioContent::Sine);
+        nan.duration_seconds = f64::NAN;
+        assert!(matches!(synthesize_audio(nan), Err(AudioError::Invalid(_))));
+
+        let mut inf = request(0, SyntheticAudioContent::Sine);
+        inf.duration_seconds = f64::INFINITY;
+        assert!(matches!(synthesize_audio(inf), Err(AudioError::Invalid(_))));
+
+        let mut too_long = request(0, SyntheticAudioContent::Sine);
+        too_long.duration_seconds = MAX_SYNTHETIC_AUDIO_SECONDS + 1.0;
+        assert!(matches!(
+            synthesize_audio(too_long),
+            Err(AudioError::Invalid(_))
+        ));
+
+        let mut too_many_samples = request(0, SyntheticAudioContent::Sine);
+        too_many_samples.duration_seconds = 1.0;
+        too_many_samples.sample_rate = u32::MAX;
+        assert!(matches!(
+            synthesize_audio(too_many_samples),
+            Err(AudioError::Invalid(_))
+        ));
     }
 
     /// Silence is all zero PCM and unsupported formats fail clearly.

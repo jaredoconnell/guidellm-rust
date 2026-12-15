@@ -97,6 +97,14 @@ fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
         .map(u32::from_le_bytes)
 }
 
+/// Walk RIFF chunks until the `data` chunk and return its payload layout.
+///
+/// Only canonical 16-bit PCM is accepted; other encodings (`WAVE_FORMAT_EXTENSIBLE`,
+/// float, etc.) return `None`. `complete` distinguishes a finished payload from a
+/// streaming prefix: truncation or a missing `data` chunk is `Unusable` when
+/// complete, but merely "not decidable yet" (`None`) while streaming.
+/// `allow_unknown_length` permits the `0xFFFFFFFF` sentinel used by writers that
+/// do not know the final size yet.
 fn wav_pcm16_payload(
     data: &[u8],
     complete: bool,
@@ -109,6 +117,8 @@ fn wav_pcm16_payload(
     let mut sample_rate = None;
     let mut channels = None;
     let mut pos = 12usize;
+    // Each chunk is an 8-byte header (id + size) followed by its payload and a
+    // pad byte when the payload length is odd.
     while pos + 8 <= data.len() {
         let id = &data[pos..pos + 4];
         let size = read_u32(data, pos + 4).unwrap_or(0) as usize;
@@ -141,6 +151,8 @@ fn wav_pcm16_payload(
                     Ok(None)
                 };
             };
+            // A declared size past the end means either a truncated final stream
+            // or an in-progress write; for streaming, count the bytes we have.
             let payload_len = if size == u32::MAX as usize {
                 if !allow_unknown_length {
                     return Ok(None);
