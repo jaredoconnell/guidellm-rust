@@ -118,6 +118,11 @@ fn push_history_item(items: &mut Vec<Value>, message: &HistoryMessage) {
     }
     if message.role == "assistant" {
         if let Some(calls) = &message.tool_calls {
+            // Injection turns can return follow-up tool calls, so replay any
+            // assistant text/reasoning before the paired function_call items.
+            if message.turn_type == TurnType::ToolResponseInjection && !message.content.is_empty() {
+                items.push(json!({"role": "assistant", "content": message.content}));
+            }
             for call in calls {
                 items.push(tool_call_item(call));
             }
@@ -533,6 +538,113 @@ mod tests {
         assert_eq!(body["previous_response_id"], "resp_1");
         assert_eq!(body["input"].as_array().unwrap().len(), 1);
         assert_eq!(body["input"][0]["content"][0]["text"], "next");
+    }
+
+    fn weather_call(id: &str, city: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            type_: "function".into(),
+            function: ToolCallFunction {
+                name: "get_weather".into(),
+                arguments: format!(r#"{{"city": "{city}"}}"#),
+            },
+        }
+    }
+
+    /// A multi-step injection turn replays assistant text/reasoning before its
+    /// follow-up function_call items, keeping the next output paired by call_id.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn injection_history_replays_text_and_follow_up_tool_calls() {
+        let reasoning = guidellm_config::MultiturnReasoning::Bool(true)
+            .wrap(Some("Need London too."))
+            .unwrap();
+        let cases = [
+            (String::new(), None),
+            (
+                "Checking London.".to_string(),
+                Some("Checking London.".to_string()),
+            ),
+            (
+                format!("{reasoning}Checking London."),
+                Some(format!("{reasoning}Checking London.")),
+            ),
+            (reasoning.clone(), Some(reasoning)),
+        ];
+
+        for (index, (content, expected_content)) in cases.into_iter().enumerate() {
+            let args = OpenaiHttpBackendArgs {
+                model: "m".into(),
+                stream: false,
+                ..Default::default()
+            };
+            let mut request = GenerationRequest::new("", 0, None);
+            request.turn_type = TurnType::ToolResponseInjection;
+            request.text = None;
+            request.tool_responses = vec!["sunny, 70F".into()];
+
+            let history = [
+                HistoryMessage {
+                    role: "user".into(),
+                    content: "Weather in Paris and London?".into(),
+                    ..Default::default()
+                },
+                HistoryMessage {
+                    role: "assistant".into(),
+                    tool_calls: Some(vec![weather_call("call_1", "Paris")]),
+                    turn_type: TurnType::ClientToolCall,
+                    ..Default::default()
+                },
+                HistoryMessage {
+                    role: "tool".into(),
+                    content: "rainy, 57F".into(),
+                    tool_call_id: Some("call_1".into()),
+                    ..Default::default()
+                },
+                HistoryMessage {
+                    role: "assistant".into(),
+                    content,
+                    tool_calls: Some(vec![weather_call("call_2", "London")]),
+                    turn_type: TurnType::ToolResponseInjection,
+                    ..Default::default()
+                },
+            ];
+
+            let body = build_responses_body(&args, &request, &history);
+            let mut expected = vec![
+                json!({
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "get_weather",
+                    "arguments": r#"{"city": "Paris"}"#,
+                }),
+                json!({
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": "rainy, 57F",
+                }),
+            ];
+            if let Some(content) = expected_content {
+                expected.push(json!({"role": "assistant", "content": content}));
+            }
+            expected.extend([
+                json!({
+                    "type": "function_call",
+                    "call_id": "call_2",
+                    "name": "get_weather",
+                    "arguments": r#"{"city": "London"}"#,
+                }),
+                json!({
+                    "type": "function_call_output",
+                    "call_id": "call_2",
+                    "output": "sunny, 70F",
+                }),
+            ]);
+
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(&input[1..], expected.as_slice(), "case {index}");
+        }
     }
 
     /// Chat-shaped tool definitions are flattened, and usage uses input/output token names.

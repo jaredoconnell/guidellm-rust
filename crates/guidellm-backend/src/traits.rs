@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use guidellm_schemas::{GenerationRequest, GenerationResponse, RequestInfo, ToolCall};
+use guidellm_schemas::{GenerationRequest, GenerationResponse, RequestInfo, ToolCall, TurnType};
 use serde_json::Value;
 
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +68,9 @@ pub struct HistoryMessage {
     pub tool_call_id: Option<String>,
     /// Server id of this turn's response, used as `previous_response_id`.
     pub response_id: Option<String>,
+    /// Turn type of the request that produced this message, so formats that
+    /// split assistant text from tool calls can replay both for injection turns.
+    pub turn_type: TurnType,
 }
 
 /// One recorded chat message, preserving tool calls and tool-role ids.
@@ -99,5 +102,6 @@ pub fn history_from_recorded(value: &Value) -> Option<HistoryMessage> {
         tool_calls,
         tool_call_id,
         response_id: None,
+        turn_type: TurnType::Standard,
     })
 }

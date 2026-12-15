@@ -3,7 +3,7 @@
 use guidellm_scheduler::DAGExecutionState;
 use guidellm_schemas::{
     ConversationEdge, ConversationGraph, ConversationNode, GenerationRequest, GenerationResponse,
-    HistoryContext, RequestSettings,
+    HistoryContext, RequestSettings, ToolCall, ToolCallFunction, ToolResultMessage, TurnType,
 };
 use indexmap::IndexMap;
 
@@ -191,4 +191,132 @@ fn multiturn_reasoning_replays_reasoning_only_turn() {
         .find(|message| message.role == "assistant")
         .unwrap();
     assert_eq!(assistant.content, " thinkingwhy</think>");
+}
+
+fn tool_call(id: &str, city: &str) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        type_: "function".into(),
+        function: ToolCallFunction {
+            name: "get_weather".into(),
+            arguments: format!(r#"{{"city": "{city}"}}"#),
+        },
+    }
+}
+
+/// A multi-step tool loop replays follow-up tool calls returned by an
+/// injection turn, without orphaning the next tool result.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn injection_turn_follow_up_tool_calls_in_history() {
+    use guidellm_config::MultiturnReasoning;
+
+    let mut first = GenerationRequest::new("Weather in Paris and London?", 4, None);
+    first.turn_type = TurnType::ClientToolCall;
+    let mut injection = GenerationRequest::new("", 0, None);
+    injection.turn_type = TurnType::ToolResponseInjection;
+    injection.text = None;
+    let mut final_injection = GenerationRequest::new("", 0, None);
+    final_injection.turn_type = TurnType::ToolResponseInjection;
+    final_injection.text = None;
+
+    let mut nodes = IndexMap::new();
+    nodes.insert(
+        "main_0".into(),
+        ConversationNode {
+            node_id: "main_0".into(),
+            agent_id: "default".into(),
+            request: first.clone(),
+            settings: RequestSettings::default(),
+        },
+    );
+    nodes.insert(
+        "main_0_tool".into(),
+        ConversationNode {
+            node_id: "main_0_tool".into(),
+            agent_id: "default".into(),
+            request: injection.clone(),
+            settings: RequestSettings::default(),
+        },
+    );
+    nodes.insert(
+        "main_0_tool_2".into(),
+        ConversationNode {
+            node_id: "main_0_tool_2".into(),
+            agent_id: "default".into(),
+            request: final_injection,
+            settings: RequestSettings::default(),
+        },
+    );
+    let graph = ConversationGraph {
+        graph_id: "g".into(),
+        nodes,
+        edges: vec![
+            ConversationEdge {
+                source_node_id: "main_0".into(),
+                target_node_id: "main_0_tool".into(),
+                history_context: HistoryContext::Full,
+            },
+            ConversationEdge {
+                source_node_id: "main_0_tool".into(),
+                target_node_id: "main_0_tool_2".into(),
+                history_context: HistoryContext::Full,
+            },
+        ],
+        request_infos: IndexMap::new(),
+    };
+    graph.validate().unwrap();
+
+    let mut state = DAGExecutionState::new(graph);
+    state.claim_node("main_0").unwrap();
+    state.mark_completed(
+        "main_0",
+        first,
+        Some(GenerationResponse {
+            tool_calls: Some(vec![tool_call("call_1", "Paris")]),
+            ..Default::default()
+        }),
+    );
+    state.claim_node("main_0_tool").unwrap();
+    state.mark_completed(
+        "main_0_tool",
+        injection,
+        Some(GenerationResponse {
+            text: Some("Checking London.".into()),
+            reasoning_text: Some("Need London too.".into()),
+            tool_calls: Some(vec![tool_call("call_2", "London")]),
+            injected_tool_messages: vec![ToolResultMessage {
+                tool_call_id: "call_1".into(),
+                content: "rainy, 57F".into(),
+            }],
+            ..Default::default()
+        }),
+    );
+
+    let history = state.assemble_history("main_0_tool_2");
+    let roles: Vec<_> = history
+        .iter()
+        .map(|message| message.role.as_str())
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
+    assert_eq!(history[0].content, "Weather in Paris and London?");
+    assert_eq!(history[1].tool_calls.as_ref().unwrap()[0].id, "call_1");
+    assert_eq!(history[1].turn_type, TurnType::ClientToolCall);
+    assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
+    assert_eq!(history[2].content, "rainy, 57F");
+    assert_eq!(history[3].content, "Checking London.");
+    assert_eq!(history[3].tool_calls.as_ref().unwrap()[0].id, "call_2");
+    assert_eq!(history[3].turn_type, TurnType::ToolResponseInjection);
+
+    let with_reasoning =
+        state.assemble_history_with("main_0_tool_2", &MultiturnReasoning::Bool(true));
+    assert_eq!(
+        with_reasoning[3].content,
+        " thinkingNeed London too.</think>Checking London."
+    );
+    assert_eq!(
+        with_reasoning[3].tool_calls.as_ref().unwrap()[0].id,
+        "call_2"
+    );
 }

@@ -2557,11 +2557,90 @@ mod body_tests {
             }]),
             tool_call_id: None,
             response_id: None,
+            ..Default::default()
         }];
         let injected = build_chat_body(&args, &injection, &history);
         assert_eq!(injected["messages"][1]["role"], "tool");
         assert_eq!(injected["messages"][1]["tool_call_id"], "call_live");
         assert_eq!(injected["messages"][1]["content"], "{\"status\": \"ok\"}");
+    }
+
+    fn weather_call(id: &str, city: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            type_: "function".into(),
+            function: ToolCallFunction {
+                name: "get_weather".into(),
+                arguments: format!(r#"{{"city": "{city}"}}"#),
+            },
+        }
+    }
+
+    /// A multi-step injection turn keeps assistant text alongside its follow-up
+    /// tool call, and the next tool result pairs with that call's id.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn chat_injection_history_preserves_follow_up_tool_calls() {
+        let args = OpenaiHttpBackendArgs {
+            model: "m".into(),
+            stream: false,
+            ..Default::default()
+        };
+        let mut request = GenerationRequest::new("", 0, None);
+        request.turn_type = TurnType::ToolResponseInjection;
+        request.text = None;
+        request.tool_responses = vec!["sunny, 70F".into()];
+
+        let history = [
+            HistoryMessage {
+                role: "user".into(),
+                content: "Weather in Paris and London?".into(),
+                ..Default::default()
+            },
+            HistoryMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![weather_call("call_1", "Paris")]),
+                turn_type: TurnType::ClientToolCall,
+                ..Default::default()
+            },
+            HistoryMessage {
+                role: "tool".into(),
+                content: "rainy, 57F".into(),
+                tool_call_id: Some("call_1".into()),
+                ..Default::default()
+            },
+            HistoryMessage {
+                role: "assistant".into(),
+                content: "Checking London.".into(),
+                tool_calls: Some(vec![weather_call("call_2", "London")]),
+                turn_type: TurnType::ToolResponseInjection,
+                ..Default::default()
+            },
+        ];
+
+        let body = build_chat_body(&args, &request, &history);
+        let messages = body["messages"].as_array().unwrap();
+        let roles: Vec<_> = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "assistant", "tool"]);
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(messages[2]["tool_call_id"], "call_1");
+        assert_eq!(messages[2]["content"], "rainy, 57F");
+        assert_eq!(messages[3]["content"][0]["text"], "Checking London.");
+        assert_eq!(messages[3]["tool_calls"][0]["id"], "call_2");
+        assert_eq!(
+            messages[3]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
+        assert_eq!(
+            messages[3]["tool_calls"][0]["function"]["arguments"],
+            r#"{"city": "London"}"#
+        );
+        assert_eq!(messages[4]["tool_call_id"], "call_2");
+        assert_eq!(messages[4]["content"], "sunny, 70F");
     }
 
     /// Streamed tool-call fragments assemble into one call, and a miss can fail the turn.

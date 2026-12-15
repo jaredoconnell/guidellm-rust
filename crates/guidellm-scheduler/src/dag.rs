@@ -340,6 +340,7 @@ fn append_pair(
                 content,
                 tool_calls: resp.tool_calls.clone(),
                 response_id: resp.response_id.clone(),
+                turn_type: data.request.turn_type,
                 ..Default::default()
             });
         }
