@@ -132,7 +132,11 @@ fn accumulator_buckets_and_latency() {
     inc.response.as_mut().unwrap().output_metrics = UsageMetrics::default();
     acc.update(&inc);
 
-    let (metrics, requests) = acc.compile();
+    let compiled = acc.compile();
+    // The report array is sampled, but metric compilation sees every request.
+    assert_eq!(compiled.metric_requests.successful.len(), 2);
+    let metrics = compiled.metrics;
+    let requests = compiled.requests;
     assert_eq!(metrics.successful.request_count, 2);
     assert_eq!(metrics.errored.request_count, 1);
     assert_eq!(metrics.incomplete.request_count, 1);
@@ -192,12 +196,12 @@ fn schedule_delays_partition_dispatch() {
 
     let mut closed = MetricsAccumulator::new(true);
     closed.update(&result);
-    let (metrics, _) = closed.compile();
+    let metrics = closed.compile().metrics;
     assert!(metrics.request_dispatch_delay.is_none());
 
     let mut open = MetricsAccumulator::new(true).with_schedule(true, Some(0.95));
     open.update(&result);
-    let (metrics, _) = open.compile();
+    let metrics = open.compile().metrics;
     let delay = metrics.request_dispatch_delay.unwrap();
     assert!((delay.successful.unwrap().mean - 3.0).abs() < 1e-9);
     assert!(metrics.turns.is_none());
@@ -230,7 +234,7 @@ fn warmup_window_splits_request_and_token_events() {
         measure_start: 30.0,
         measure_end: 80.0,
     };
-    let (metrics, _) = acc.compile_window(&window, None);
+    let metrics = acc.compile_window(&window, None).metrics;
     assert_eq!(metrics.request_totals.successful, 2);
     assert_eq!(metrics.successful.time_to_first_token_ms.count, 1);
     assert_eq!(metrics.successful.inter_token_latency_ms.count, 2);
@@ -348,15 +352,17 @@ fn root_dispatch_delay_uses_preceding_nodes() {
     let mut acc = MetricsAccumulator::new(true).with_schedule(true, None);
     acc.update(&root);
     acc.update(&child);
-    let (metrics, _) = acc.compile_window(
-        &MeasurementWindow {
-            request_start: 9.5,
-            request_end: 12.0,
-            measure_start: 9.5,
-            measure_end: 12.0,
-        },
-        None,
-    );
+    let metrics = acc
+        .compile_window(
+            &MeasurementWindow {
+                request_start: 9.5,
+                request_end: 12.0,
+                measure_start: 9.5,
+                measure_end: 12.0,
+            },
+            None,
+        )
+        .metrics;
     let delay = metrics.root_dispatch_delay.expect("root dispatch delay");
     assert_eq!(delay.count, 1);
     assert!((delay.mean - 0.5).abs() < 1e-9);
@@ -383,7 +389,7 @@ fn turn_metrics_include_cache_distributions() {
     let mut acc = MetricsAccumulator::new(true);
     acc.update(&first);
     acc.update(&second);
-    let (metrics, _) = acc.compile();
+    let metrics = acc.compile().metrics;
     let turns = metrics.turns.expect("multi-turn metrics");
     assert_eq!(turns.len(), 2);
 

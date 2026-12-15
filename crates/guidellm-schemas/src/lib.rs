@@ -14,9 +14,10 @@ mod window;
 pub use audio::*;
 pub use conversation::*;
 pub use metrics::{
-    evaluate_goodput, DistributionStats, GenerativeMetrics, GoodputOutcome, GoodputSlo,
-    MetricsAccumulator, ProgressSnapshot, PyDistribution, SloAttainmentSummary, StatusDistribution,
-    StatusMetrics, ToolCallMetrics, TurnMetrics, TurnTotals,
+    evaluate_goodput, CompiledWindow, DistributionStats, GenerativeMetrics, GoodputOutcome,
+    GoodputSlo, MetricRequestSets, MetricsAccumulator, ProgressSnapshot, PyDistribution,
+    SloAttainmentSummary, StatusDistribution, StatusMetrics, ToolCallMetrics, TurnMetrics,
+    TurnTotals,
 };
 pub use python_metrics::{
     compile_python_metrics, PythonGenerativeMetrics, PythonMetricSources, ScheduleDists,

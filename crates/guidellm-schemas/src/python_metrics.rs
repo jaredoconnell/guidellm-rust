@@ -210,7 +210,20 @@ pub struct PythonMetricSources<'a> {
     pub schedule: Option<ScheduleDists>,
 }
 
-/// Build the Python metrics tree from the requests kept for the report.
+/// Build the canonical Python-schema metrics tree from **all** in-window
+/// requests, independent of `metrics.sample_size`.
+///
+/// Families, in evaluation order:
+/// - request totals plus throughput/rate distributions,
+/// - token counts and per-request token rates,
+/// - concurrency and latency families (latency, TTFT, ITL/TPOT),
+/// - cache and tool-call counters,
+/// - optional SLO attainment and schedule-relative delays,
+/// - optional per-turn aggregates.
+///
+/// Callers must pass the unsampled sets from
+/// [`crate::metrics::CompiledWindow::metric_requests`]; passing the sampled
+/// report arrays would make `sample_size` change the stats.
 pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeMetrics {
     let PythonMetricSources {
         successful,

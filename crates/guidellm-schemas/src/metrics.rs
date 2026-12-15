@@ -215,6 +215,8 @@ fn merge_sorted_times(weighted: Vec<(f64, f64)>, threshold: f64) -> Vec<(f64, f6
         return unique;
     }
 
+    // Distinct times are now sorted and unique. `within[i]` says the gap from
+    // time `i` to `i + 1` is close enough to collapse.
     let times: Vec<f64> = unique.iter().map(|(time, _)| *time).collect();
     let weights: Vec<f64> = unique.iter().map(|(_, weight)| *weight).collect();
     let n = times.len();
@@ -245,6 +247,10 @@ fn merge_sorted_times(weighted: Vec<(f64, f64)>, threshold: f64) -> Vec<(f64, f6
             }
         }
     }
+    // `group_ends[i]` is the first index whose time is more than `threshold`
+    // after `long_times[i]`. Walking that forward pointer with
+    // `next.max(index + 1)` partitions a run into groups whose span is at most
+    // `threshold`, even when a single skip would not advance (hence the max).
     let long_indices: Vec<usize> = (0..n).filter(|index| in_long_run[*index]).collect();
     let long_times: Vec<f64> = long_indices.iter().map(|index| times[*index]).collect();
     let group_ends: Vec<usize> = long_times
@@ -270,6 +276,8 @@ fn merge_sorted_times(weighted: Vec<(f64, f64)>, threshold: f64) -> Vec<(f64, f6
         run_start = run_end;
     }
 
+    // A collapsed group starts at a singleton time or at the first member of a
+    // group. Each group's weight is the sum from its start to the next start.
     let mut is_start = in_long_run.iter().map(|value| !*value).collect::<Vec<_>>();
     for index in &group_starts {
         is_start[long_indices[*index]] = true;
@@ -804,6 +812,28 @@ pub struct ProgressSnapshot {
     pub total_tokens_mean: Option<f64>,
 }
 
+/// Every in-window request for one status, regardless of `metrics.sample_size`.
+///
+/// The report's `benchmarks[].requests` arrays are sampled to bound output size,
+/// but canonical benchmark metrics must be compiled from all requests so
+/// `sample_size` cannot change the statistics.
+#[derive(Debug, Clone, Default)]
+pub struct MetricRequestSets {
+    pub successful: Vec<GenerativeRequestStats>,
+    pub incomplete: Vec<GenerativeRequestStats>,
+    pub errored: Vec<GenerativeRequestStats>,
+}
+
+/// Result of compiling an accumulator over a measurement window.
+#[derive(Debug)]
+pub struct CompiledWindow {
+    pub metrics: GenerativeMetrics,
+    /// Sampled per-status arrays serialized as `benchmarks[].requests`.
+    pub requests: BenchmarkRequests,
+    /// Unsampled in-window requests used to compile Python-compatible metrics.
+    pub metric_requests: MetricRequestSets,
+}
+
 #[derive(Debug, Default)]
 pub struct MetricsAccumulator {
     prefer_response_metrics: bool,
@@ -1024,18 +1054,28 @@ impl MetricsAccumulator {
     }
 
     /// Compile metrics over the request lifetime (no warmup/cooldown trimming).
-    pub fn compile(self) -> (GenerativeMetrics, BenchmarkRequests) {
+    pub fn compile(self) -> CompiledWindow {
         let spans = self.spans();
         let window = MeasurementWindow::enclosing(self.start.unwrap_or(0.0), &spans);
         self.compile_window(&window, None)
     }
 
     /// Compile using a measurement window. `slo` enables attainment and goodput.
+    ///
+    /// A request counts toward request totals and token throughput when its
+    /// lifetime overlaps `[measure_start, measure_end]`. TTFT/TTFOT/ITL
+    /// distributions are filtered per *event* instead, so an event outside the
+    /// window is excluded even when the request itself overlaps. Warmup and
+    /// cooldown therefore trim events, not whole requests.
+    ///
+    /// `requests` is the sampled array serialized under `benchmarks[].requests`;
+    /// `metric_requests` always contains every in-window request so
+    /// `metrics.sample_size` cannot change benchmark statistics.
     pub fn compile_window(
         self,
         window: &MeasurementWindow,
         slo: Option<&GoodputSlo>,
-    ) -> (GenerativeMetrics, BenchmarkRequests) {
+    ) -> CompiledWindow {
         let in_request = |stats: &&GenerativeRequestStats| {
             event_overlaps(
                 stats.request_start_time,
@@ -1262,7 +1302,15 @@ impl MetricsAccumulator {
             incomplete: self.incomplete_requests,
             total: None,
         };
-        (metrics, requests)
+        CompiledWindow {
+            metrics,
+            requests,
+            metric_requests: MetricRequestSets {
+                successful,
+                incomplete,
+                errored,
+            },
+        }
     }
 }
 
@@ -1739,8 +1787,12 @@ impl PyDistribution {
     }
 }
 
-/// Two-sided t-distribution confidence interval for the sample mean, matching
-/// Python's `scipy.stats.t.interval` with a Bessel-corrected (unbiased) std dev.
+/// Two-sided t-distribution confidence interval for the sample mean, using a
+/// Bessel-corrected (unbiased) std dev.
+///
+/// The quantile is a Cornish-Fisher approximation, not an exact
+/// `scipy.stats.t.interval` port; it is close for large `count` but materially
+/// inaccurate for very small samples (see [`t_ppf`]).
 fn mean_confidence_interval(
     count: u64,
     mean: f64,
@@ -1760,7 +1812,9 @@ fn mean_confidence_interval(
     })
 }
 
-/// Student's t quantile via the normal quantile and a Cornish-Fisher correction.
+/// Student's t quantile via the normal quantile and a two-term Cornish-Fisher
+/// correction. Accurate for large `df`; for `df` in the single digits the error
+/// is significant (e.g. `df = 2` gives ~3.85 where the exact value is 4.303).
 fn t_ppf(probability: f64, df: f64) -> f64 {
     let z = normal_ppf(probability);
     if df >= 1000.0 {

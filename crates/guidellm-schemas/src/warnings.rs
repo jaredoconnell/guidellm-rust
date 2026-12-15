@@ -468,6 +468,19 @@ fn group_rule(
 /// The third rule is the Rust analogue of upstream's `worker_loop_lag_ttft`:
 /// the latency of the benchmark runtime's timer rather than asyncio event-loop
 /// lag, so it uses a Rust-native metric name.
+///
+/// Rule order and intent:
+/// 1. `generation_delay_ttft` — data generation delay is large relative to TTFT
+///    (non-trace runs).
+/// 2. `trace_generation_delay_root_late` — trace variant that also requires
+///    late root dispatch.
+/// 3. `runtime_scheduling_lag_ttft` — benchmark timer lag overstates TTFT.
+/// 4. `root_late` — first turns were dispatched late.
+/// 5. `dataset_incomplete` — a trace dataset was not fully loaded.
+/// 6. `error_rate` — errored share exceeds 5%.
+///
+/// Each rule's `when` gates on scenario metadata; `scaled_metric` expresses
+/// "metric exceeds `threshold` × other_metric".
 pub fn default_warning_rules() -> Vec<WarningRuleArgs> {
     vec![
         shorthand(

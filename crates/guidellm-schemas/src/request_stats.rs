@@ -232,9 +232,12 @@ pub struct BenchmarkRequests {
 }
 
 impl GenerativeRequestStats {
-    /// Build report-ready stats from a terminal request result. The response's
-    /// policy (or audio-only status) decides whether request estimates may fill
-    /// missing output.
+    /// Build report-ready stats from a terminal request result.
+    ///
+    /// Input usage merges the request estimate and the response, preferring
+    /// whichever side `prefer_response_metrics` selects. Output usage is stricter:
+    /// incomplete requests keep no output, audio-only responses force
+    /// `ServerOnly`, and only `AllowRequestFallback` may use request estimates.
     pub fn from_result(result: &RequestResult, prefer_response_metrics: bool) -> Self {
         let completed = result.info.status == RequestStatus::Completed;
         let resolved = match &result.response {
@@ -272,12 +275,18 @@ impl GenerativeRequestStats {
 
     /// Build stats from usage that a caller already resolved (avoids a second
     /// policy resolution in the accumulator).
+    ///
+    /// `resolved` is authoritative: it must already reflect the output policy.
+    /// Computed fields come from request timings, and missing token counts stay
+    /// `None` rather than being zero-filled. The only fallback is stream
+    /// iterations for completed requests whose policy allows request estimates.
     pub fn from_resolved(result: &RequestResult, resolved: ResolvedUsage) -> Self {
         let mut info = result.info.clone();
         info.started_at = info.timings.request_start.or(info.timings.resolve_start);
         info.completed_at = info.timings.request_end.or(info.timings.resolve_end);
 
         let response = result.response.as_ref();
+        let completed = result.info.status == RequestStatus::Completed;
         let finalized = response.and_then(|resp| resp.audio.as_ref());
         let audio_only = finalized.is_some_and(|audio| audio.audio_only);
         let derived_audio = finalized
@@ -285,9 +294,18 @@ impl GenerativeRequestStats {
             .unwrap_or_default();
 
         let prompt_tokens = resolved.input.known_total_tokens();
+        // Fall back to stream iterations only for completed requests where the
+        // request-estimate policy applies. Incomplete and `ServerOnly` responses
+        // (including audio-only speech) must not report fabricated text tokens.
+        let allow_request_fallback = match response {
+            Some(resp) => {
+                !audio_only && resp.output_policy == crate::OutputMetricPolicy::AllowRequestFallback
+            }
+            None => completed,
+        };
         let output_tokens = resolved.output.known_total_tokens().or_else(|| {
             let n = result.info.timings.token_iterations;
-            if n > 0 {
+            if completed && allow_request_fallback && n > 0 {
                 Some(n)
             } else {
                 None

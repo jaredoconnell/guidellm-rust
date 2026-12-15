@@ -1,7 +1,16 @@
 /target
 **/*.rs.bk
 .DS_Store
-benchmarks.json
-benchmarks.yaml
 .env
 .venv
+
+# Benchmark output artifacts (never commit generated reports)
+/benchmarks.json
+/benchmarks.yaml
+/benchmarks.csv
+/benchmarks.html
+/crates/benchmarks.json
+/crates/benchmarks.csv
+/audio-benchmark.json
+/rust_client_*.json
+/shakespere.txt

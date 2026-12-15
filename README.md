@@ -13,7 +13,7 @@ Prototype focused on:
 - Profiles: `synchronous`, `concurrent`, `users`, `throughput`, `constant`/`async`, `poisson`, `replay`, `sweep`, `goodput`, `knee`
 - Constraints: `max_requests`, `min_requests`, `max_duration`, `max_errors`, `max_error_rate`, `max_global_error_rate`, `over_saturation`
 - Data: `synthetic_text` conversation DAGs (including branches), `json_file`, `parquet_file`, `text_file`, `csv_file`, `arrow_file`, `tar_file`, `db_file`, `huggingface`, `trace_synthetic`
-- Outputs: JSON and YAML (Python schema v2 compatible)
+- Outputs: JSON, YAML, CSV, and HTML (Python schema v2 compatible)
 - Cancel-safe streaming token accounting via vLLM `continuous_usage_stats`
 
 ## Build
@@ -93,19 +93,31 @@ cargo run --release --bin guidellm -- run \
 
 ### Console output (Python comparison)
 
-By default `run` writes **console + json**. Tables use the same titles as Python GuideLLM:
+By default `run` prints console tables and writes **JSON + CSV** files. Tables use the same titles as Python GuideLLM:
 
 - `Run Summary Info`
 - `Request Token Statistics (Completed Requests)`
 - `Request Latency Statistics (Completed Requests)`
 - `Server Throughput Statistics (All Requests)`
 
-Re-print a saved report (Python or Rust JSON/YAML):
+Re-print a saved report and re-export it (Python or Rust JSON/YAML). Like
+upstream Python, `export` defaults to console, JSON, HTML, and CSV outputs:
 
 ```bash
 ./target/release/guidellm export benchmarks.json
-# or explicitly:
+# console only:
 ./target/release/guidellm export benchmarks.json --output kind=console
+```
+
+### Developer tools
+
+`trace-load-timing` is a developer-only diagnostic that times trace dataset
+loading against graph construction:
+
+```bash
+cargo run --release -p guidellm-cli --bin trace-load-timing -- \
+  --data 'kind=weka,source.kind=huggingface,source.source=semianalysisai/cc-traces-weka-no-subagents-051226' \
+  --tokenizer 'kind=huggingface_auto,model=Qwen/Qwen3-0.6B'
 ```
 
 ## Workspace crates

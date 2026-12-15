@@ -125,7 +125,7 @@ impl GenerationResponse {
             input = resp_in;
         }
 
-        let output_source;
+        let mut output_source;
         let mut output;
         match (completed, policy) {
             (false, _) => {
@@ -155,10 +155,21 @@ impl GenerationResponse {
             }
         }
 
-        // Fallback: assume each stream iteration is one text token.
-        if output.total_tokens.is_none() && output.text_tokens.is_none() && token_iterations > 0 {
+        // Fallback: assume each stream iteration is one text token. This is a
+        // request-side estimate, so it may not override the policy above: the
+        // incomplete arm deliberately zeroes output, and `ServerOnly` responses
+        // (including audio-only speech) must not invent text tokens.
+        if completed
+            && policy == OutputMetricPolicy::AllowRequestFallback
+            && output.total_tokens.is_none()
+            && output.text_tokens.is_none()
+            && token_iterations > 0
+        {
             output.text_tokens = Some(token_iterations);
             output.total_tokens = Some(token_iterations);
+            if output_source == UsageSource::None {
+                output_source = UsageSource::RequestEstimate;
+            }
         }
 
         if let Some(text) = &self.text {
@@ -170,10 +181,15 @@ impl GenerationResponse {
             }
         }
 
+        // `output_text_tokens` feeds token-weighted ITL/TPOT metrics, so it must
+        // obey the same policy as `output`: no fabricated text for incomplete or
+        // server-only responses.
         let output_text_tokens = output.text_tokens.or_else(|| {
-            let n = token_iterations;
-            if n > 0 {
-                Some(n)
+            if completed
+                && policy == OutputMetricPolicy::AllowRequestFallback
+                && token_iterations > 0
+            {
+                Some(token_iterations)
             } else {
                 None
             }
@@ -215,4 +231,116 @@ pub struct RequestResult {
     pub info: RequestInfo,
     /// JSON string of the outbound backend arguments (Python `request_args`).
     pub request_args: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> GenerationRequest {
+        GenerationRequest::new("prompt", 4, Some(8))
+    }
+
+    /// A request with no output estimate, so the token-iteration fallback is the
+    /// only possible source of output tokens.
+    fn request_without_output() -> GenerationRequest {
+        let mut request = request();
+        request.output_metrics = UsageMetrics::default();
+        request
+    }
+
+    /// The token-iteration fallback only applies to completed requests using the
+    /// request-estimate policy; incomplete and server-only responses stay empty.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn token_iteration_fallback_respects_policy() {
+        let response = GenerationResponse::default();
+        let request = request_without_output();
+
+        let incomplete = response.resolve_usage(
+            &request,
+            true,
+            false,
+            5,
+            OutputMetricPolicy::AllowRequestFallback,
+        );
+        assert_eq!(incomplete.output.total_tokens, None);
+        assert_eq!(incomplete.output.text_tokens, None);
+        assert_eq!(incomplete.output_text_tokens, None);
+
+        let server_only =
+            response.resolve_usage(&request, true, true, 5, OutputMetricPolicy::ServerOnly);
+        assert_eq!(server_only.output.total_tokens, None);
+        assert_eq!(server_only.output.text_tokens, None);
+        assert_eq!(server_only.output_text_tokens, None);
+
+        let fallback = response.resolve_usage(
+            &request,
+            true,
+            true,
+            5,
+            OutputMetricPolicy::AllowRequestFallback,
+        );
+        assert_eq!(fallback.output.total_tokens, Some(5));
+        assert_eq!(fallback.output.text_tokens, Some(5));
+        assert_eq!(fallback.output_text_tokens, Some(5));
+    }
+
+    fn result(status: crate::RequestStatus, policy: OutputMetricPolicy) -> RequestResult {
+        RequestResult {
+            request: request_without_output(),
+            response: Some(GenerationResponse {
+                output_policy: policy,
+                ..Default::default()
+            }),
+            info: RequestInfo {
+                status,
+                timings: crate::RequestTimings {
+                    resolve_start: Some(1.0),
+                    resolve_end: Some(2.0),
+                    request_start: Some(1.0),
+                    request_end: Some(2.0),
+                    token_iterations: 7,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            request_args: None,
+        }
+    }
+
+    /// `GenerativeRequestStats` must not re-introduce token-iteration output for
+    /// incomplete or `ServerOnly` responses.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn request_stats_respect_output_policy() {
+        let incomplete = crate::request_stats::GenerativeRequestStats::from_result(
+            &result(
+                crate::RequestStatus::Cancelled,
+                OutputMetricPolicy::AllowRequestFallback,
+            ),
+            true,
+        );
+        assert_eq!(incomplete.output_tokens, None);
+
+        let server_only = crate::request_stats::GenerativeRequestStats::from_result(
+            &result(
+                crate::RequestStatus::Completed,
+                OutputMetricPolicy::ServerOnly,
+            ),
+            true,
+        );
+        assert_eq!(server_only.output_tokens, None);
+
+        let fallback = crate::request_stats::GenerativeRequestStats::from_result(
+            &result(
+                crate::RequestStatus::Completed,
+                OutputMetricPolicy::AllowRequestFallback,
+            ),
+            true,
+        );
+        assert_eq!(fallback.output_tokens, Some(7));
+    }
 }

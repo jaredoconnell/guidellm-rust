@@ -17,9 +17,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.87"
 license = "Apache-2.0"
 description = "GuideLLM Rust — high-performance LLM inference benchmarking"
-repository = "https://github.com/vllm-project/guidellm"
 
 [workspace.dependencies]
 guidellm-schemas = { path = "crates/guidellm-schemas" }

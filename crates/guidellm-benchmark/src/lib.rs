@@ -19,7 +19,7 @@ use guidellm_report::{
     load_report_for_export, write_outputs, GenerativeBenchmark, GenerativeBenchmarksReport,
 };
 use guidellm_scheduler::{ArrivalPlan, Scheduler, StrategyConfig, StrategyStopReason};
-use guidellm_schemas::MetricsAccumulator;
+use guidellm_schemas::{CompiledWindow, MetricsAccumulator};
 use guidellm_tokenizer::{HfTokenizer, Tokenizer};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -472,7 +472,11 @@ pub async fn benchmark_with_deps(
             max_seconds,
             &strategy_metrics.accumulator.spans(),
         );
-        let (metrics, requests) = strategy_metrics
+        let CompiledWindow {
+            metrics,
+            requests,
+            metric_requests,
+        } = strategy_metrics
             .accumulator
             .compile_window(&window, scenario.spec.metrics.slo.as_ref());
 
@@ -505,9 +509,9 @@ pub async fn benchmark_with_deps(
             });
         let python_metrics =
             guidellm_schemas::compile_python_metrics(guidellm_schemas::PythonMetricSources {
-                successful: &requests.successful,
-                incomplete: &requests.incomplete,
-                errored: &requests.errored,
+                successful: &metric_requests.successful,
+                incomplete: &metric_requests.incomplete,
+                errored: &metric_requests.errored,
                 measure_start: window.measure_start,
                 measure_end: window.measure_end,
                 confidence: scenario.spec.metrics.confidence,

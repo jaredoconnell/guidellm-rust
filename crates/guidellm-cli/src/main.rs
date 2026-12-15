@@ -43,7 +43,7 @@ enum Commands {
     /// Start a mock OpenAI/vLLM-compatible server for testing.
     #[command(name = "mock-server")]
     MockServer(MockServerArgs),
-    // `preprocess` is intentionally not registered yet (Prompt 8). Add
+    // `preprocess` is intentionally not registered yet. Add
     // `Preprocess(PreprocessArgs)` here and a `src/preprocess.rs` implementation
     // that reuses the dataset options; do not duplicate `CommonRunOptions`.
 }
@@ -389,7 +389,8 @@ struct ExportArgs {
     #[arg(default_value = "benchmarks.json")]
     path: PathBuf,
 
-    /// Output formats (repeatable; `kind=console|json|yaml|html`). Default: console.
+    /// Output formats (repeatable; `kind=console|json|yaml|html|csv`).
+    /// Default: console, json, html, and csv.
     #[arg(long = "output")]
     outputs: Vec<String>,
 }
