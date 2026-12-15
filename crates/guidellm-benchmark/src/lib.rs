@@ -305,6 +305,10 @@ pub async fn benchmark_with_deps(
     let mut dataset_logged = false;
 
     let mut strategy_index = 0usize;
+    // Per-strategy lifecycle: resolve prefetch, run the scheduler over the
+    // shared feed, compile windowed metrics, then append one report entry.
+    // `parent_cancel` stops every strategy; indefinite feeds keep their
+    // prefetch cap so the producer cannot run unbounded between strategies.
     while !parent_cancel.is_cancelled() {
         let Some(strategy) = driver.next_strategy(strategy_index) else {
             break;
@@ -575,6 +579,10 @@ pub async fn benchmark_with_deps(
                 run_id: run_id.clone(),
                 run_index: strategy_index,
                 strategy: strategy_value.clone(),
+                // Python stores `{constraint_key: initializer.model_dump()}`
+                // here. This port has not mapped `ConstraintArgs` onto those
+                // initializer shapes yet; keep `{}` rather than emit a
+                // Rust-shaped object that Python cannot import.
                 constraints: serde_json::json!({}),
                 sample_size: scenario.spec.metrics.sample_size,
                 warmup: strategy.warmup.clone(),
@@ -798,8 +806,15 @@ fn strategy_report_value(strategy: &StrategyConfig) -> serde_json::Value {
     }
     if strategy.kind == "concurrent" {
         value["streams"] = serde_json::json!(strategy.streams);
-        // Required float on the concurrent strategy. `0.0` is "no ramp".
-        value["rampup_duration"] = serde_json::json!(0.0);
+        // Required float on the concurrent strategy. Report the configured
+        // ramp; `0.0` means "no ramp".
+        let rampup_duration = match &strategy.arrival {
+            ArrivalPlan::ClosedLoop {
+                rampup_duration, ..
+            } => *rampup_duration,
+            _ => 0.0,
+        };
+        value["rampup_duration"] = serde_json::json!(rampup_duration);
     }
     match &strategy.arrival {
         ArrivalPlan::OpenLoop {
@@ -874,6 +889,30 @@ mod strategy_report_tests {
         assert_eq!(value["type_"], "constant");
         assert_eq!(value["rate"], 12.5);
         assert!(value.get("max_concurrency").is_none());
+    }
+
+    /// Concurrent strategies record the configured ramp, not a hard-coded 0.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn concurrent_strategy_records_configured_ramp() {
+        let strategy = StrategyConfig {
+            kind: "concurrent".into(),
+            streams: 8,
+            strategy_index: 0,
+            warmup: TransientPhaseConfig::default(),
+            cooldown: TransientPhaseConfig::default(),
+            session_limit: None,
+            ramp_scope: guidellm_scheduler::RampScope::Requests,
+            arrival: ArrivalPlan::ClosedLoop {
+                permits: Some(8),
+                rampup_duration: 3.0,
+            },
+        };
+        let value = strategy_report_value(&strategy);
+        assert_eq!(value["type_"], "concurrent");
+        assert_eq!(value["streams"], 8);
+        assert_eq!(value["rampup_duration"], 3.0);
     }
 
     /// Users strategies record the user count and ramp (Python parity).

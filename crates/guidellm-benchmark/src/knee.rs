@@ -157,8 +157,9 @@ fn find_knee(xs: &[f64], ys: &[f64]) -> Value {
         });
     }
     let x_min = xs[0];
-    // `xs.len() >= MIN_POINTS` was checked above, so `xs` is non-empty.
-    let x_max = *xs.last().expect("xs.len() >= MIN_POINTS was checked above");
+    let Some(x_max) = xs.last().copied() else {
+        return json!({"status": "no_knee", "reason": "No concurrency points"});
+    };
     let y_min = ys.iter().copied().fold(f64::INFINITY, f64::min);
     let y_max = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if x_max == x_min || y_max == y_min {
@@ -170,6 +171,8 @@ fn find_knee(xs: &[f64], ys: &[f64]) -> Value {
     if single <= FIT_EPSILON {
         return json!({"status": "no_knee", "reason": "The throughput curve is approximately linear"});
     }
+    // Leave at least one sample on each side of the breakpoint. With exactly
+    // MIN_POINTS, the last usable breakpoint is the final index.
     let stop = if nxs.len() == MIN_POINTS {
         nxs.len() - 1
     } else {
@@ -219,6 +222,8 @@ fn find_knee(xs: &[f64], ys: &[f64]) -> Value {
     } else {
         nxs[index]
     };
+    // Clamp a noisy line intersection to the neighboring samples so the knee
+    // cannot drift outside the observed grid.
     if !(nxs[index - 1] <= knee_n && knee_n <= nxs[index + 1]) {
         knee_n = nxs[index];
     }
