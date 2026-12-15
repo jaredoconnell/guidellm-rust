@@ -678,6 +678,136 @@ fn branched_graph(id: &str) -> ConversationGraph {
     }
 }
 
+/// A graph where branch `a` delays its child for 2s while branch `b` is slow
+/// but completes sooner, unblocking `c`.
+fn stale_timer_graph() -> ConversationGraph {
+    let settings = |requeue_delay: Option<f64>| RequestSettings {
+        requeue_delay,
+        ..Default::default()
+    };
+    let mut nodes = IndexMap::new();
+    for (id, settings) in [
+        ("r", settings(None)),
+        ("a", settings(Some(2.0))),
+        ("a2", settings(None)),
+        ("b", settings(None)),
+        ("c", settings(None)),
+    ] {
+        nodes.insert(
+            id.into(),
+            ConversationNode {
+                node_id: id.into(),
+                agent_id: "default".into(),
+                request: GenerationRequest::new(id, 1, Some(1)),
+                settings,
+            },
+        );
+    }
+    let edge = |source: &str, target: &str| ConversationEdge {
+        source_node_id: source.into(),
+        target_node_id: target.into(),
+        history_context: HistoryContext::Full,
+    };
+    ConversationGraph {
+        graph_id: "stale-timer".into(),
+        nodes,
+        edges: vec![
+            edge("r", "a"),
+            edge("r", "b"),
+            edge("a", "a2"),
+            edge("b", "c"),
+        ],
+        request_infos: IndexMap::new(),
+    }
+}
+
+struct SlowBranchBackend {
+    inner: ScriptedBackend,
+    branch_delay: Duration,
+}
+
+#[async_trait]
+impl Backend for SlowBranchBackend {
+    async fn process_startup(&mut self) -> Result<(), BackendError> {
+        self.inner.process_startup().await
+    }
+
+    async fn process_shutdown(&mut self) -> Result<(), BackendError> {
+        self.inner.process_shutdown().await
+    }
+
+    async fn validate(&self) -> Result<(), BackendError> {
+        self.inner.validate().await
+    }
+
+    fn default_model(&self) -> Option<String> {
+        self.inner.default_model()
+    }
+
+    async fn resolve(
+        &self,
+        request: &GenerationRequest,
+        info: RequestInfo,
+        history: &[HistoryMessage],
+        cancel: CancellationToken,
+    ) -> Result<ResolveOutcome, BackendError> {
+        if request.text.as_deref() == Some("b") {
+            tokio::time::sleep(self.branch_delay).await;
+        }
+        self.inner.resolve(request, info, history, cancel).await
+    }
+}
+
+/// A time-gated sibling must not delay a child unblocked by a faster branch.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn delayed_timer_does_not_block_unblocked_children() {
+    let backend = Arc::new(SlowBranchBackend {
+        inner: ScriptedBackend::default(),
+        branch_delay: Duration::from_millis(200),
+    });
+    let strategy = StrategyConfig {
+        kind: "concurrent".into(),
+        streams: 2,
+        strategy_index: 0,
+        warmup: Default::default(),
+        cooldown: Default::default(),
+        session_limit: None,
+        ramp_scope: RampScope::Requests,
+        arrival: ArrivalPlan::ClosedLoop {
+            permits: Some(2),
+            rampup_duration: 0.0,
+        },
+    };
+    let cancel = CancellationToken::new();
+    let scheduler = Scheduler::new(backend, &[], &strategy, cancel.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel::<RequestResult>();
+    let mut pending = vec![stale_timer_graph()].into_iter();
+    let run = tokio::spawn(async move { scheduler.run(move || pending.next(), tx).await });
+
+    let start = Instant::now();
+    let saw_c = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(result) = rx.recv().await {
+            if result.info.node_id.as_deref() == Some("c") {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    let elapsed = start.elapsed();
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), run).await;
+
+    assert!(saw_c, "child c never completed");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "child c waited for the unrelated 2s timer: {elapsed:?}"
+    );
+}
+
 async fn recorded_events(
     profile: ProfileArgs,
     graphs: Vec<ConversationGraph>,

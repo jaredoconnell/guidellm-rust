@@ -321,30 +321,29 @@ impl CompositeConstraint {
     fn combine(actions: impl IntoIterator<Item = ConstraintUpdate>) -> ConstraintUpdate {
         let mut stop_all = false;
         let mut stop_queue = false;
-        let mut scope_all = false;
+        // Track scope per action: a Current-scoped StopAll must not inherit
+        // All from a different constraint that only stopped queuing.
+        let mut stop_all_scope_all = false;
+        let mut stop_queue_scope_all = false;
         for u in actions {
             match u.action {
                 SchedulerAction::StopAll => {
                     stop_all = true;
-                    if u.stopping_scope == StoppingScope::All {
-                        scope_all = true;
-                    }
+                    stop_all_scope_all |= u.stopping_scope == StoppingScope::All;
                 }
                 SchedulerAction::StopQueuing => {
                     stop_queue = true;
-                    if u.stopping_scope == StoppingScope::All {
-                        scope_all = true;
-                    }
+                    stop_queue_scope_all |= u.stopping_scope == StoppingScope::All;
                 }
                 SchedulerAction::Continue => {}
             }
         }
-        let action = if stop_all {
-            SchedulerAction::StopAll
+        let (action, scope_all) = if stop_all {
+            (SchedulerAction::StopAll, stop_all_scope_all)
         } else if stop_queue {
-            SchedulerAction::StopQueuing
+            (SchedulerAction::StopQueuing, stop_queue_scope_all)
         } else {
-            SchedulerAction::Continue
+            (SchedulerAction::Continue, false)
         };
         let stopping_scope = if scope_all {
             StoppingScope::All
@@ -514,6 +513,39 @@ mod tests {
         let stop = c.on_processed(&RequestInfo::default());
         assert_eq!(stop.action, SchedulerAction::StopQueuing);
         assert_ne!(stop.action, SchedulerAction::StopAll);
+    }
+
+    /// The combined scope belongs to the action that wins, not any other
+    /// constraint that happened to fire with a wider scope.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn combine_uses_scope_of_the_winning_action() {
+        let combined = CompositeConstraint::combine([
+            ConstraintUpdate {
+                action: SchedulerAction::StopQueuing,
+                stopping_scope: StoppingScope::All,
+            },
+            ConstraintUpdate {
+                action: SchedulerAction::StopAll,
+                stopping_scope: StoppingScope::Current,
+            },
+        ]);
+        assert_eq!(combined.action, SchedulerAction::StopAll);
+        assert_eq!(combined.stopping_scope, StoppingScope::Current);
+
+        let combined = CompositeConstraint::combine([
+            ConstraintUpdate {
+                action: SchedulerAction::StopAll,
+                stopping_scope: StoppingScope::All,
+            },
+            ConstraintUpdate {
+                action: SchedulerAction::StopQueuing,
+                stopping_scope: StoppingScope::Current,
+            },
+        ]);
+        assert_eq!(combined.action, SchedulerAction::StopAll);
+        assert_eq!(combined.stopping_scope, StoppingScope::All);
     }
 
     /// Composite sticky-records stopping_scope=all when any stop fires with All.

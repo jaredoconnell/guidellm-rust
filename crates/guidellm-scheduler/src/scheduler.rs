@@ -131,6 +131,9 @@ impl ArrivalPlan {
         matches!(self, Self::Scheduled { .. } | Self::OpenLoop { .. })
     }
 
+    /// Request concurrency permits. Zero is clamped to one; config validation
+    /// should reject a zero stream/user count, but programmatic callers can
+    /// still reach this clamp.
     pub fn permits(self) -> usize {
         match self {
             Self::ClosedLoop { permits, .. } => permits.unwrap_or(1_000_000).max(1) as usize,
@@ -159,6 +162,8 @@ pub fn constant_offset(index: u64, rate: f64, rampup: f64) -> f64 {
         return 0.0;
     }
     if rampup > 0.0 {
+        // During rampup, arrival spacing grows so the first `n_rampup`
+        // samples lie on a square-root curve; afterwards the rate is constant.
         let n_rampup = rate * rampup / 2.0;
         if index <= 1 {
             return 0.0;
@@ -557,7 +562,10 @@ impl Scheduler {
             None => request_permits.max(GRAPH_ADMISSION_PERMITS),
         }));
         let request_index = Arc::new(AtomicU64::new(0));
-        let completions: Arc<Mutex<HashMap<(String, String), TraceCompletion>>> =
+        // Completion lookups need a per-graph-copy identity: dataset copies
+        // reuse `graph_id` and node ids, so a shared key would cross-link them.
+        let graph_instances = Arc::new(AtomicU64::new(0));
+        let completions: Arc<Mutex<HashMap<(u64, String), TraceCompletion>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let bench_start = now();
         *self.run_start.lock() = bench_start;
@@ -657,6 +665,10 @@ impl Scheduler {
 
         let mut join_set = tokio::task::JoinSet::new();
 
+        // Admission loop: reserve a graph slot, pull one conversation, choose
+        // its start policy (open-loop target, users ramp root, or closed-loop
+        // target), and spawn its DAG task. Stop flags are rechecked after each
+        // await so a stop can land while a slot is being acquired.
         while !stop_queuing.load(Ordering::SeqCst) && !stop_all.load(Ordering::SeqCst) {
             if self.cancel.is_cancelled() {
                 break;
@@ -752,6 +764,7 @@ impl Scheduler {
             let completions = Arc::clone(&completions);
             let open_clock = open_clock.clone();
             let history_reasoning = self.history_reasoning.clone();
+            let graph_instance = graph_instances.fetch_add(1, Ordering::SeqCst);
 
             join_set.spawn(async move {
                 // users: session slot; other profiles: graph admission slot.
@@ -771,6 +784,7 @@ impl Scheduler {
                     request_sem_task,
                     graph_start,
                     bench_start,
+                    graph_instance,
                     completions,
                     open_clock,
                     history_reasoning,
@@ -854,7 +868,8 @@ async fn execute_graph(
     request_sem: Arc<Semaphore>,
     graph_start: GraphStart,
     bench_start: f64,
-    completions: Arc<Mutex<HashMap<(String, String), TraceCompletion>>>,
+    graph_instance: u64,
+    completions: Arc<Mutex<HashMap<(u64, String), TraceCompletion>>>,
     open_clock: Option<Arc<OpenLoopClock>>,
     history_reasoning: MultiturnReasoning,
 ) {
@@ -865,6 +880,9 @@ async fn execute_graph(
     )));
     let mut tasks = tokio::task::JoinSet::new();
 
+    // Claim/drain invariant: only this loop claims unclaimed ready nodes.
+    // In-flight tasks own their node until `mark_completed`. `stop_queuing`
+    // drains without cancelling; `stop_all`/cancellation aborts the graph.
     loop {
         if cancel.is_cancelled() || stop_all.load(Ordering::SeqCst) {
             state.lock().abort();
@@ -894,6 +912,12 @@ async fn execute_graph(
                 _ = cancel.cancelled() => {
                     state.lock().abort();
                     break;
+                }
+                // A time-gated node can coexist with in-flight work. If a task
+                // finishes early and unblocks a child, wake immediately instead
+                // of sleeping until an unrelated node's timer.
+                _ = tasks.join_next(), if !tasks.is_empty() => {
+                    continue;
                 }
                 _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
             }
@@ -1009,7 +1033,7 @@ async fn execute_graph(
             let target = if let Some(target) = open_target {
                 target
             } else if matches!(arrival, ArrivalPlan::Scheduled { .. }) {
-                scheduled_target(&arrival, bench_start, &info, &completions_c)
+                scheduled_target(&arrival, bench_start, &info, graph_instance, &completions_c)
             } else {
                 node_target
             };
@@ -1026,6 +1050,9 @@ async fn execute_graph(
                 }
             }
 
+            // Keep the prepared metadata so an Err from `resolve` can still
+            // attribute the request (ids, settings, timings) in the report.
+            let info_for_error = info.clone();
             let outcome = if request.skip_backend {
                 info.timings.request_start = Some(now());
                 info.timings.request_end = Some(now());
@@ -1097,7 +1124,7 @@ async fn execute_graph(
                     let mut info = outcome.info;
                     info.timings.finalized = Some(now());
                     let response = outcome.response;
-                    record_trace_completion(&arrival, &completions_c, &info);
+                    record_trace_completion(&arrival, graph_instance, &completions_c, &info);
                     {
                         let mut guard = state_c.lock();
                         if info.status == RequestStatus::Errored
@@ -1118,9 +1145,16 @@ async fn execute_graph(
                 }
                 Err(e) => {
                     warn!(error = %e, node = %node_id, "backend resolve failed");
-                    let mut info = guidellm_schemas::RequestInfo::new_for_node(&node_id);
-                    info.status = RequestStatus::Errored;
-                    info.error = Some(e.to_string());
+                    let mut info = info_for_error;
+                    // A cancellation can surface as an Err; it must not be
+                    // counted as a backend error or flip the stop reason.
+                    if cancel_c.is_cancelled() {
+                        info.status = RequestStatus::Cancelled;
+                        info.error = None;
+                    } else {
+                        info.status = RequestStatus::Errored;
+                        info.error = Some(e.to_string());
+                    }
                     info.timings.finalized = Some(now());
                     state_c.lock().abort();
                     let _ = results_tx.send(RequestResult {
@@ -1144,6 +1178,10 @@ async fn execute_graph(
     }
 
     while tasks.join_next().await.is_some() {}
+    // This copy can no longer be a parent for anything; drop its bookkeeping.
+    completions
+        .lock()
+        .retain(|(instance, _), _| *instance != graph_instance);
 }
 
 /// Tiny deterministic RNG so Poisson arrivals are reproducible without a new crate.
@@ -1264,7 +1302,8 @@ fn scheduled_target(
     arrival: &ArrivalPlan,
     bench_start: f64,
     info: &guidellm_schemas::RequestInfo,
-    completions: &Mutex<HashMap<(String, String), TraceCompletion>>,
+    graph_instance: u64,
+    completions: &Mutex<HashMap<(u64, String), TraceCompletion>>,
 ) -> f64 {
     let ArrivalPlan::Scheduled {
         time_scale,
@@ -1280,11 +1319,11 @@ fn scheduled_target(
     if schedule_turn != ScheduleTurn::IdleGap || info.parent_node_ids.is_empty() {
         return absolute;
     }
-    let conv = info.conversation_id.clone().unwrap_or_default();
     let recorded = completions.lock();
     let mut targets = Vec::new();
     for parent_id in &info.parent_node_ids {
-        let Some(parent) = recorded.get(&(conv.clone(), parent_id.clone())) else {
+        // Instance id distinguishes concurrent copies of the same trace graph.
+        let Some(parent) = recorded.get(&(graph_instance, parent_id.clone())) else {
             targets.push(absolute);
             continue;
         };
@@ -1310,7 +1349,8 @@ fn scheduled_target(
 /// so its children's [`scheduled_target`] can anchor on it.
 fn record_trace_completion(
     arrival: &ArrivalPlan,
-    completions: &Mutex<HashMap<(String, String), TraceCompletion>>,
+    graph_instance: u64,
+    completions: &Mutex<HashMap<(u64, String), TraceCompletion>>,
     info: &guidellm_schemas::RequestInfo,
 ) {
     let ArrivalPlan::Scheduled {
@@ -1326,9 +1366,8 @@ fn record_trace_completion(
     let Some(actual_end) = info.timings.request_end.or(info.timings.resolve_end) else {
         return;
     };
-    let conv = info.conversation_id.clone().unwrap_or_default();
     completions.lock().insert(
-        (conv, node_id),
+        (graph_instance, node_id),
         TraceCompletion {
             relative_timestamp: info.settings.relative_timestamp,
             duration: info.settings.trace_duration.unwrap_or(0.0),
@@ -1381,14 +1420,14 @@ mod arrival_tests {
         info.parent_node_ids = vec!["parent".into()];
         info.settings.relative_timestamp = Some(10.0);
         let completions = Mutex::new(HashMap::from([(
-            ("c".into(), "parent".into()),
+            (0, "parent".into()),
             TraceCompletion {
                 relative_timestamp: Some(4.0),
                 duration: 1.0,
                 actual_end: 100.0,
             },
         )]));
-        let target = scheduled_target(&plan, 50.0, &info, &completions);
+        let target = scheduled_target(&plan, 50.0, &info, 0, &completions);
         // gap = 10 - 4 - 1 = 5; target = 100 + 2 * 5
         assert!((target - 110.0).abs() < 1e-9);
     }
@@ -1418,7 +1457,7 @@ mod arrival_tests {
         info.parent_node_ids = vec!["parent".into()];
         info.settings.relative_timestamp = Some(10.0);
         let completions = Mutex::new(HashMap::new());
-        let target = scheduled_target(&plan, 50.0, &info, &completions);
+        let target = scheduled_target(&plan, 50.0, &info, 0, &completions);
         assert!((target - 70.0).abs() < 1e-9);
     }
 
@@ -1437,14 +1476,14 @@ mod arrival_tests {
         info.settings.relative_timestamp = Some(10.0);
         info.settings.think_time = Some(0.25);
         let completions = Mutex::new(HashMap::from([(
-            ("c".into(), "parent".into()),
+            (0, "parent".into()),
             TraceCompletion {
                 relative_timestamp: Some(4.0),
                 duration: 1.0,
                 actual_end: 100.0,
             },
         )]));
-        let target = scheduled_target(&plan, 50.0, &info, &completions);
+        let target = scheduled_target(&plan, 50.0, &info, 0, &completions);
         assert!((target - 100.25).abs() < 1e-9);
     }
 

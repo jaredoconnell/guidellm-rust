@@ -93,6 +93,11 @@ impl SlopeChecker {
     }
 
     /// True if slope is positive and MOE is below the threshold.
+    ///
+    /// Fits an online least-squares line over the retained window, then
+    /// computes the relative margin of error from the residual variance.
+    /// `effective_n` is the sample count after window trimming and is clamped
+    /// by the caller; fewer than three samples cannot support a slope.
     pub fn check_slope(&mut self, effective_n: f64) -> bool {
         const MINIMAL_N: f64 = 3.0;
         if effective_n < MINIMAL_N {
@@ -216,6 +221,9 @@ impl OverSaturationConstraint {
     fn update_duration(&self, state: &mut OverSaturationState, duration: f64) {
         state.duration = duration;
 
+        // Trim both windows by count (a fraction of all requests ever seen)
+        // and by age. The two loops are independent: the first bounds memory,
+        // the second bounds how much stale traffic can influence the slope.
         let max_finished = (state.total_finished_ever as f64 * self.maximum_window_ratio) as usize;
         while state.finished_requests.len() > max_finished {
             Self::remove_finished(state, self.minimum_ttft);
@@ -242,6 +250,10 @@ impl OverSaturationConstraint {
     }
 
     fn check_alert(state: &mut OverSaturationState, this: &Self) -> bool {
+        // Five gates: minimum duration, enough TTFT samples relative to
+        // violations, minimum TTFT window, sufficient concurrency samples, and
+        // then one or both slope checks. The TTFT violation counter uses
+        // `n > 2 * violations` so early noisy samples cannot trip the alert.
         let concurrent_n = state.duration.min(state.concurrent_slope_checker.n());
         let ttft_n = state.duration.min(state.ttft_slope_checker.n());
 
