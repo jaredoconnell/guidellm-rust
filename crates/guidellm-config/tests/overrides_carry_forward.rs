@@ -72,7 +72,7 @@ fn end_to_end_override_lengths_follow_carry_forward() {
         ConstraintArgs::MaxDuration {
             seconds: Some(seconds),
             ..
-        } => assert_eq!(seconds.at(2), 30.0),
+        } => assert_eq!(seconds.at(2), Some(30.0)),
         other => panic!("unexpected constraint: {other:?}"),
     }
 }

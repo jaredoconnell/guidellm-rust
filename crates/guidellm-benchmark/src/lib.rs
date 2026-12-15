@@ -714,17 +714,19 @@ fn request_prefetch_count(
             guidellm_config::ConstraintArgs::MaxRequests { count: Some(v), .. }
                 if max_requests.is_none() =>
             {
-                let n = v.at(index);
-                if n > 0 {
-                    max_requests = Some(n);
+                if let Some(n) = v.at(index) {
+                    if n > 0 {
+                        max_requests = Some(n);
+                    }
                 }
             }
             guidellm_config::ConstraintArgs::MinRequests { count: Some(v), .. }
                 if min_requests.is_none() =>
             {
-                let n = v.at(index);
-                if n > 0 {
-                    min_requests = Some(n);
+                if let Some(n) = v.at(index) {
+                    if n > 0 {
+                        min_requests = Some(n);
+                    }
                 }
             }
             _ => {}
@@ -744,17 +746,19 @@ fn finite_targets(
         match constraint {
             guidellm_config::ConstraintArgs::MaxRequests { count: Some(v), .. }
             | guidellm_config::ConstraintArgs::MinRequests { count: Some(v), .. } => {
-                let n = v.at(index);
-                if n > 0 {
-                    max_requests = Some(max_requests.map(|m: u64| m.min(n)).unwrap_or(n));
+                if let Some(n) = v.at(index) {
+                    if n > 0 {
+                        max_requests = Some(max_requests.map(|m: u64| m.min(n)).unwrap_or(n));
+                    }
                 }
             }
             guidellm_config::ConstraintArgs::MaxDuration {
                 seconds: Some(v), ..
             } => {
-                let secs = v.at(index);
-                if secs > 0.0 {
-                    max_seconds = Some(max_seconds.map(|m: f64| m.min(secs)).unwrap_or(secs));
+                if let Some(secs) = v.at(index) {
+                    if secs > 0.0 {
+                        max_seconds = Some(max_seconds.map(|m: f64| m.min(secs)).unwrap_or(secs));
+                    }
                 }
             }
             _ => {}

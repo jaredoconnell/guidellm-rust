@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::arg_string::{parse_arguments, parse_scalar, ArgStringParseError, ArgStringParser};
+use crate::arg_string::{parse_arguments, ArgStringParseError, ArgStringParser};
 use crate::args::{BenchmarkArgs, ConstraintArgs, ConstraintValue, ProfileArgs};
 
 /// Sentinel for blank override slots (empty comma fields).
@@ -41,6 +41,16 @@ pub fn parse_list(value: &str) -> Vec<String> {
 /// A blank entry, or a position past the end of a shorter list, reuses the last
 /// value given for that override. Positions before an override's first value are
 /// left unset. Matches upstream `overrides_to_benchmarks`.
+///
+/// Example for `streams=1,,25` and `seconds=60,120`:
+///
+/// | index | streams | seconds |
+/// |-------|---------|---------|
+/// | 0     | 1       | 60      |
+/// | 1     | 1       | 120     |
+/// | 2     | 25      | 120     |
+///
+/// `BLANK` entries carry the previous value forward; they are not "unset".
 pub fn overrides_to_benchmarks(overrides: &[(String, Vec<Value>)]) -> Vec<Map<String, Value>> {
     let len = overrides
         .iter()
@@ -100,6 +110,12 @@ pub fn apply_override_map(
 }
 
 /// Merge multiple BenchmarkArgs that differ only in streams/constraint lists.
+///
+/// Each input is one `--override` expansion (one strategy). Profiles must agree
+/// on kind and on warmup/cooldown/rampup/prefetch; their per-strategy lists are
+/// concatenated in order. Constraint lists must have the same length and kinds,
+/// and each constraint's scalar/list value is extended the same way. The result
+/// is a single benchmark whose strategy list covers every index.
 pub fn resolve_to_single_benchmark(
     mut benchmarks: Vec<BenchmarkArgs>,
 ) -> Result<BenchmarkArgs, OverrideError> {
@@ -224,40 +240,13 @@ pub fn resolve_to_single_benchmark(
     Ok(merged)
 }
 
-/// Helper: coerce streams field that may arrive as number or list.
-pub fn coerce_streams(value: &Value) -> Result<Vec<u64>, OverrideError> {
-    match value {
-        Value::Number(n) => Ok(vec![n
-            .as_u64()
-            .ok_or_else(|| OverrideError::Message("streams must be integer".into()))?]),
-        Value::Array(arr) => arr
-            .iter()
-            .map(|v| {
-                v.as_u64().ok_or_else(|| {
-                    OverrideError::Message("streams entries must be integers".into())
-                })
-            })
-            .collect(),
-        Value::String(s) => {
-            if let Ok(v) = serde_json::from_str::<Value>(s) {
-                coerce_streams(&v)
-            } else {
-                Ok(vec![parse_scalar(s).as_u64().ok_or_else(|| {
-                    OverrideError::Message("invalid streams".into())
-                })?])
-            }
-        }
-        _ => Err(OverrideError::Message("invalid streams value".into())),
-    }
-}
-
 /// Resolve the `index`-th value of a `u64` constraint (scalar or per-strategy list).
-pub fn constraint_value_u64(v: &ConstraintValue<u64>, index: usize) -> u64 {
+pub fn constraint_value_u64(v: &ConstraintValue<u64>, index: usize) -> Option<u64> {
     v.at(index)
 }
 
 /// Resolve the `index`-th value of an `f64` constraint (scalar or per-strategy list).
-pub fn constraint_value_f64(v: &ConstraintValue<f64>, index: usize) -> f64 {
+pub fn constraint_value_f64(v: &ConstraintValue<f64>, index: usize) -> Option<f64> {
     v.at(index)
 }
 

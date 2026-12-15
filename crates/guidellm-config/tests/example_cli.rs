@@ -253,7 +253,7 @@ fn parse_new_constraint_kinds_and_defaults() {
             count: Some(c),
             stopping_scope,
         } => {
-            assert_eq!(c.at(0), 10);
+            assert_eq!(c.at(0), Some(10));
             assert_eq!(*stopping_scope, StoppingScope::All);
         }
         _ => panic!("expected max_errors"),
@@ -264,7 +264,7 @@ fn parse_new_constraint_kinds_and_defaults() {
             window,
             stopping_scope,
         } => {
-            assert!((r.at(0) - 0.05).abs() < 1e-9);
+            assert!((r.at(0).unwrap() - 0.05).abs() < 1e-9);
             assert_eq!(*window, 30);
             assert_eq!(*stopping_scope, StoppingScope::Current);
         }
@@ -276,7 +276,7 @@ fn parse_new_constraint_kinds_and_defaults() {
             minimum,
             ..
         } => {
-            assert!((r.at(0) - 0.1).abs() < 1e-9);
+            assert!((r.at(0).unwrap() - 0.1).abs() < 1e-9);
             assert_eq!(*minimum, 30);
         }
         _ => panic!("expected max_global_error_rate"),
@@ -425,7 +425,7 @@ fn kind_max_duration_still_parses() {
             seconds: Some(seconds),
             ..
         } => {
-            assert_eq!(seconds.at(0), 15.0);
+            assert_eq!(seconds.at(0), Some(15.0));
         }
         _ => panic!("expected max_duration"),
     }
@@ -441,7 +441,7 @@ fn kind_min_requests_parses() {
         guidellm_config::ConstraintArgs::MinRequests {
             count: Some(count), ..
         } => {
-            assert_eq!(count.at(0), 8);
+            assert_eq!(count.at(0), Some(8));
         }
         _ => panic!("expected min_requests"),
     }

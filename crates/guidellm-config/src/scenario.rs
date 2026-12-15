@@ -250,6 +250,14 @@ pub struct ScenarioInput {
 
 /// Merge scenario files with CLI values using [`merge_config_values`], and fold
 /// a non-empty first benchmark into `spec` (upstream `insert_first_benchmark`).
+///
+/// Precedence, lowest to highest:
+/// 1. `--config` files (later files win over earlier ones),
+/// 2. explicitly supplied CLI fields,
+/// 3. `benchmarks[0]`, applied onto `spec` after the merge.
+///
+/// Remaining benchmark entries are per-strategy overrides and are applied later
+/// by [`create_scenario`], one clone of the merged root per strategy.
 pub fn merge_inputs(input: &ScenarioInput) -> Result<Value, ScenarioError> {
     let mut kwargs = Map::new();
     if !input.cli_fields.is_empty() {
@@ -310,6 +318,11 @@ fn apply_first_benchmark(root: &mut Value) -> Result<(), ScenarioError> {
 }
 
 /// Build a validated [`BenchmarkScenario`] from merged inputs and overrides.
+///
+/// With overrides, each entry gets its own clone of the merged root so one
+/// strategy cannot mutate another. The resulting per-strategy specs are merged
+/// by [`resolve_to_single_benchmark`], which concatenates their stream/rate and
+/// constraint lists. The original override maps are preserved for re-export.
 pub fn create_scenario(
     input: ScenarioInput,
     override_maps: Vec<Map<String, Value>>,

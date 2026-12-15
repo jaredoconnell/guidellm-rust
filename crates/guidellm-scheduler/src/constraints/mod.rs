@@ -211,7 +211,9 @@ impl CompositeConstraint {
                     count: Some(count),
                     stopping_scope,
                 } => {
-                    let limit = constraint_value_u64(count, strategy_index);
+                    let Some(limit) = constraint_value_u64(count, strategy_index) else {
+                        continue;
+                    };
                     // count == 0 would stop immediately; skip as "unset".
                     if limit > 0 {
                         inner.push(Arc::new(MaxRequestsConstraint::new(limit, *stopping_scope)));
@@ -221,7 +223,9 @@ impl CompositeConstraint {
                     count: Some(count),
                     stopping_scope,
                 } => {
-                    let limit = constraint_value_u64(count, strategy_index);
+                    let Some(limit) = constraint_value_u64(count, strategy_index) else {
+                        continue;
+                    };
                     if limit > 0 {
                         inner.push(Arc::new(MinRequestsConstraint::new(limit, *stopping_scope)));
                     }
@@ -230,14 +234,18 @@ impl CompositeConstraint {
                     seconds: Some(seconds),
                     stopping_scope,
                 } => {
-                    let secs = constraint_value_f64(seconds, strategy_index);
+                    let Some(secs) = constraint_value_f64(seconds, strategy_index) else {
+                        continue;
+                    };
                     inner.push(Arc::new(MaxDurationConstraint::new(secs, *stopping_scope)));
                 }
                 ConstraintArgs::MaxErrors {
                     count: Some(count),
                     stopping_scope,
                 } => {
-                    let limit = constraint_value_u64(count, strategy_index);
+                    let Some(limit) = constraint_value_u64(count, strategy_index) else {
+                        continue;
+                    };
                     if limit > 0 {
                         inner.push(Arc::new(MaxErrorsConstraint::new(limit, *stopping_scope)));
                     }
@@ -247,7 +255,9 @@ impl CompositeConstraint {
                     window,
                     stopping_scope,
                 } => {
-                    let r = constraint_value_f64(rate, strategy_index);
+                    let Some(r) = constraint_value_f64(rate, strategy_index) else {
+                        continue;
+                    };
                     inner.push(Arc::new(MaxErrorRateConstraint::new(
                         r,
                         *window,
@@ -259,7 +269,9 @@ impl CompositeConstraint {
                     minimum,
                     stopping_scope,
                 } => {
-                    let r = constraint_value_f64(rate, strategy_index);
+                    let Some(r) = constraint_value_f64(rate, strategy_index) else {
+                        continue;
+                    };
                     inner.push(Arc::new(MaxGlobalErrorRateConstraint::new(
                         r,
                         *minimum,

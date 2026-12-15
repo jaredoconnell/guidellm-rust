@@ -111,10 +111,15 @@ impl ArgStringParser {
 /// Walk `segments` from `root`, creating intermediate objects/arrays as needed so
 /// that the final segment's parent container exists. Does not set the leaf value
 /// itself (except padding array slots with `fill`); that's left to the caller.
+///
+/// Existing non-container values are replaced only when `allow_overwrite` is set;
+/// otherwise the path would silently destroy data (e.g. `a=1,a.b=2`). Null/fill
+/// values are always replaceable because they are padding, not user data.
 fn ensure_container(
     root: &mut Map<String, Value>,
     segments: &[(String, Option<usize>)],
     fill: &Value,
+    allow_overwrite: bool,
 ) -> Result<(), ArgStringParseError> {
     for i in 0..segments.len() {
         let (name, index) = &segments[i];
@@ -139,6 +144,9 @@ fn ensure_container(
                     .entry(name.clone())
                     .or_insert_with(|| Value::Array(vec![]));
                 if !list.is_array() {
+                    if !allow_overwrite && !list.is_null() {
+                        return Err(ArgStringParseError::Overwrite(name.clone()));
+                    }
                     *list = Value::Array(vec![]);
                 }
                 let arr = list
@@ -155,6 +163,9 @@ fn ensure_container(
                 .entry(name.clone())
                 .or_insert_with(|| Value::Array(vec![]));
             if !list.is_array() {
+                if !allow_overwrite && !list.is_null() {
+                    return Err(ArgStringParseError::Overwrite(name.clone()));
+                }
                 *list = Value::Array(vec![]);
             }
             let arr = list
@@ -164,6 +175,9 @@ fn ensure_container(
                 arr.push(Value::Object(Map::new()));
             }
             if !arr[idx].is_object() {
+                if !allow_overwrite && !arr[idx].is_null() {
+                    return Err(ArgStringParseError::Overwrite(format!("{name}[{idx}]")));
+                }
                 arr[idx] = Value::Object(Map::new());
             }
         } else {
@@ -171,6 +185,9 @@ fn ensure_container(
                 .entry(name.clone())
                 .or_insert_with(|| Value::Object(Map::new()));
             if !entry.is_object() {
+                if !allow_overwrite && !entry.is_null() {
+                    return Err(ArgStringParseError::Overwrite(name.clone()));
+                }
                 *entry = Value::Object(Map::new());
             }
         }
@@ -181,6 +198,9 @@ fn ensure_container(
 /// Set `value` at the leaf described by `segments`, creating containers along the
 /// way via [`ensure_container`]. Rejects overwriting an existing non-fill value
 /// unless `allow_overwrite` is set.
+///
+/// Array indices are clamped to the last element by callers that read them, but
+/// writes grow the array with `fill` padding so `a[2]=x` creates slots 0 and 1.
 fn set_path(
     root: &mut Map<String, Value>,
     segments: &[(String, Option<usize>)],
@@ -191,7 +211,7 @@ fn set_path(
     if segments.is_empty() {
         return Err(ArgStringParseError::Path("empty path".into()));
     }
-    ensure_container(root, segments, fill)?;
+    ensure_container(root, segments, fill, allow_overwrite)?;
 
     let (name, index) = segments.last().expect("checked non-empty above");
     let parent = if segments.len() == 1 {
@@ -213,7 +233,11 @@ fn set_path(
         }
         arr[idx] = value;
     } else {
-        if !allow_overwrite && parent.contains_key(name) {
+        if !allow_overwrite
+            && parent
+                .get(name)
+                .is_some_and(|existing| existing != fill && !existing.is_null())
+        {
             return Err(ArgStringParseError::Overwrite(name.clone()));
         }
         parent.insert(name.clone(), value);
@@ -269,13 +293,39 @@ fn parse_key(key: &str, delim: char) -> Vec<(String, Option<usize>)> {
         .collect()
 }
 
+/// YAML 1.1 booleans that PyYAML's `safe_load` recognizes but YAML 1.2
+/// (`serde_yaml`) leaves as strings.
+fn yaml11_bool(raw: &str) -> Option<Value> {
+    match raw.to_ascii_lowercase().as_str() {
+        "y" | "yes" | "on" => Some(Value::Bool(true)),
+        "n" | "no" | "off" => Some(Value::Bool(false)),
+        _ => None,
+    }
+}
+
+/// Parse one YAML scalar with the YAML 1.1 boolean compatibility needed for
+/// upstream parity. Quoted strings are untouched because their parsed text no
+/// longer equals the raw fragment.
+fn parse_yaml_scalar(raw: &str) -> Result<Value, serde_yaml::Error> {
+    let parsed = serde_yaml::from_str::<Value>(raw)?;
+    if let Value::String(text) = &parsed {
+        if text == raw {
+            if let Some(value) = yaml11_bool(text) {
+                return Ok(value);
+            }
+        }
+    }
+    Ok(parsed)
+}
+
 /// Coerce a raw ArgString value fragment into a typed JSON scalar using YAML
-/// parsing (matching Python `yaml.safe_load`), falling back to a plain string.
+/// parsing (matching Python `yaml.safe_load`, including YAML 1.1 booleans),
+/// falling back to a plain string.
 ///
 /// Lenient variant for already-parsed inputs; [`parse_scalar_checked`] is what
 /// the decoder uses so malformed values can produce a usage error.
 pub fn parse_scalar(raw: &str) -> Value {
-    serde_yaml::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+    parse_yaml_scalar(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
 }
 
 /// Checked scalar parse: a fragment that YAML cannot parse is an
@@ -286,7 +336,7 @@ fn parse_scalar_checked(
     full: &str,
     pair: &str,
 ) -> Result<Value, ArgStringParseError> {
-    serde_yaml::from_str(raw).map_err(|_| {
+    parse_yaml_scalar(raw).map_err(|_| {
         ArgStringParseError::Value(format!(
             "key '{key}' was assigned a value that cannot be parsed in '{full}' \
              (read as '{pair}')"
@@ -327,11 +377,34 @@ pub fn loads(s: &str) -> Result<Map<String, Value>, ArgStringParseError> {
     ArgStringParser::default().decode(s)
 }
 
-/// Recursively rewrite all object keys from kebab-case to snake_case (e.g.
+/// Object keys whose children are user-defined maps rather than config field
+/// names. Normalizing inside them would corrupt header names, loader kwargs,
+/// column mappings, labels, and metadata.
+const PRESERVE_MAP_KEYS: &[&str] = &[
+    "headers",
+    "extras",
+    "load_kwargs",
+    "column_mappings",
+    "labels",
+    "metadata",
+    "request_args",
+];
+
+/// Recursively rewrite config field names from kebab-case to snake_case (e.g.
 /// `request-format` -> `request_format`) so CLI input accepts either style.
+///
+/// Recursion stops at user-defined map fields listed in [`PRESERVE_MAP_KEYS`];
+/// their keys are data, not schema.
 pub fn normalize_keys(value: &mut Value) {
+    normalize_keys_inner(value, false);
+}
+
+fn normalize_keys_inner(value: &mut Value, preserve: bool) {
     match value {
         Value::Object(map) => {
+            if preserve {
+                return;
+            }
             let keys: Vec<String> = map.keys().cloned().collect();
             for k in keys {
                 let snake = k.replace('-', "_");
@@ -341,13 +414,13 @@ pub fn normalize_keys(value: &mut Value) {
                     }
                 }
             }
-            for v in map.values_mut() {
-                normalize_keys(v);
+            for (key, v) in map.iter_mut() {
+                normalize_keys_inner(v, PRESERVE_MAP_KEYS.contains(&key.as_str()));
             }
         }
         Value::Array(arr) => {
             for v in arr {
-                normalize_keys(v);
+                normalize_keys_inner(v, preserve);
             }
         }
         _ => {}
@@ -397,6 +470,56 @@ mod tests {
         let m = parser.decode("kind=openai_http,,target=http://x").unwrap();
         assert_eq!(m["kind"], "openai_http");
         assert_eq!(m["target"], "http://x");
+    }
+
+    /// User-defined map keys keep their spelling; config fields do not.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn normalize_keys_preserves_user_maps() {
+        let mut v = serde_json::json!({
+            "request-format": "/v1/chat/completions",
+            "extras": {"headers": {"x-api-key": "secret"}, "custom-key": 1},
+            "load_kwargs": {"some-key": true},
+            "column_mappings": {"input-length": "tokens"},
+            "labels": {"team-name": "perf"},
+            "nested": {"request-format": "/v1/responses"}
+        });
+        normalize_keys(&mut v);
+        assert_eq!(v["request_format"], "/v1/chat/completions");
+        assert_eq!(v["nested"]["request_format"], "/v1/responses");
+        assert_eq!(v["extras"]["headers"]["x-api-key"], "secret");
+        assert_eq!(v["extras"]["custom-key"], 1);
+        assert_eq!(v["load_kwargs"]["some-key"], true);
+        assert_eq!(v["column_mappings"]["input-length"], "tokens");
+        assert_eq!(v["labels"]["team-name"], "perf");
+    }
+
+    /// YAML 1.1 booleans match PyYAML, while quoted strings stay strings.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn parses_yaml11_booleans() {
+        let m = loads("verify=no,stream=on,word=maybe").unwrap();
+        assert_eq!(m["verify"], Value::Bool(false));
+        assert_eq!(m["stream"], Value::Bool(true));
+        assert_eq!(m["word"], Value::String("maybe".into()));
+        assert_eq!(parse_scalar("\"yes\""), Value::String("yes".into()));
+    }
+
+    /// A nested path may not silently replace an existing scalar.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn nested_path_rejects_scalar_replacement() {
+        let err = loads("a=1,a.b=2").unwrap_err();
+        assert!(err.to_string().contains("overwrite"));
+        let parser = ArgStringParser {
+            allow_overwrite: true,
+            ..Default::default()
+        };
+        let m = parser.decode("a=1,a.b=2").unwrap();
+        assert_eq!(m["a"]["b"], 2);
     }
 
     /// Overwrite is rejected unless the parser allows it.
