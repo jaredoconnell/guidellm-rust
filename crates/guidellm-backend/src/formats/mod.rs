@@ -40,6 +40,9 @@ pub(crate) struct Decoded {
 #[derive(Debug, Clone)]
 pub(crate) struct SseStep {
     pub done: bool,
+    /// Terminal failure carried by the event (e.g. `response.failed`), or a
+    /// contract violation such as malformed JSON.
+    pub error: Option<String>,
     pub text_delta: Option<String>,
     pub reasoning_delta: Option<String>,
     pub tool_start: Option<ToolStart>,

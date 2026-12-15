@@ -32,6 +32,36 @@ fn leak(raw: String) -> &'static str {
     Box::leak(raw.into_boxed_str())
 }
 
+/// Serve a chunked SSE response, flushing each body chunk separately so tests
+/// can force TCP/tokenizer splits inside multi-byte characters.
+async fn serve_chunks(chunks: Vec<Vec<u8>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let _ = socket.read(&mut buf).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        for chunk in chunks {
+            socket
+                .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                .await
+                .unwrap();
+            socket.write_all(&chunk).await.unwrap();
+            socket.write_all(b"\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        socket.write_all(b"0\r\n\r\n").await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
 fn http_sse(payload: &str) -> &'static str {
     leak(format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{payload}",
@@ -89,6 +119,57 @@ async fn sse_done_is_completed() {
     assert_eq!(outcome.info.status, RequestStatus::Completed);
     assert_eq!(outcome.response.output_metrics.text_tokens, Some(1));
     assert_eq!(outcome.response.text.as_deref(), Some("Hi"));
+}
+
+/// A multi-byte character split across network chunks is preserved.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn split_multibyte_utf8_is_preserved() {
+    let line = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Héllo\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n";
+    let done = "data: [DONE]\n\n";
+    let mut bytes = line.as_bytes().to_vec();
+    bytes.extend_from_slice(done.as_bytes());
+    // Split between the two bytes of `é` (0xC3 0xA9).
+    let split = line.find('é').unwrap() + 1;
+    let target = serve_chunks(vec![bytes[..split].to_vec(), bytes[split..].to_vec()]).await;
+
+    let mut backend = backend(target);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Completed);
+    assert_eq!(outcome.response.text.as_deref(), Some("Héllo"));
+}
+
+/// A stream that stops without `[DONE]` or `finish_reason` is errored.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn stream_without_terminal_event_is_errored() {
+    let payload = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n";
+    let target = serve(http_sse(payload)).await;
+    let mut backend = backend(target);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Errored);
+    assert!(outcome
+        .info
+        .error
+        .unwrap_or_default()
+        .contains("terminal event"));
+}
+
+/// `finish_reason` alone is accepted as a terminal event.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn finish_reason_is_a_terminal_event() {
+    let payload = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let target = serve(http_sse(payload)).await;
+    let mut backend = backend(target);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Completed);
 }
 
 /// HTTP 500 becomes an errored backend result and keeps the response body.

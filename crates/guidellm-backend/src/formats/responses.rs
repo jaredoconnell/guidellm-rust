@@ -346,10 +346,22 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
             tool_arguments: None,
             usage: None,
             response_id: None,
+            error: None,
         });
     }
     let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-        return None;
+        // A `data:` line that is not JSON is a protocol violation, not an
+        // ignorable event; surface it so the request cannot silently succeed.
+        return Some(SseStep {
+            done: true,
+            error: Some("malformed JSON in Responses SSE data".into()),
+            text_delta: None,
+            reasoning_delta: None,
+            tool_start: None,
+            tool_arguments: None,
+            usage: None,
+            response_id: None,
+        });
     };
     let event_type = chunk.get("type").and_then(Value::as_str).unwrap_or("");
     if matches!(
@@ -368,6 +380,7 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
             tool_arguments: None,
             usage: None,
             response_id: None,
+            error: None,
         });
     }
     if event_type == "response.output_text.delta" {
@@ -383,6 +396,7 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
             tool_arguments: None,
             usage: None,
             response_id: None,
+            error: None,
         });
     }
     if event_type == "response.output_item.added"
@@ -417,6 +431,7 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
             tool_arguments: None,
             usage: None,
             response_id: None,
+            error: None,
         });
     }
     if event_type == "response.function_call_arguments.delta"
@@ -454,6 +469,7 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
             }),
             usage: None,
             response_id: None,
+            error: None,
         });
     }
     if matches!(
@@ -461,8 +477,24 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
         "response.completed" | "response.failed" | "response.incomplete"
     ) {
         let resp = chunk.get("response").cloned().unwrap_or(Value::Null);
+        let error = match event_type {
+            "response.failed" => Some(
+                resp.pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("response failed")
+                    .to_string(),
+            ),
+            "response.incomplete" => Some(
+                resp.pointer("/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                    .map(|reason| format!("response incomplete: {reason}"))
+                    .unwrap_or_else(|| "response incomplete".to_string()),
+            ),
+            _ => None,
+        };
         return Some(SseStep {
             done: true,
+            error,
             text_delta: None,
             reasoning_delta: None,
             tool_start: None,
@@ -474,6 +506,7 @@ pub(crate) fn sse_line(line: &str) -> Option<SseStep> {
     if let Some(id) = chunk.pointer("/response/id").and_then(Value::as_str) {
         return Some(SseStep {
             done: false,
+            error: None,
             text_delta: None,
             reasoning_delta: None,
             tool_start: None,
@@ -695,5 +728,36 @@ mod tests {
         assert!(done.done);
         assert_eq!(done.response_id.as_deref(), Some("resp_2"));
         assert_eq!(done.usage.unwrap()["input_tokens"], 2);
+    }
+
+    /// Failed and incomplete responses carry a terminal error; malformed JSON
+    /// is a protocol error rather than an ignored line.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn sse_terminal_failures_and_malformed_json() {
+        let failed =
+            sse_line(r#"data: {"type":"response.failed","response":{"error":{"message":"boom"}}}"#)
+                .unwrap();
+        assert!(failed.done);
+        assert_eq!(failed.error.as_deref(), Some("boom"));
+
+        let incomplete = sse_line(
+            r#"data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+        )
+        .unwrap();
+        assert!(incomplete.done);
+        assert_eq!(
+            incomplete.error.as_deref(),
+            Some("response incomplete: max_output_tokens")
+        );
+
+        let malformed = sse_line("data: not-json").unwrap();
+        assert!(malformed.done);
+        assert!(malformed
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("malformed JSON"));
     }
 }

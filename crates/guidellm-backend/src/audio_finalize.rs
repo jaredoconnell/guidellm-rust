@@ -42,9 +42,14 @@ pub fn finalize_audio(
         CaptureMode::Body { data, headers } => {
             finalize_body(&capture, data.clone(), headers, timings, measured_seconds)
         }
-        CaptureMode::Raw { chunks, headers } => {
-            finalize_raw(&capture, chunks, headers, timings, measured_seconds)
-        }
+        CaptureMode::Raw { chunks, headers } => finalize_raw(
+            &capture,
+            chunks,
+            headers,
+            timings,
+            expected_complete,
+            measured_seconds,
+        ),
         CaptureMode::Sse { events } => finalize_sse(
             &capture,
             events,
@@ -109,10 +114,11 @@ fn finalize_raw(
     chunks: &[CapturedChunk],
     headers: &BTreeMap<String, String>,
     timings: &RequestTimings,
+    expected_complete: bool,
     measured_seconds: Option<f64>,
 ) -> Result<FinalizedAudio, AudioError> {
     if chunks.is_empty() {
-        if capture.audio_requested {
+        if capture.audio_requested && expected_complete {
             return Err(AudioError::Unusable(
                 "backend resolved with empty audio payload".into(),
             ));
@@ -125,13 +131,15 @@ fn finalize_raw(
         .flat_map(|chunk| chunk.data.iter().copied())
         .collect();
     let (rate, channels) = layout_hints(headers, capture);
+    // A cancelled raw stream is intentionally partial: report what arrived
+    // rather than rejecting it as a truncated payload.
     let metrics = packet_metrics(
         &data,
         &format,
         rate,
         channels,
         None,
-        true,
+        expected_complete,
         true,
         measured_seconds,
     )?;
@@ -222,6 +230,11 @@ fn finalize_sse(
     )
 }
 
+/// Assemble `/v1/audio/speech` SSE deltas into one payload.
+///
+/// Delta events concatenate in arrival order; `SpeechDone` supplies usage and
+/// duration. A missing done marker is an error only when `expected_complete`;
+/// a cancelled request reports the bytes received so far.
 fn finalize_speech_sse(
     capture: &AudioCapture,
     events: &[CapturedEvent],
@@ -346,6 +359,12 @@ fn finalize_speech_sse(
     })
 }
 
+/// Assemble chat-completions audio deltas and derive audio metrics.
+///
+/// Audio arrives either as a base64 chunk, a transcript-only event, or a
+/// metadata-bearing object. Events are ordered and cross-checked against the
+/// protocol (choice index, done marker), then decoded into one payload; the
+/// transcript is attached when the server provided one.
 fn finalize_chat_sse(
     capture: &AudioCapture,
     events: &[CapturedEvent],

@@ -594,7 +594,7 @@ pub(crate) fn text_content_parts(text: &str, extras: Option<&Map<String, Value>>
 /// Serialize the outbound request shape for `GenerativeRequestStats.request_args`
 /// (Python-compatible wire record of what was sent, for report round-tripping).
 fn encode_request_args(prepared: &PreparedRequest) -> String {
-    serde_json::to_string(&json!({
+    match serde_json::to_string(&json!({
         "method": prepared.method,
         "stream": prepared.stream,
         "headers": prepared.headers,
@@ -602,8 +602,13 @@ fn encode_request_args(prepared: &PreparedRequest) -> String {
         "body": prepared.body,
         "files": prepared.files,
         "content": prepared.content,
-    }))
-    .unwrap_or_else(|_| "{}".into())
+    })) {
+        Ok(encoded) => encoded,
+        Err(err) => {
+            warn!(error = %err, "failed to serialize request args");
+            "{}".into()
+        }
+    }
 }
 
 /// Stringify a JSON value for a header/query/form field.
@@ -661,7 +666,7 @@ pub(crate) fn apply_extras_body(
 }
 
 /// Build a multipart form from the JSON body plus `files` entries.
-fn build_multipart(
+async fn build_multipart(
     body: &Value,
     files: &Map<String, Value>,
 ) -> Result<reqwest::multipart::Form, BackendError> {
@@ -690,7 +695,8 @@ fn build_multipart(
             }
             Value::Object(spec) => {
                 if let Some(path) = spec.get("path").and_then(Value::as_str) {
-                    let bytes = std::fs::read(path)
+                    let bytes = tokio::fs::read(path)
+                        .await
                         .map_err(|e| BackendError::Other(format!("read file '{path}': {e}")))?;
                     let file_name = spec
                         .get("file_name")
@@ -1002,8 +1008,11 @@ struct StreamState {
     /// Arrival timestamp of the chunk currently being processed.
     arrival_s: f64,
     audio_requested: bool,
-    choice_finished: bool,
+    /// A terminal SSE event (`[DONE]`, `finish_reason`, or a Responses
+    /// `response.completed`/`failed`/`incomplete`) has been observed.
     stream_done: bool,
+    /// Failure carried by a terminal event, or a protocol violation.
+    terminal_error: Option<String>,
     request_iterations: u64,
     first_request_iteration: Option<f64>,
     last_request_iteration: Option<f64>,
@@ -1048,8 +1057,8 @@ impl StreamState {
         }
         let data = line.trim_start_matches("data:").trim();
         if data == "[DONE]" {
+            self.stream_done = true;
             if is_chat && (self.audio_requested || !self.audio_events.is_empty()) {
-                self.stream_done = true;
                 self.audio_events.push(CapturedEvent::ChatDone);
             }
             return Ok(true);
@@ -1077,6 +1086,18 @@ impl StreamState {
             }
         }
 
+        // Some servers omit the `[DONE]` sentinel but still send a
+        // `finish_reason`; treat either as a terminal event.
+        if matches!(
+            format,
+            RequestFormat::ChatCompletions | RequestFormat::Completions
+        ) && chunk
+            .pointer("/choices/0/finish_reason")
+            .is_some_and(|value| !value.is_null())
+        {
+            self.stream_done = true;
+        }
+
         let audio_chat = format == RequestFormat::ChatCompletions;
         let choice_index = chunk
             .pointer("/choices/0/index")
@@ -1089,7 +1110,6 @@ impl StreamState {
         if audio_chat {
             if let Some(finish) = chunk.pointer("/choices/0/finish_reason") {
                 if !finish.is_null() && (self.audio_requested || !self.audio_events.is_empty()) {
-                    self.choice_finished = true;
                     self.audio_events.push(CapturedEvent::ChatChoiceFinished);
                 }
             }
@@ -1198,6 +1218,13 @@ impl StreamState {
         let Some(step) = responses_sse_line(line) else {
             return false;
         };
+        if step.done {
+            self.stream_done = true;
+        }
+        if let Some(error) = step.error {
+            self.terminal_error = Some(error);
+            return true;
+        }
         if self.response_id.is_none() {
             self.response_id = step.response_id;
         }
@@ -1642,7 +1669,13 @@ fn decode_completions(data: &Value) -> crate::formats::Decoded {
 
 /// Parse a `tool_calls` JSON array, treating an empty array the same as absent.
 fn parse_tool_calls(value: Option<&Value>) -> Option<Vec<ToolCall>> {
-    let calls = serde_json::from_value::<Vec<ToolCall>>(value?.clone()).ok()?;
+    let calls = match serde_json::from_value::<Vec<ToolCall>>(value?.clone()) {
+        Ok(calls) => calls,
+        Err(err) => {
+            warn!(error = %err, "failed to parse tool_calls");
+            return None;
+        }
+    };
     if calls.is_empty() {
         None
     } else {
@@ -1747,6 +1780,13 @@ fn split_text_tokens(
     Some(aggregate.saturating_sub(modality_sum))
 }
 
+/// Extract input/output usage from the three accepted response shapes.
+///
+/// `Chat` uses `prompt_tokens`/`completion_tokens`, `Responses` uses
+/// `input_tokens`/`output_tokens`, and `Embeddings` has prompt tokens only.
+/// Text-token counts may also arrive under modality details (`text_tokens`), so
+/// those are preferred; aggregate counts then subtract image/video/audio tokens.
+/// Missing fields stay `None` rather than being zero-filled.
 fn extract_metrics(
     usage: Option<&Value>,
     text: &str,
@@ -1912,10 +1952,15 @@ impl Backend for OpenaiHttpBackend {
         OpenaiHttpBackend::discover_model(self).await
     }
 
-    /// Send one request and resolve its response. Cancellation is checked
-    /// before sending and racing the stream read loop (`tokio::select!`), so a
-    /// cancelled streaming request still compiles whatever partial text/usage
-    /// it received before the cancel landed, rather than discarding it.
+    /// Send one request and resolve its response.
+    ///
+    /// Path selection: non-streaming JSON, non-streaming raw audio body, audio
+    /// speech SSE, or text SSE; `format` decides the chunk parser and usage
+    /// style. Cancellation is checked before sending and raced against every
+    /// network read (headers, non-stream body, and stream chunks), so a
+    /// cancelled request still compiles whatever partial text/usage arrived.
+    /// A stream is only `Completed` after a terminal event; `response.failed`
+    /// and `response.incomplete` surface as `Errored`.
     async fn resolve(
         &self,
         request: &GenerationRequest,
@@ -1946,7 +1991,7 @@ impl Backend for OpenaiHttpBackend {
             req = req.query(&query_pairs(params));
         }
         if let Some(files) = prepared.files.as_ref().filter(|files| !files.is_empty()) {
-            req = req.multipart(build_multipart(&prepared.body, files)?);
+            req = req.multipart(build_multipart(&prepared.body, files).await?);
         } else {
             req = req.json(&prepared.body);
         }
@@ -1979,7 +2024,20 @@ impl Backend for OpenaiHttpBackend {
             };
             let status = resp.status();
             if !status.is_success() {
-                let body = read_error_body(&mut resp).await;
+                let body = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        info.status = RequestStatus::Cancelled;
+                        info.timings.request_end = Some(now());
+                        info.timings.resolve_end = Some(now());
+                        return Ok(ResolveOutcome {
+                            response: GenerationResponse::default(),
+                            info,
+                            request_args: request_args.clone(),
+                        });
+                    }
+                    body = read_error_body(&mut resp) => body,
+                };
                 info.timings.request_end = Some(now());
                 info.timings.resolve_end = Some(now());
                 info.status = RequestStatus::Errored;
@@ -1991,7 +2049,25 @@ impl Backend for OpenaiHttpBackend {
                 });
             }
             let headers = lower_headers(resp.headers());
-            let raw = resp.bytes().await.map_err(|e| http_error(&e))?;
+            // Body download is part of the request; honor cancellation while
+            // the bytes are still arriving instead of waiting for the timeout.
+            let raw = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    info.status = RequestStatus::Cancelled;
+                    info.timings.request_end = Some(now());
+                    info.timings.resolve_end = Some(now());
+                    return Ok(ResolveOutcome {
+                        response: GenerationResponse {
+                            request_id: Some(request.request_id.clone()),
+                            ..Default::default()
+                        },
+                        info,
+                        request_args: request_args.clone(),
+                    });
+                }
+                raw = resp.bytes() => raw.map_err(|e| http_error(&e))?,
+            };
             info.timings.request_end = Some(now());
             info.timings.resolve_end = Some(now());
 
@@ -2188,7 +2264,9 @@ impl Backend for OpenaiHttpBackend {
         if format == RequestFormat::AudioSpeech {
             let start = info.timings.request_start.unwrap_or_else(now);
             let mut byte_stream = resp.bytes_stream();
-            let mut buf = String::new();
+            // Keep raw bytes: a multi-byte UTF-8 character can be split across
+            // TCP chunks, and decoding each chunk separately corrupts it.
+            let mut buf: Vec<u8> = Vec::new();
             let mut events = Vec::new();
             let mut usage = None;
             let mut duration = None;
@@ -2211,12 +2289,20 @@ impl Backend for OpenaiHttpBackend {
                                 first_iteration.get_or_insert(iter_time);
                                 last_iteration = Some(iter_time);
                                 iterations += 1;
-                                buf.push_str(&String::from_utf8_lossy(&chunk));
+                                buf.extend_from_slice(&chunk);
                                 let mut consumed = 0;
                                 let mut terminal = false;
-                                while let Some(idx) = buf[consumed..].find('\n') {
+                                while let Some(idx) =
+                                    buf[consumed..].iter().position(|byte| *byte == b'\n')
+                                {
                                     let line_end = consumed + idx;
-                                    let line = &buf[consumed..line_end];
+                                    let Ok(line) = std::str::from_utf8(&buf[consumed..line_end])
+                                    else {
+                                        error =
+                                            Some("invalid UTF-8 in audio SSE stream".into());
+                                        terminal = true;
+                                        break;
+                                    };
                                     consumed = line_end + 1;
                                     match speech_sse_event(line) {
                                         Ok(Some(SpeechEvent::Delta {
@@ -2311,7 +2397,9 @@ impl Backend for OpenaiHttpBackend {
             ..Default::default()
         };
         let mut byte_stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        // Raw bytes preserve multi-byte characters split across chunks; only
+        // complete `\n`-terminated lines are decoded as UTF-8.
+        let mut buffer: Vec<u8> = Vec::new();
         let mut cancelled = false;
 
         loop {
@@ -2331,16 +2419,21 @@ impl Backend for OpenaiHttpBackend {
                             state.arrival_s = (iter_time
                                 - state.request_start.unwrap_or(iter_time))
                             .max(0.0);
-                            buffer.push_str(&String::from_utf8_lossy(&chunk));
+                            buffer.extend_from_slice(&chunk);
                             // Scan with a cursor and drain all fully-consumed
                             // lines once per chunk, instead of once per line.
                             let mut consumed = 0;
-                            while let Some(idx) = buffer[consumed..].find('\n') {
+                            while let Some(idx) =
+                                buffer[consumed..].iter().position(|byte| *byte == b'\n')
+                            {
                                 let line_end = consumed + idx;
-                                let completed = match state.add_line(
+                                let completed = match std::str::from_utf8(
                                     &buffer[consumed..line_end],
-                                    format,
                                 ) {
+                                    Ok(line) => state.add_line(line, format),
+                                    Err(_) => Err("stream is not valid UTF-8"),
+                                };
+                                let completed = match completed {
                                     Ok(completed) => completed,
                                     Err(message) => {
                                         info.timings.request_end = Some(now());
@@ -2363,11 +2456,17 @@ impl Backend for OpenaiHttpBackend {
                                 };
                                 consumed = line_end + 1;
                                 if completed {
-                                    // Stream completed normally; `buffer` is
-                                    // dropped on return, so no need to drain it.
+                                    // Stream completed; `buffer` is dropped on
+                                    // return, so no need to drain it.
                                     info.timings.request_end = Some(now());
                                     apply_stream_timings(&mut info, &state);
-                                    info.status = RequestStatus::Completed;
+                                    match state.terminal_error.take() {
+                                        Some(message) => {
+                                            info.status = RequestStatus::Errored;
+                                            info.error = Some(message);
+                                        }
+                                        None => info.status = RequestStatus::Completed,
+                                    }
                                     info.timings.resolve_end = Some(now());
                                     let response = state.into_response(
                                         request,
@@ -2376,12 +2475,14 @@ impl Backend for OpenaiHttpBackend {
                                         &prepared.audio,
                                         prepared.output_policy,
                                     );
-                                    apply_missing_tool_call(
-                                        &mut info,
-                                        request,
-                                        &response,
-                                        &self.args.tool_call_missing_behavior,
-                                    );
+                                    if info.status == RequestStatus::Completed {
+                                        apply_missing_tool_call(
+                                            &mut info,
+                                            request,
+                                            &response,
+                                            &self.args.tool_call_missing_behavior,
+                                        );
+                                    }
                                     return Ok(ResolveOutcome {
                                         response,
                                         info,
@@ -2420,23 +2521,33 @@ impl Backend for OpenaiHttpBackend {
             }
         }
 
-        // Process any remaining buffered lines.
+        // Process any remaining buffered lines. A trailing partial byte
+        // sequence means the stream ended mid-character, which is a contract
+        // violation rather than something to decode lossily.
         let mut contract_error = None;
-        for line in buffer.lines() {
-            match state.add_line(line, format) {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(message) => {
-                    contract_error = Some(message);
-                    break;
+        match std::str::from_utf8(&buffer) {
+            Ok(tail) => {
+                for line in tail.lines() {
+                    match state.add_line(line, format) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(message) => {
+                            contract_error = Some(message);
+                            break;
+                        }
+                    }
                 }
             }
+            Err(_) => contract_error = Some("stream is not valid UTF-8"),
         }
 
         apply_stream_timings(&mut info, &state);
         info.timings.request_end = Some(now());
         info.timings.resolve_end = Some(now());
 
+        // Capture terminal state before `into_response` consumes `state`.
+        let stream_done = state.stream_done;
+        let terminal_error = state.terminal_error.take();
         // Critical: compile partial usage before surfacing cancel.
         let response = state.into_response(
             request,
@@ -2448,12 +2559,19 @@ impl Backend for OpenaiHttpBackend {
         if let Some(message) = contract_error {
             info.status = RequestStatus::Errored;
             info.error = Some(message.to_string());
+        } else if let Some(message) = terminal_error {
+            info.status = RequestStatus::Errored;
+            info.error = Some(message);
         } else if cancelled || cancel.is_cancelled() {
             debug!(
                 tokens = ?response.output_metrics.text_tokens,
                 "compiled partial streaming response on cancel"
             );
             info.status = RequestStatus::Cancelled;
+        } else if !stream_done {
+            // A stream that merely stops is not a successful completion.
+            info.status = RequestStatus::Errored;
+            info.error = Some("stream ended without a terminal event".into());
         } else {
             info.status = RequestStatus::Completed;
             apply_missing_tool_call(
