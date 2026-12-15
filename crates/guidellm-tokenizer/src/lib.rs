@@ -134,11 +134,7 @@ impl HfTokenizer {
     }
 
     pub fn encode_ids(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
-        let encoding = self
-            .inner
-            .encode(text, false)
-            .map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
-        Ok(encoding.get_ids().to_vec())
+        encode_ids_inner(&self.inner, text)
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
@@ -169,9 +165,14 @@ impl HfTokenizer {
     /// Build text that encodes to exactly `target_tokens` tokens.
     ///
     /// `unique` is prepended (matching Python `_create_prompt`), and `fill` is
-    /// appended/grown until the encoded length is sufficient, then truncated.
+    /// appended until the encoded length is sufficient, then truncated.
     /// Callers must supply different `fill` (or grow it) across turns — a shared
     /// constant pad makes multiturn prompts look identical after truncation.
+    ///
+    /// The appended block doubles each iteration so the string is rebuilt
+    /// O(log target) times instead of O(target) times. The character guard
+    /// (`target * 64 + 2048`) stops the loop when the tokenizer refuses to grow
+    /// proportionally (e.g. whitespace-only fill), avoiding an unbounded loop.
     pub fn make_text_with_token_count(
         &self,
         target_tokens: usize,
@@ -181,50 +182,34 @@ impl HfTokenizer {
         if target_tokens == 0 {
             return Ok(String::new());
         }
+        let guard = target_tokens.saturating_mul(64).saturating_add(2048);
         let mut text = format!("{unique}{fill}");
-        let mut attempts = 0usize;
+        // `block` is the chunk appended next; it doubles every iteration so the
+        // total text grows geometrically (fill, 2 fills, 4 fills, ...).
+        let mut block = fill.to_string();
         while self.encode_len(&text)? < target_tokens {
-            attempts += 1;
-            // Grow fill by repetition with a spacer so length increases.
-            text = format!("{unique}{fill}");
-            for _ in 0..attempts {
-                text.push(' ');
-                text.push_str(fill);
-            }
-            if text.len() > target_tokens * 64 + 2048 {
+            if text.len() > guard {
                 break;
             }
+            text.push(' ');
+            text.push_str(&block);
+            block = format!("{block} {block}");
         }
         self.trim_to_token_count(&text, target_tokens)
     }
 
     /// Build exactly `target_tokens` ids with one prefix encode and pad repeats.
+    ///
+    /// This is much cheaper than building text and re-encoding it: the unique
+    /// prefix is encoded once, then padded with the fill's first token id. If the
+    /// prefix already exceeds the target it is truncated.
     pub fn make_ids_with_token_count(
         &self,
         target_tokens: usize,
         unique: &str,
         fill: &str,
     ) -> Result<Vec<u32>, TokenizerError> {
-        if target_tokens == 0 {
-            return Ok(Vec::new());
-        }
-        let mut ids = if unique.is_empty() {
-            Vec::new()
-        } else {
-            self.encode_ids(unique)?
-        };
-        let pad_id = self
-            .encode_ids(fill)
-            .ok()
-            .and_then(|tokens| tokens.first().copied())
-            .or_else(|| ids.last().copied())
-            .unwrap_or(0);
-        if ids.len() > target_tokens {
-            ids.truncate(target_tokens);
-            return Ok(ids);
-        }
-        ids.resize(target_tokens, pad_id);
-        Ok(ids)
+        make_ids_with_token_count_inner(&self.inner, target_tokens, unique, fill)
     }
 }
 
@@ -278,6 +263,10 @@ impl Tokenizer for HfTokenizer {
 
 /// Probe whether concatenating per-span decodes matches one-shot decode for
 /// synthetic hash-id blocks (`make_ids_with_token_count` pad pattern).
+///
+/// Some tokenizers add boundary markers or merge tokens across spans. When the
+/// joined decodes differ, hash prompts must be assembled as ids and decoded in
+/// one call instead of concatenating per-block text.
 fn detect_piecewise_decode(inner: &HfModel) -> Result<bool, TokenizerError> {
     let a = make_ids_with_token_count_inner(inner, 4, "probe-piece-a", " tok")?;
     let b = make_ids_with_token_count_inner(inner, 4, "probe-piece-b", " tok")?;
@@ -293,6 +282,13 @@ fn decode_inner(inner: &HfModel, ids: &[u32]) -> Result<String, TokenizerError> 
         .map_err(|e| TokenizerError::Tokenizer(e.to_string()))
 }
 
+fn encode_ids_inner(inner: &HfModel, text: &str) -> Result<Vec<u32>, TokenizerError> {
+    let encoding = inner
+        .encode(text, false)
+        .map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
+    Ok(encoding.get_ids().to_vec())
+}
+
 fn make_ids_with_token_count_inner(
     inner: &HfModel,
     target_tokens: usize,
@@ -305,15 +301,12 @@ fn make_ids_with_token_count_inner(
     let mut ids = if unique.is_empty() {
         Vec::new()
     } else {
-        let encoding = inner
-            .encode(unique, false)
-            .map_err(|e| TokenizerError::Tokenizer(e.to_string()))?;
-        encoding.get_ids().to_vec()
+        encode_ids_inner(inner, unique)?
     };
-    let pad_id = inner
-        .encode(fill, false)
-        .ok()
-        .and_then(|encoding| encoding.get_ids().first().copied())
+    // A failed fill encode is a real error, not a reason to pad with id 0.
+    let pad_id = encode_ids_inner(inner, fill)?
+        .first()
+        .copied()
         .or_else(|| ids.last().copied())
         .unwrap_or(0);
     if ids.len() > target_tokens {

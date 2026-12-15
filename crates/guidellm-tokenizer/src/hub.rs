@@ -12,6 +12,9 @@ const DOWNLOAD_PROGRESS_BYTE_INTERVAL: usize = 1024 * 1024;
 const DOWNLOAD_PROGRESS_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Whether to emit a throttled progress log during an in-flight download.
+///
+/// Logs when either the time interval or the byte interval has elapsed since
+/// the last sample, so slow and fast downloads both stay readable.
 pub fn should_log_download_progress(
     downloaded: usize,
     total: usize,
@@ -140,6 +143,8 @@ impl Progress for TracingDownloadProgress {
 }
 
 fn log_download_event(inner: &ProgressInner, filename: &str, downloaded: usize, message: &str) {
+    // ETA extrapolates the average rate since `init`; it is omitted once the
+    // file is complete or before any bytes have moved.
     let elapsed_s = inner.started.elapsed().as_secs_f64().max(1e-9);
     let bytes_per_sec = downloaded as f64 / elapsed_s;
     let percent = if inner.total > 0 {
