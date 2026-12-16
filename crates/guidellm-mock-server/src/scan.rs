@@ -470,6 +470,11 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Walk one JSON string literal without allocating a `serde_json::Value`.
+    ///
+    /// Escapes and UTF-8 are decoded one character at a time so token
+    /// counting (prompt text), literal capture (`type`/`name`/`format`), and
+    /// base64 accounting for audio all happen in the same pass.
     fn parse_string(&mut self, key: Key) -> Result<(), ScanError> {
         self.i += 1;
         let count_prompt = matches!(
@@ -569,14 +574,35 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn decode_unicode(&mut self) -> Result<char, ScanError> {
+    fn read_hex4(&mut self) -> Result<u32, ScanError> {
         if self.i + 4 > self.s.len() {
             return Err(ScanError);
         }
         let hex = std::str::from_utf8(&self.s[self.i..self.i + 4]).map_err(|_| ScanError)?;
         self.i += 4;
-        let code = u32::from_str_radix(hex, 16).map_err(|_| ScanError)?;
-        char::from_u32(code).ok_or(ScanError)
+        u32::from_str_radix(hex, 16).map_err(|_| ScanError)
+    }
+
+    fn decode_unicode(&mut self) -> Result<char, ScanError> {
+        let first = self.read_hex4()?;
+        if (0xD800..=0xDBFF).contains(&first) {
+            // A high surrogate must be immediately followed by a `\u` low
+            // surrogate; combine the pair into one supplementary code point.
+            if self.s.get(self.i) != Some(&b'\\') || self.s.get(self.i + 1) != Some(&b'u') {
+                return Err(ScanError);
+            }
+            self.i += 2;
+            let second = self.read_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&second) {
+                return Err(ScanError);
+            }
+            let code = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+            char::from_u32(code).ok_or(ScanError)
+        } else if (0xDC00..=0xDFFF).contains(&first) {
+            Err(ScanError)
+        } else {
+            char::from_u32(first).ok_or(ScanError)
+        }
     }
 
     fn decode_utf8(&mut self) -> Result<char, ScanError> {
@@ -683,6 +709,20 @@ mod tests {
         assert_eq!(scan.max_tokens, Some(4));
         assert_eq!(scan.chat_cap(), Some(2));
         assert!(scan.include_usage);
+    }
+
+    /// Escaped surrogate pairs decode to one supplementary code point.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn decodes_escaped_surrogate_pairs() {
+        // Build the escape without putting a `\u` sequence in this source file.
+        let slash = char::from(0x5c);
+        let body = format!("{{\"prompt\":\"{slash}ud83d{slash}ude00\"}}");
+        let parsed = scan(body.as_bytes(), true).unwrap();
+        assert_eq!(parsed.prompt_text.as_deref(), Some("😀"));
+        let lone = format!("{{\"prompt\":\"{slash}ud83d\"}}");
+        assert!(scan(lone.as_bytes(), true).is_err());
     }
 
     /// Charges one image and leaves the prompt string unallocated.

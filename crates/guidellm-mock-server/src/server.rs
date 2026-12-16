@@ -32,6 +32,19 @@ use crate::MockError;
 
 type RespBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
+/// Client-controlled speech parameters are clamped so one request cannot
+/// request a multi-gigabyte buffer.
+const MIN_SAMPLE_RATE: u32 = 8_000;
+const MAX_SAMPLE_RATE: u32 = 192_000;
+/// Upper bound on simulated output tokens; protects zero-delay buffers and
+/// paced streams from a huge or saturated `max_tokens` value.
+pub(crate) const MAX_SIMULATED_TOKENS: u64 = 10_000;
+
+/// Clamp a requested output-token count to the mock server's hard ceiling.
+fn simulated_tokens(tokens: u64) -> u64 {
+    tokens.min(MAX_SIMULATED_TOKENS)
+}
+
 /// Shared, immutable-after-startup server state cloned (via `Arc`) into every
 /// connection task.
 struct State {
@@ -225,11 +238,18 @@ impl State {
             return empty(StatusCode::NO_CONTENT);
         }
 
+        // Embeddings and pooling are benchmark workloads too, so they share
+        // the fail-after and concurrency gates with generation endpoints.
         let generation = matches!(
             (method.as_str(), path.as_str()),
             (
                 "POST",
-                "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/audio/speech"
+                "/v1/chat/completions"
+                    | "/v1/completions"
+                    | "/v1/responses"
+                    | "/v1/audio/speech"
+                    | "/v1/embeddings"
+                    | "/pooling"
             )
         );
         if generation && self.over_fail_limit() {
@@ -363,6 +383,7 @@ impl State {
             };
             completion_tokens(&self.config, cap)
         };
+        let tokens = simulated_tokens(tokens);
         if scan.modalities_audio && !scan.tool_choice_required {
             return self
                 .finish_audio_chat(scan.stream, !scan.modalities_text, &scan)
@@ -431,6 +452,11 @@ impl State {
     }
 
     /// `/v1/audio/speech`: raw WAV/PCM, raw streaming, or SSE.
+    ///
+    /// Four response shapes share one request parse: non-streaming body,
+    /// `stream_format=audio` single body, SSE `speech.audio.delta` events, and
+    /// the streamed variant. Sample rate is clamped and encoding failures are
+    /// returned as 500s rather than silently emitting empty audio.
     async fn audio_speech(&self, request: Request<Incoming>) -> Response<RespBody> {
         let body = match self.read_body(request).await {
             Ok(body) => body,
@@ -474,6 +500,7 @@ impl State {
                 full(error_body("sample_rate must be a positive integer")),
             );
         }
+        let sample_rate = sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE);
         let stream_format = body
             .get("stream_format")
             .and_then(serde_json::Value::as_str);
@@ -484,7 +511,12 @@ impl State {
         let streaming = matches!(stream_format, Some("audio" | "sse")) || stream;
 
         let pcm = mock_pcm(sample_rate, 0.4);
-        let wav = encode_pcm16_wav(&pcm, sample_rate, 1).unwrap_or_default();
+        let Ok(wav) = encode_pcm16_wav(&pcm, sample_rate, 1) else {
+            return json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                full(error_body("failed to encode mock speech")),
+            );
+        };
         let mime = if response_format == "wav" {
             "audio/wav"
         } else {
@@ -569,7 +601,12 @@ impl State {
     ) -> Response<RespBody> {
         let sample_rate = 32_000u32;
         let pcm = mock_pcm(sample_rate, 0.4);
-        let wav = encode_pcm16_wav(&pcm, sample_rate, 1).unwrap_or_default();
+        let Ok(wav) = encode_pcm16_wav(&pcm, sample_rate, 1) else {
+            return json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                full(error_body("failed to encode mock chat audio")),
+            );
+        };
         let completion_tokens = if audio_only { 0 } else { 2 };
         let prompt_tokens = scan.text_tokens;
         let usage = serde_json::json!({
@@ -626,7 +663,12 @@ impl State {
             chunks.push_str(&format!("data: {text}\n\n"));
         }
         for packet in halves {
-            let packet_wav = encode_pcm16_wav(packet, sample_rate, 1).unwrap_or_default();
+            let Ok(packet_wav) = encode_pcm16_wav(packet, sample_rate, 1) else {
+                return json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    full(error_body("failed to encode mock chat audio")),
+                );
+            };
             let chunk = serde_json::json!({
                 "id": "chatcmpl-mock-audio",
                 "object": "chat.completion.chunk",
@@ -700,6 +742,8 @@ impl State {
         sse(full(Bytes::from(buf)))
     }
 
+    /// Stream one frame per simulated token with TTFT/ITL pacing, followed by
+    /// the finish/usage tail. `tokens` is already clamped by the caller.
     fn paced_stream(
         &self,
         frames: FrameSet,
@@ -861,6 +905,8 @@ async fn sleep_if(delay: Duration) {
 }
 
 fn mock_pcm(sample_rate: u32, seconds: f64) -> Vec<u8> {
+    // Defensive clamp: callers should already bound client-controlled rates.
+    let sample_rate = sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE);
     let frames = (sample_rate as f64 * seconds).round().max(1.0) as usize;
     vec![0u8; frames * 2]
 }
@@ -976,4 +1022,21 @@ fn with_permit(
     }
     .boxed();
     Response::from_parts(parts, guarded)
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    /// Client-supplied sample rates and token counts are bounded.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn mock_output_is_bounded() {
+        let bytes = mock_pcm(u32::MAX, 0.4);
+        assert!(bytes.len() <= MAX_SAMPLE_RATE as usize * 2);
+        assert!(!bytes.is_empty());
+        assert_eq!(simulated_tokens(u64::MAX), MAX_SIMULATED_TOKENS);
+        assert_eq!(simulated_tokens(5), 5);
+    }
 }

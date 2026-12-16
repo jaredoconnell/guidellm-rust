@@ -9,8 +9,15 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 use crate::scan::UsageStats;
+use crate::server::MAX_SIMULATED_TOKENS;
 
 const DONE: &[u8] = b"data: [DONE]\n\n";
+
+/// Buffers larger than this are freed instead of pooled, so one large response
+/// cannot pin memory in the idle pool forever.
+const MAX_POOLED_BUFFER_BYTES: usize = 1 << 20;
+/// Maximum number of idle buffers retained.
+const MAX_POOLED_BUFFERS: usize = 8;
 
 /// Pre-rendered byte fragments shared by every response of a given model, so
 /// per-request bodies are assembled by copying/repeating these rather than
@@ -127,7 +134,13 @@ impl Pool {
 
     fn recycle(&self, mut buf: Vec<u8>) {
         buf.clear();
-        self.inner.lock().push(buf);
+        if buf.capacity() > MAX_POOLED_BUFFER_BYTES {
+            return;
+        }
+        let mut pool = self.inner.lock();
+        if pool.len() < MAX_POOLED_BUFFERS {
+            pool.push(buf);
+        }
     }
 
     /// Freeze a built buffer into [`Bytes`] that recycles itself back to this
@@ -222,7 +235,9 @@ pub(crate) fn zero_delay_stream(
 ) -> Bytes {
     let chunk = frames.chunk(templates);
     let mut buf = pool.take();
-    let tokens_us = tokens.min(usize::MAX as u64) as usize;
+    // Defensive cap: the handler already clamps, but this is the allocation
+    // site that would otherwise panic on a saturated token count.
+    let tokens_us = tokens.min(MAX_SIMULATED_TOKENS).min(usize::MAX as u64) as usize;
     buf.reserve(chunk.len().saturating_mul(tokens_us).saturating_add(1024));
     for _ in 0..tokens_us {
         buf.extend_from_slice(chunk);
@@ -474,6 +489,29 @@ mod tests {
             audio_tokens: None,
             audio_seconds: None,
         }
+    }
+
+    /// Oversized token counts and buffers cannot grow without bound.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn stream_and_pool_are_bounded() {
+        let templates = Templates::build("m");
+        let bytes = zero_delay_stream(
+            &Pool::new(),
+            &templates,
+            FrameSet::Chat,
+            u64::MAX,
+            false,
+            &stats(),
+        );
+        assert!(bytes.len() < 100_000_000);
+
+        let pool = Pool::new();
+        pool.recycle(vec![0u8; MAX_POOLED_BUFFER_BYTES + 1]);
+        assert!(pool.inner.lock().is_empty());
+        pool.recycle(vec![0u8; 16]);
+        assert_eq!(pool.inner.lock().len(), 1);
     }
 
     /// Tool-call JSON stays valid after brace escaping in the format string.
