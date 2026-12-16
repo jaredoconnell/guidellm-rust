@@ -306,6 +306,10 @@ impl MockServerArgs {
 
 /// Spawn `args.workers` child processes (each re-running this binary as a
 /// single-worker `mock-server` with `--reuseport`), and block until all exit.
+///
+/// Workers are re-exec'd before the Tokio runtime starts: forking a live
+/// multi-thread runtime is unsafe, while a fresh process is not. SO_REUSEPORT
+/// lets every child bind the same port.
 fn supervise_workers(args: &MockServerArgs) -> Result<()> {
     let exe = std::env::current_exe().context("locate current executable")?;
     let mut children = Vec::with_capacity(usize::from(args.workers));
@@ -420,8 +424,10 @@ fn main() -> std::process::ExitCode {
     finish(result)
 }
 
-/// Print the error and map value-parse failures to exit code 2 (upstream Click
-/// usage errors); everything else exits 1.
+/// Print the error and map failures to an exit code.
+///
+/// Value-parse failures (YAML/ArgString/scenario parse) map to 2, matching
+/// upstream Click usage errors; I/O, validation, and runtime failures exit 1.
 fn finish(result: Result<()>) -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -444,6 +450,9 @@ fn finish(result: Result<()>) -> std::process::ExitCode {
 
 /// Set up the tracing subscriber for the chosen subcommand (routing logs
 /// above the progress bars for an interactive `run`) and dispatch to it.
+///
+/// The live console is created before the subscriber so every log line can be
+/// printed above the bars; non-interactive commands write logs to stderr.
 async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Run(args) => {
@@ -526,15 +535,18 @@ async fn run(args: RunArgs, mut live: Option<InteractiveConsole>) -> Result<()> 
 }
 
 /// Build a `RunSpec` from shared CLI options, merging `--config` files in order.
+///
+/// `--override` is declared with `num_args = 2`, so values arrive as a flat
+/// `KEY, VALUES` sequence; pair them up for [`RunSpec`].
 fn build_run_spec(common: &CommonRunOptions) -> Result<RunSpec> {
     if !common.overrides.len().is_multiple_of(2) {
         bail!("--override expects KEY VALUES pairs");
     }
-    let mut overrides_iter = common.overrides.iter();
-    let mut overrides = Vec::with_capacity(common.overrides.len() / 2);
-    while let (Some(key), Some(value)) = (overrides_iter.next(), overrides_iter.next()) {
-        overrides.push((key.clone(), value.clone()));
-    }
+    let overrides: Vec<(String, String)> = common
+        .overrides
+        .chunks_exact(2)
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect();
     let config = if common.config.is_empty() {
         None
     } else {
@@ -594,6 +606,9 @@ fn write_config(args: ConfigArgs) -> Result<()> {
 }
 
 /// `guidellm export`: reload a saved report and re-run its output writers.
+///
+/// Defaults match upstream Python: console, JSON, HTML, and CSV. Explicit
+/// `--output` values are kind-checked before the report is loaded.
 async fn export(args: ExportArgs) -> Result<()> {
     let outputs = if args.outputs.is_empty() {
         // Default export to console so Python/Rust reports can be compared visually.
@@ -613,13 +628,64 @@ async fn export(args: ExportArgs) -> Result<()> {
         let (_k, v) = cli_field_list("outputs", &args.outputs)?;
         if let Some(items) = v.as_array() {
             for item in items {
-                if let Err(ScenarioError::KindConfig(msg)) = require_output_kind("--output", item) {
-                    bail!("{msg}");
-                }
+                // Propagate the original error so `finish` can classify it;
+                // matching only `KindConfig` silently dropped the rest.
+                require_output_kind("--output", item)?;
             }
         }
         serde_json::from_value(v).context("parse outputs")?
     };
     export_report(&args.path, &outputs).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parse failures exit 2; runtime failures exit 1.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn finish_maps_exit_codes() {
+        let parse = anyhow::Error::new(ScenarioError::Parse("bad".into()));
+        assert_eq!(finish(Err(parse)), std::process::ExitCode::from(2));
+        let arg = anyhow::Error::new(guidellm_config::ArgStringParseError::InvalidPair(
+            "x".into(),
+        ));
+        assert_eq!(finish(Err(arg)), std::process::ExitCode::from(2));
+        assert_eq!(
+            finish(Err(anyhow::anyhow!("boom"))),
+            std::process::ExitCode::FAILURE
+        );
+        assert_eq!(finish(Ok(())), std::process::ExitCode::SUCCESS);
+    }
+
+    /// Override values are paired by position.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn override_values_are_paired() {
+        let cli = Cli::parse_from([
+            "guidellm",
+            "run",
+            "--override",
+            "profile.streams",
+            "1,5",
+            "--override",
+            "constraints[0].seconds",
+            "60,120",
+        ]);
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run");
+        };
+        let spec = build_run_spec(&args.common).unwrap();
+        assert_eq!(
+            spec.overrides,
+            vec![
+                ("profile.streams".into(), "1,5".into()),
+                ("constraints[0].seconds".into(), "60,120".into()),
+            ]
+        );
+    }
 }
