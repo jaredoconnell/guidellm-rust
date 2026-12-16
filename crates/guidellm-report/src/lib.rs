@@ -3,6 +3,7 @@
 mod console;
 mod html;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use guidellm_config::BenchmarkScenario;
@@ -491,7 +492,9 @@ fn write_outputs_inner(
         && outputs
             .iter()
             .all(|o| matches!(o, guidellm_config::OutputArgs::Console));
-    if !only_console && !wrote_file {
+    // Only fall back to the default JSON when no requested output failed.
+    // After a failure the caller should see the error, not an unexpected file.
+    if !only_console && !wrote_file && errors.is_empty() {
         match report.save_file(GenerativeBenchmarksReport::DEFAULT_FILE, "json") {
             Ok(saved) => {
                 generated.push(GeneratedOutput {
@@ -620,6 +623,11 @@ fn write_serialized(
 }
 
 /// CSV with the same column groups as Python `GenerativeBenchmarkerCSV`.
+/// Write Python `GenerativeBenchmarkerCSV`.
+///
+/// Shape: three header rows (group, field, units) followed by one row per
+/// benchmark. Headers are the union of every run's columns, so conditional
+/// audio/SLO blocks do not shift later values; missing cells are blank.
 fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, ReportError> {
     let file_path = resolve_save_path(path, "csv");
     if let Some(parent) = file_path.parent() {
@@ -630,8 +638,12 @@ fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, Re
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let mut headers: Vec<Vec<String>> = Vec::new();
-    let mut rows: Vec<Vec<String>> = Vec::new();
+    // Collect each benchmark's columns first, then write the union of all
+    // headers. Conditional blocks (audio/SLO) differ per run; freezing headers
+    // from the first benchmark would shift later values into the wrong column.
+    let mut header_keys: Vec<Vec<String>> = Vec::new();
+    let mut seen_headers: HashSet<Vec<String>> = HashSet::new();
+    let mut bench_cols: Vec<Vec<(Vec<String>, String)>> = Vec::new();
     for bench in &benches {
         let mut cols: Vec<(Vec<String>, String)> = Vec::new();
         let add = |cols: &mut Vec<(Vec<String>, String)>,
@@ -908,10 +920,23 @@ fn write_csv_file(report: &serde_json::Value, path: &Path) -> Result<PathBuf, Re
             "",
             csv_warnings(bench.get("warnings")),
         );
-        if headers.is_empty() {
-            headers = cols.iter().map(|(h, _)| h.clone()).collect();
+        for (key, _) in &cols {
+            if seen_headers.insert(key.clone()) {
+                header_keys.push(key.clone());
+            }
         }
-        rows.push(cols.into_iter().map(|(_, v)| v).collect());
+        bench_cols.push(cols);
+    }
+    let headers = header_keys;
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(bench_cols.len());
+    for cols in bench_cols {
+        let values: HashMap<Vec<String>, String> = cols.into_iter().collect();
+        rows.push(
+            headers
+                .iter()
+                .map(|key| values.get(key).cloned().unwrap_or_default())
+                .collect(),
+        );
     }
     let mut text = String::new();
     let width = headers.iter().map(|h| h.len()).max().unwrap_or(0);
@@ -1030,6 +1055,10 @@ fn csv_line(fields: &[&str]) -> String {
 
 /// Load a report for export: prefer Rust typed deserialize, else raw JSON
 /// (Python GuideLLM schema) so console tables still work.
+///
+/// The typed path validates the Rust shape; the raw fallback keeps Python
+/// reports usable even when fields this port does not model are present.
+/// YAML is accepted by extension; anything else is treated as JSON.
 pub fn load_report_for_export(path: impl AsRef<Path>) -> Result<ExportReport, ReportError> {
     let file_path = resolve_path(path.as_ref());
     let text = std::fs::read_to_string(&file_path)?;
@@ -1226,6 +1255,70 @@ mod csv_tests {
             "3.0"
         );
         assert_eq!(cell("SLO Attainment", "ttft_ms", "Attainment"), "0.75");
+    }
+
+    /// Runs with different conditional blocks stay aligned under one header.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn csv_aligns_columns_across_runs() {
+        let report = json!({
+            "benchmarks": [
+                {
+                    "type_": "generative_benchmark",
+                    "config": {
+                        "run_id": "r1",
+                        "run_index": 0,
+                        "id_": "b1",
+                        "strategy": {"type_": "synchronous"}
+                    },
+                    "metrics": {}
+                },
+                {
+                    "type_": "generative_benchmark",
+                    "config": {
+                        "run_id": "r2",
+                        "run_index": 1,
+                        "id_": "b2",
+                        "strategy": {"type_": "synchronous"},
+                        "slo": {"ttft_ms": 200.0}
+                    },
+                    "metrics": {
+                        "slo_attainment": 0.5,
+                        "request_goodput": {"successful": {"mean": 1.0}},
+                        "output_token_goodput": {"successful": {"mean": 2.0}},
+                        "slo_attainment_by_metric": {
+                            "ttft_ms": {
+                                "conforming_requests": 1,
+                                "determined_requests": 2,
+                                "attainment": 0.5
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        let dir = std::env::temp_dir().join("guidellm_report_csv_align_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("align.csv");
+        write_csv_file(&report, Path::new(path.to_str().unwrap())).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines.len() >= 5,
+            "expected three headers and two rows: {text}"
+        );
+
+        let index = (0..lines[0].split(',').count())
+            .find(|index| {
+                lines[0].split(',').nth(*index) == Some("Server Throughput")
+                    && lines[1].split(',').nth(*index) == Some("SLO Attainment")
+                    && lines[2].split(',').nth(*index) == Some("")
+            })
+            .expect("SLO Attainment column");
+
+        assert_eq!(lines[3].split(',').nth(index).unwrap_or(""), "");
+        assert_eq!(lines[4].split(',').nth(index).unwrap_or(""), "0.5");
     }
 
     /// The Warnings column is a JSON list, empty when no warning fired.

@@ -110,6 +110,10 @@ pub fn write_html_file(report: &Value, path: &Path) -> Result<PathBuf, ReportErr
 }
 
 /// Fill the shared template. Placeholders match Python `render_html_report`.
+///
+/// All template substitutions happen before the report JSON is inserted, so a
+/// user-controlled model/label/message containing a placeholder token is not
+/// rewritten inside `window.GUIDELLM_REPORT`.
 pub fn render_html_report(view: &Value) -> String {
     let payload = serde_json::to_string(view)
         .unwrap_or_else(|_| "{}".to_string())
@@ -118,7 +122,6 @@ pub fn render_html_report(view: &Value) -> String {
     let mut html = TEMPLATE
         .replace("__GUIDELLM_REPORT_CSS__", CSS)
         .replace("__GUIDELLM_REPORT_JS__", JS)
-        .replace("__GUIDELLM_REPORT_JSON__", &payload)
         .replace("__GUIDELLM_WARNINGS__", &build_warnings_html(view))
         .replace(
             "__GUIDELLM_STATIC_TABLE__",
@@ -127,7 +130,7 @@ pub fn render_html_report(view: &Value) -> String {
     for (token, value) in static_text_defaults(view) {
         html = html.replace(token, &value);
     }
-    html
+    html.replace("__GUIDELLM_REPORT_JSON__", &payload)
 }
 
 /// Compact chart/table JSON embedded in the report. Field names match Python.
@@ -575,6 +578,11 @@ fn strategy_display(strategy: &Value) -> (String, String, Value, Value) {
 
 /// Expanded per-run detail panels (distributions, modality breakdowns,
 /// per-turn stats) shown when a user drills into a specific run in the report.
+/// Build the `runs[].details` view consumed by the vendored `report.js`.
+///
+/// Groups metrics by modality and appends audio/summary sections. Keep the
+/// shape in sync with the Python HTML assets; the JS reads these field names
+/// directly.
 fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
     let show_ttfot = runs.iter().any(|run| {
         ttfot_differs(
@@ -1314,4 +1322,24 @@ fn run_label(run: &Value) -> Value {
         .or_else(|| run.get("strategy"))
         .cloned()
         .unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Placeholder-like text inside the JSON payload is not rewritten.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn payload_tokens_are_not_rewritten() {
+        let view = serde_json::json!({
+            "runs": [{"label": "__GUIDELLM_STATIC_TABLE__"}]
+        });
+        let html = render_html_report(&view);
+        assert!(
+            html.contains("__GUIDELLM_STATIC_TABLE__"),
+            "placeholder inside the report payload was rewritten"
+        );
+    }
 }
