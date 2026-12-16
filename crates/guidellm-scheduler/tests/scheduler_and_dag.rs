@@ -8,7 +8,8 @@ use async_trait::async_trait;
 use guidellm_backend::{Backend, BackendError, HistoryMessage, ResolveOutcome, ScriptedBackend};
 
 use guidellm_config::{
-    ConstraintArgs, ConstraintValue, ProfileArgs, ScheduleTurn, StoppingScope, UsersProfileArgs,
+    ConstraintArgs, ConstraintValue, OverSaturationMode, ProfileArgs, ScheduleTurn, StoppingScope,
+    UsersProfileArgs,
 };
 use guidellm_scheduler::{
     closed_loop_ramp, ArrivalPlan, DAGExecutionState, GraphStart, RampScope, Scheduler,
@@ -93,6 +94,117 @@ async fn max_requests_exact_count() {
         got += 1;
     }
     assert_eq!(got, 3);
+}
+
+/// A backend that counts dispatched resolves, so tests can assert exact
+/// dispatch counts independently of report bucketing.
+struct DispatchCountingBackend {
+    calls: AtomicUsize,
+    inner: ScriptedBackend,
+}
+
+#[async_trait]
+impl Backend for DispatchCountingBackend {
+    async fn process_startup(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn process_shutdown(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn validate(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn default_model(&self) -> Option<String> {
+        self.inner.default_model()
+    }
+
+    async fn resolve(
+        &self,
+        request: &GenerationRequest,
+        info: RequestInfo,
+        history: &[HistoryMessage],
+        cancel: CancellationToken,
+    ) -> Result<ResolveOutcome, BackendError> {
+        self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+        self.inner.resolve(request, info, history, cancel).await
+    }
+}
+
+/// Concurrent graph admission must dispatch exactly `max_requests` nodes.
+///
+/// Monitor-only saturation constraints precede the request budget so the
+/// constraint-hook window is wide enough for concurrent graph tasks to race on
+/// admission; a real run can place several constraints ahead of `max_requests`
+/// in the same way.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn max_requests_is_strict_with_concurrent_graphs() {
+    const LIMIT: u64 = 2;
+    const STREAMS: u64 = 64;
+    const RUNS: usize = 10;
+    const NOISE_CONSTRAINTS: usize = 32;
+
+    for _ in 0..RUNS {
+        let backend = Arc::new(DispatchCountingBackend {
+            calls: AtomicUsize::new(0),
+            inner: ScriptedBackend::default(),
+        });
+        let mut constraints: Vec<ConstraintArgs> = (0..NOISE_CONSTRAINTS)
+            .map(|_| ConstraintArgs::OverSaturation {
+                mode: OverSaturationMode::Monitor,
+                min_seconds: 30.0,
+                max_window_seconds: 120.0,
+                moe_threshold: 2.0,
+                minimum_ttft: 1.0,
+                maximum_window_ratio: 0.7,
+                minimum_window_size: 50,
+                confidence: 0.95,
+                stopping_scope: StoppingScope::Current,
+            })
+            .collect();
+        constraints.push(ConstraintArgs::MaxRequests {
+            count: Some(ConstraintValue::Scalar(LIMIT)),
+            stopping_scope: StoppingScope::Current,
+        });
+        let strategy = StrategyConfig {
+            kind: "concurrent".into(),
+            streams: STREAMS,
+            strategy_index: 0,
+            warmup: Default::default(),
+            cooldown: Default::default(),
+            session_limit: None,
+            ramp_scope: RampScope::Requests,
+            arrival: ArrivalPlan::ClosedLoop {
+                permits: Some(STREAMS),
+                rampup_duration: 0.0,
+            },
+        };
+        let scheduler_backend: Arc<dyn Backend> = backend.clone();
+        let scheduler = Scheduler::new(
+            scheduler_backend,
+            &constraints,
+            &strategy,
+            CancellationToken::new(),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let reason = scheduler.run(|| Some(one_node()), tx).await;
+
+        assert_eq!(reason, StrategyStopReason::Completed);
+        assert_eq!(
+            backend.calls.load(AtomicOrdering::SeqCst),
+            LIMIT as usize,
+            "dispatched more than the max_requests budget"
+        );
+        let mut got = 0;
+        while rx.try_recv().is_ok() {
+            got += 1;
+        }
+        assert_eq!(got, LIMIT as usize);
+    }
 }
 
 /// stopping_scope=all surfaces ConstraintAll.

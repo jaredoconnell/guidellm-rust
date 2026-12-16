@@ -27,6 +27,11 @@ pub enum SchedulerAction {
 pub struct ConstraintUpdate {
     pub action: SchedulerAction,
     pub stopping_scope: StoppingScope,
+    /// Whether the request may still be dispatched.
+    ///
+    /// Only `on_created` can refuse admission, and only a request-count budget
+    /// does so once it is exhausted. Other hooks always admit.
+    pub admitted: bool,
 }
 
 impl ConstraintUpdate {
@@ -34,6 +39,7 @@ impl ConstraintUpdate {
         Self {
             action: SchedulerAction::Continue,
             stopping_scope: StoppingScope::Current,
+            admitted: true,
         }
     }
 
@@ -41,6 +47,16 @@ impl ConstraintUpdate {
         Self {
             action,
             stopping_scope,
+            admitted: true,
+        }
+    }
+
+    /// Close queuing and drop the request that failed to reserve a budget slot.
+    pub fn reject(stopping_scope: StoppingScope) -> Self {
+        Self {
+            action: SchedulerAction::StopQueuing,
+            stopping_scope,
+            admitted: false,
         }
     }
 }
@@ -97,11 +113,19 @@ impl MaxRequestsConstraint {
 
 impl Constraint for MaxRequestsConstraint {
     fn on_created(&self, _ctx: &ConstraintStartCtx) -> ConstraintUpdate {
-        let n = self.created.fetch_add(1, Ordering::SeqCst) + 1;
-        if n >= self.limit {
-            ConstraintUpdate::stop(SchedulerAction::StopQueuing, self.stopping_scope)
-        } else {
-            ConstraintUpdate::continue_()
+        // Reserve one slot against the shared budget. Only the first `limit`
+        // callers are admitted, even when many graph tasks arrive at once; the
+        // caller that takes the final slot also closes queuing.
+        match self
+            .created
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current < self.limit).then_some(current + 1)
+            }) {
+            Ok(reserved) if reserved + 1 >= self.limit => {
+                ConstraintUpdate::stop(SchedulerAction::StopQueuing, self.stopping_scope)
+            }
+            Ok(_) => ConstraintUpdate::continue_(),
+            Err(_) => ConstraintUpdate::reject(self.stopping_scope),
         }
     }
 
@@ -321,11 +345,13 @@ impl CompositeConstraint {
     fn combine(actions: impl IntoIterator<Item = ConstraintUpdate>) -> ConstraintUpdate {
         let mut stop_all = false;
         let mut stop_queue = false;
+        let mut admitted = true;
         // Track scope per action: a Current-scoped StopAll must not inherit
         // All from a different constraint that only stopped queuing.
         let mut stop_all_scope_all = false;
         let mut stop_queue_scope_all = false;
         for u in actions {
+            admitted &= u.admitted;
             match u.action {
                 SchedulerAction::StopAll => {
                     stop_all = true;
@@ -353,6 +379,7 @@ impl CompositeConstraint {
         ConstraintUpdate {
             action,
             stopping_scope,
+            admitted,
         }
     }
 
@@ -471,7 +498,8 @@ mod tests {
         assert_eq!(u.action, SchedulerAction::StopAll);
     }
 
-    /// Creating the limit stops queuing; processing the limit stops the run.
+    /// Creating the limit reserves the last slot and closes queuing; later
+    /// creates are rejected; processing the limit stops the run.
     ///
     /// ## WRITTEN BY AI ##
     #[test]
@@ -481,8 +509,15 @@ mod tests {
             concurrent_requests: 0,
             elapsed_secs: 0.0,
         };
-        assert_eq!(c.on_created(&ctx).action, SchedulerAction::Continue);
-        assert_eq!(c.on_created(&ctx).action, SchedulerAction::StopQueuing);
+        let first = c.on_created(&ctx);
+        assert_eq!(first.action, SchedulerAction::Continue);
+        assert!(first.admitted);
+        let last = c.on_created(&ctx);
+        assert_eq!(last.action, SchedulerAction::StopQueuing);
+        assert!(last.admitted);
+        let rejected = c.on_created(&ctx);
+        assert_eq!(rejected.action, SchedulerAction::StopQueuing);
+        assert!(!rejected.admitted);
         assert_eq!(
             c.on_processed(&RequestInfo::default()).action,
             SchedulerAction::Continue
@@ -491,6 +526,40 @@ mod tests {
             c.on_processed(&RequestInfo::default()).action,
             SchedulerAction::StopAll
         );
+    }
+
+    /// Concurrent reservations admit exactly the budget and never more.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn max_requests_reservation_is_strict_under_contention() {
+        const LIMIT: u64 = 37;
+        const THREADS: usize = 16;
+        const CALLS: usize = 500;
+        let c = Arc::new(MaxRequestsConstraint::new(LIMIT, StoppingScope::Current));
+        let ctx = ConstraintStartCtx {
+            concurrent_requests: 1,
+            elapsed_secs: 0.0,
+        };
+        let admitted = Arc::new(AtomicU64::new(0));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let c = Arc::clone(&c);
+            let admitted = Arc::clone(&admitted);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..CALLS {
+                    if c.on_created(&ctx).admitted {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("reservation thread panicked");
+        }
+
+        assert_eq!(admitted.load(Ordering::SeqCst), LIMIT);
     }
 
     /// Creating past the limit does not stop; processing it only closes the queue.
@@ -525,27 +594,40 @@ mod tests {
             ConstraintUpdate {
                 action: SchedulerAction::StopQueuing,
                 stopping_scope: StoppingScope::All,
+                admitted: true,
             },
             ConstraintUpdate {
                 action: SchedulerAction::StopAll,
                 stopping_scope: StoppingScope::Current,
+                admitted: true,
             },
         ]);
         assert_eq!(combined.action, SchedulerAction::StopAll);
         assert_eq!(combined.stopping_scope, StoppingScope::Current);
+        assert!(combined.admitted);
 
         let combined = CompositeConstraint::combine([
             ConstraintUpdate {
                 action: SchedulerAction::StopAll,
                 stopping_scope: StoppingScope::All,
+                admitted: true,
             },
             ConstraintUpdate {
                 action: SchedulerAction::StopQueuing,
                 stopping_scope: StoppingScope::Current,
+                admitted: true,
             },
         ]);
         assert_eq!(combined.action, SchedulerAction::StopAll);
         assert_eq!(combined.stopping_scope, StoppingScope::All);
+        assert!(combined.admitted);
+
+        let combined = CompositeConstraint::combine([
+            ConstraintUpdate::continue_(),
+            ConstraintUpdate::reject(StoppingScope::Current),
+        ]);
+        assert_eq!(combined.action, SchedulerAction::StopQueuing);
+        assert!(!combined.admitted);
     }
 
     /// Composite sticky-records stopping_scope=all when any stop fires with All.

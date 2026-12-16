@@ -198,6 +198,28 @@ async fn concurrent_strategies_stop_on_request_count() {
     }
 }
 
+/// A concurrent run with more streams than the request budget still reports
+/// exactly `max_requests` completions.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_high_streams_respects_request_budget() {
+    let base = spawn_server(fast_config(None)).await;
+    let report = run(
+        &base,
+        "kind=concurrent,streams=8",
+        vec!["kind=max_requests,count=2".into()],
+        Vec::new(),
+    )
+    .await;
+
+    assert_eq!(report.benchmarks.len(), 1);
+    let bench = &report.benchmarks[0];
+    assert_eq!(bench.requests.successful.len(), 2);
+    assert!(bench.requests.errored.is_empty());
+    assert!(bench.requests.incomplete.is_empty());
+}
+
 /// HTTP 500s after a fixed number of accepts stop the run at max_errors.
 ///
 /// ## WRITTEN BY AI ##

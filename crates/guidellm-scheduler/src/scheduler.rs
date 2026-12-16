@@ -955,14 +955,17 @@ async fn execute_graph(
             elapsed_secs: strategy_start.elapsed().as_secs_f64(),
         };
 
-        // Each turn/node counts as one request for max_requests.
-        // The request that crosses the limit is still executed; further creates stop.
-        apply_update(
-            constraints.on_created(&ctx),
-            &stop_all,
-            &stop_queuing,
-            &cancel,
-        );
+        // Each turn/node counts as one request for max_requests. The limit-th
+        // reservation executes and closes queuing; reservations that lose the
+        // race are dropped before this node is claimed or dispatched.
+        let created_update = constraints.on_created(&ctx);
+        apply_update(created_update, &stop_all, &stop_queuing, &cancel);
+        if !created_update.admitted {
+            processing_requests.fetch_sub(1, Ordering::SeqCst);
+            // The stop flags were just applied; the loop top drains in-flight
+            // node tasks instead of dispatching this node.
+            continue;
+        }
         if stop_all.load(Ordering::SeqCst) {
             processing_requests.fetch_sub(1, Ordering::SeqCst);
             state.lock().abort();
