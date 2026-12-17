@@ -6,6 +6,7 @@ use tracing::debug;
 use crate::bind::{
     apply_samples, column_names, graphs_from_tables, single_turn_graph, FieldBinding, GraphSequence,
 };
+use crate::blocking::run_blocking;
 use crate::files::load_columnar_rows;
 use crate::tar_samples::read_tar_prompts;
 use crate::DataError;
@@ -44,7 +45,8 @@ pub async fn load_finite_dataset(
             let DataArgs::TarFile(file) = source else {
                 continue;
             };
-            prompts.extend(read_tar_prompts(file)?);
+            let file = file.clone();
+            prompts.extend(run_blocking(move || read_tar_prompts(&file)).await?);
         }
         let mut graphs = Vec::new();
         for prompt in prompts {

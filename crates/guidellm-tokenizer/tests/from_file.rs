@@ -38,3 +38,19 @@ fn piecewise_decode_probe_matches_runtime_flag() {
         piecewise_ok
     );
 }
+
+/// A large target grows through doubling blocks and lands exactly on count.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn large_target_grows_geometrically_and_lands_exactly() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tokenizer.json");
+    let tok = HfTokenizer::from_file(path, "fixture").unwrap();
+    let target = 100_000;
+    let text = Tokenizer::make_text_with_token_count(&tok, target, "", "token").expect("grow text");
+    assert_eq!(
+        Tokenizer::encode_len(&tok, &text).unwrap(),
+        target,
+        "make_text_with_token_count must return exactly the requested token count"
+    );
+}

@@ -1,6 +1,8 @@
 //! Synthetic text, trace replay, and columnar dataset loading.
 
+mod arrow_rows;
 mod bind;
+mod blocking;
 mod dataset;
 mod db;
 mod feed;

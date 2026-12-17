@@ -430,10 +430,7 @@ impl OpenaiHttpBackend {
             } else {
                 audio.format.as_str()
             };
-            let payload = audio
-                .payload_base64
-                .clone()
-                .unwrap_or_else(|| STANDARD.encode(&audio.data));
+            let payload = STANDARD.encode(&audio.data);
             references.push(format!("data:audio/{format};base64,{payload}"));
         }
         if let Some(reference) = references.first() {
@@ -811,10 +808,7 @@ fn chat_user_content(
         }
     }
     for item in audio {
-        let payload = item
-            .payload_base64
-            .clone()
-            .unwrap_or_else(|| STANDARD.encode(&item.data));
+        let payload = STANDARD.encode(&item.data);
         let format = if item.format.is_empty() {
             "wav"
         } else {

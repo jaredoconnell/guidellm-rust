@@ -416,16 +416,9 @@ fn parse_audio_string(text: &str) -> Result<Option<AudioInput>, DataError> {
     if text.is_empty() {
         return Ok(None);
     }
-    if let Some((bytes, mime_format, payload)) = decode_data_uri(text) {
+    if let Some((bytes, mime_format)) = decode_data_uri(text) {
         let format = mime_format.unwrap_or_else(|| "wav".into());
-        return Ok(Some(build_audio_input(
-            Bytes::from(bytes),
-            format,
-            Some(payload),
-            None,
-            None,
-            None,
-        )));
+        return Ok(Some(build_audio_input(Bytes::from(bytes), format, None)));
     }
     // A local path is accepted; URLs are not fetched by this port.
     let path = std::path::Path::new(text);
@@ -434,23 +427,12 @@ fn parse_audio_string(text: &str) -> Result<Option<AudioInput>, DataError> {
             DataError::Message(format!("failed to read audio file '{text}': {err}"))
         })?;
         let format = audio_format_from_path(path);
-        let payload = STANDARD.encode(&bytes);
-        return Ok(Some(build_audio_input(
-            Bytes::from(bytes),
-            format,
-            Some(payload),
-            None,
-            None,
-            None,
-        )));
+        return Ok(Some(build_audio_input(Bytes::from(bytes), format, None)));
     }
     if let Some(payload) = decode_base64(text) {
         return Ok(Some(build_audio_input(
-            Bytes::from(payload.clone()),
+            Bytes::from(payload),
             "wav".into(),
-            Some(text.to_string()),
-            None,
-            None,
             None,
         )));
     }
@@ -499,14 +481,10 @@ fn parse_audio_object(map: &Map<String, Value>) -> Result<Option<AudioInput>, Da
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| audio_format_from_path(std::path::Path::new(path)));
-        let payload = STANDARD.encode(&bytes);
         return Ok(Some(build_audio_input(
             Bytes::from(bytes),
             format,
-            Some(payload),
             Some(map),
-            None,
-            None,
         )));
     }
 
@@ -519,7 +497,7 @@ fn parse_audio_object(map: &Map<String, Value>) -> Result<Option<AudioInput>, Da
     };
     match raw {
         Value::String(text) => {
-            if let Some((bytes, mime_format, payload)) = decode_data_uri(text) {
+            if let Some((bytes, mime_format)) = decode_data_uri(text) {
                 let format = map
                     .get("format")
                     .and_then(Value::as_str)
@@ -529,10 +507,7 @@ fn parse_audio_object(map: &Map<String, Value>) -> Result<Option<AudioInput>, Da
                 return Ok(Some(build_audio_input(
                     Bytes::from(bytes),
                     format,
-                    Some(payload),
                     Some(map),
-                    None,
-                    None,
                 )));
             }
             let Some(bytes) = decode_base64(text) else {
@@ -548,10 +523,7 @@ fn parse_audio_object(map: &Map<String, Value>) -> Result<Option<AudioInput>, Da
             Ok(Some(build_audio_input(
                 Bytes::from(bytes),
                 format,
-                Some(text.clone()),
                 Some(map),
-                None,
-                None,
             )))
         }
         Value::Array(items) => {
@@ -569,14 +541,10 @@ fn parse_audio_object(map: &Map<String, Value>) -> Result<Option<AudioInput>, Da
                 .and_then(Value::as_str)
                 .unwrap_or("wav")
                 .to_string();
-            let payload = STANDARD.encode(&bytes);
             Ok(Some(build_audio_input(
                 Bytes::from(bytes),
                 format,
-                Some(payload),
                 Some(map),
-                None,
-                None,
             )))
         }
         Value::Object(_) => parse_audio_object(raw.as_object().unwrap_or(map)),
@@ -586,14 +554,7 @@ fn parse_audio_object(map: &Map<String, Value>) -> Result<Option<AudioInput>, Da
     }
 }
 
-fn build_audio_input(
-    data: Bytes,
-    format: String,
-    payload_base64: Option<String>,
-    map: Option<&Map<String, Value>>,
-    transcript: Option<String>,
-    _unused: Option<()>,
-) -> AudioInput {
+fn build_audio_input(data: Bytes, format: String, map: Option<&Map<String, Value>>) -> AudioInput {
     let map = map.cloned().unwrap_or_default();
     let file_name = map
         .get("file_name")
@@ -612,16 +573,14 @@ fn build_audio_input(
         mimetype: Some(mimetype),
         audio_samples: map.get("audio_samples").and_then(Value::as_u64),
         audio_seconds: map.get("audio_seconds").and_then(Value::as_f64),
-        transcript: transcript.or_else(|| {
-            map.get("transcript")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        }),
-        payload_base64,
+        transcript: map
+            .get("transcript")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     }
 }
 
-fn decode_data_uri(text: &str) -> Option<(Vec<u8>, Option<String>, String)> {
+fn decode_data_uri(text: &str) -> Option<(Vec<u8>, Option<String>)> {
     let rest = text.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(";base64,")?;
     let bytes = decode_base64(payload)?;
@@ -629,7 +588,7 @@ fn decode_data_uri(text: &str) -> Option<(Vec<u8>, Option<String>, String)> {
         .strip_prefix("audio/")
         .or_else(|| meta.split('/').nth(1))
         .map(str::to_string);
-    Some((bytes, format, payload.to_string()))
+    Some((bytes, format))
 }
 
 fn decode_base64(text: &str) -> Option<Vec<u8>> {

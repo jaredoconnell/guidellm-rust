@@ -12,6 +12,7 @@ use guidellm_schemas::ConversationGraph;
 use guidellm_tokenizer::Tokenizer;
 
 use crate::bind::{column_names, single_turn_graph, FieldBinding, TableGraphs};
+use crate::blocking::run_blocking;
 use crate::dataset::text_request;
 use crate::feed::{GraphSource, VecSource};
 use crate::files::load_columnar_rows;
@@ -148,7 +149,11 @@ pub async fn open_graph_source(
     }
     if let DataArgs::Weka(cfg) = first {
         if let Some(paths) = weka_jsonl_paths(cfg, status).await? {
-            let start_offsets = weka_start_offsets(&paths, cfg)?;
+            let start_offsets = {
+                let paths = paths.clone();
+                let cfg = cfg.clone();
+                run_blocking(move || weka_start_offsets(&paths, &cfg)).await?
+            };
             let in_progress = Arc::new(AtomicU64::new(0));
             let source = WekaJsonlSource::open(
                 paths,
@@ -182,7 +187,8 @@ pub async fn open_graph_source(
             let DataArgs::TarFile(file) = source else {
                 continue;
             };
-            for prompt in read_tar_prompts(file)? {
+            let file = file.clone();
+            for prompt in run_blocking(move || read_tar_prompts(&file)).await? {
                 graphs.push(single_turn_graph(graphs.len(), text_request(prompt))?);
             }
         }

@@ -2,12 +2,14 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use guidellm_config::{DataArgs, FileDataArgs};
+use guidellm_config::DataArgs;
 use serde_json::{Map, Value};
 
-use crate::trace::load::{load_hf_rows, read_json_rows, read_parquet_rows, rows_from_batch};
+use crate::arrow_rows::rows_from_batch;
+use crate::blocking::run_blocking;
+use crate::trace::load::{load_hf_rows, read_json_rows, read_parquet_rows};
 use crate::DataError;
 
 pub(crate) fn check_split(kwargs: &Map<String, Value>) -> Result<(), DataError> {
@@ -138,37 +140,48 @@ pub(crate) fn read_arrow_rows(path: &Path) -> Result<Vec<Map<String, Value>>, Da
     Ok(rows)
 }
 
-fn read_checked_json(file: &FileDataArgs) -> Result<Vec<Map<String, Value>>, DataError> {
-    let path = Path::new(&file.path);
-    require_file(path, &["json", "jsonl"], "json_file")?;
-    check_split(&file.load_kwargs)?;
-    let mut status = None;
-    read_json_rows(path, &mut status, None)
-}
-
-fn read_checked_parquet(file: &FileDataArgs) -> Result<Vec<Map<String, Value>>, DataError> {
-    let path = Path::new(&file.path);
-    require_file(path, &["parquet"], "parquet_file")?;
-    check_split(&file.load_kwargs)?;
-    read_parquet_rows(path)
-}
-
 pub(crate) async fn load_columnar_rows(
     data: &DataArgs,
 ) -> Result<Vec<Map<String, Value>>, DataError> {
     match data {
         DataArgs::TextFile(file) => {
             check_split(&file.load_kwargs)?;
-            read_text_rows(Path::new(&file.path))
+            let path = PathBuf::from(&file.path);
+            run_blocking(move || read_text_rows(&path)).await
         }
-        DataArgs::CsvFile(file) => read_csv_rows(Path::new(&file.path), &file.load_kwargs),
+        DataArgs::CsvFile(file) => {
+            let path = PathBuf::from(&file.path);
+            let kwargs = file.load_kwargs.clone();
+            run_blocking(move || read_csv_rows(&path, &kwargs)).await
+        }
         DataArgs::ArrowFile(file) => {
             check_split(&file.load_kwargs)?;
-            read_arrow_rows(Path::new(&file.path))
+            let path = PathBuf::from(&file.path);
+            run_blocking(move || read_arrow_rows(&path)).await
         }
-        DataArgs::JsonFile(file) => read_checked_json(file),
-        DataArgs::ParquetFile(file) => read_checked_parquet(file),
-        DataArgs::DbFile(file) => crate::db::read_db_rows(&file.uri, &file.load_kwargs),
+        DataArgs::JsonFile(file) => {
+            check_split(&file.load_kwargs)?;
+            let path = PathBuf::from(&file.path);
+            run_blocking(move || {
+                require_file(&path, &["json", "jsonl"], "json_file")?;
+                read_json_rows(&path, None, &mut |_message: String| {})
+            })
+            .await
+        }
+        DataArgs::ParquetFile(file) => {
+            check_split(&file.load_kwargs)?;
+            let path = PathBuf::from(&file.path);
+            run_blocking(move || {
+                require_file(&path, &["parquet"], "parquet_file")?;
+                read_parquet_rows(&path)
+            })
+            .await
+        }
+        DataArgs::DbFile(file) => {
+            let uri = file.uri.clone();
+            let kwargs = file.load_kwargs.clone();
+            run_blocking(move || crate::db::read_db_rows(&uri, &kwargs)).await
+        }
         DataArgs::HuggingFace {
             source,
             load_kwargs,

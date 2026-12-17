@@ -59,8 +59,8 @@ pub enum SyntheticAudioContent {
 
 /// One encoded audio input attached to a request (synthetic or dataset column).
 ///
-/// `payload_base64` is prefilled during dataset finalization so request
-/// building never encodes on the request path.
+/// `data` is the payload; the wire base64 form is derived by the
+/// backend when it builds a request body.
 #[derive(Debug, Clone, Default)]
 pub struct AudioInput {
     pub data: Bytes,
@@ -72,7 +72,6 @@ pub struct AudioInput {
     pub audio_seconds: Option<f64>,
     pub audio_bytes: Option<u64>,
     pub transcript: Option<String>,
-    pub payload_base64: Option<String>,
 }
 
 impl AudioInput {
@@ -84,16 +83,6 @@ impl AudioInput {
             audio_bytes,
             ..Default::default()
         }
-    }
-
-    pub fn data_uri(&self) -> Option<String> {
-        let payload = self.payload_base64.as_deref()?;
-        let format = if self.format.is_empty() {
-            "wav"
-        } else {
-            self.format.as_str()
-        };
-        Some(format!("data:audio/{format};base64,{payload}"))
     }
 }
 

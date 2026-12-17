@@ -182,19 +182,7 @@ impl HfTokenizer {
         if target_tokens == 0 {
             return Ok(String::new());
         }
-        let guard = target_tokens.saturating_mul(64).saturating_add(2048);
-        let mut text = format!("{unique}{fill}");
-        // `block` is the chunk appended next; it doubles every iteration so the
-        // total text grows geometrically (fill, 2 fills, 4 fills, ...).
-        let mut block = fill.to_string();
-        while self.encode_len(&text)? < target_tokens {
-            if text.len() > guard {
-                break;
-            }
-            text.push(' ');
-            text.push_str(&block);
-            block = format!("{block} {block}");
-        }
+        let text = grow_text_to_target(target_tokens, unique, fill, |text| self.encode_len(text))?;
         self.trim_to_token_count(&text, target_tokens)
     }
 
@@ -261,6 +249,33 @@ impl Tokenizer for HfTokenizer {
     }
 }
 
+/// Grow `unique` + `fill` by appending a block that doubles each iteration
+/// until `encode_len` reports the target, or the character guard trips.
+///
+/// Split out from [`HfTokenizer::make_text_with_token_count`] so the growth
+/// shape can be regression-tested with a counting `encode_len` closure.
+fn grow_text_to_target(
+    target_tokens: usize,
+    unique: &str,
+    fill: &str,
+    mut encode_len: impl FnMut(&str) -> Result<usize, TokenizerError>,
+) -> Result<String, TokenizerError> {
+    let guard = target_tokens.saturating_mul(64).saturating_add(2048);
+    let mut text = format!("{unique}{fill}");
+    // `block` is the chunk appended next; it doubles every iteration so the
+    // total text grows geometrically (fill, 2 fills, 4 fills, ...).
+    let mut block = fill.to_string();
+    while encode_len(&text)? < target_tokens {
+        if text.len() > guard {
+            break;
+        }
+        text.push(' ');
+        text.push_str(&block);
+        block = format!("{block} {block}");
+    }
+    Ok(text)
+}
+
 /// Probe whether concatenating per-span decodes matches one-shot decode for
 /// synthetic hash-id blocks (`make_ids_with_token_count` pad pattern).
 ///
@@ -315,4 +330,49 @@ fn make_ids_with_token_count_inner(
     }
     ids.resize(target_tokens, pad_id);
     Ok(ids)
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::*;
+
+    /// Re-encode count grows logarithmically, not linearly, with the target.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn growth_reencodes_logarithmically() {
+        fn grow(target_tokens: usize) -> (usize, usize) {
+            let mut calls = 0usize;
+            // One character is one token, so the target is a text length.
+            let text = grow_text_to_target(target_tokens, "", "a", |text| {
+                calls += 1;
+                Ok(text.len())
+            })
+            .expect("growth never fails with an infallible length probe");
+            (calls, text.len())
+        }
+
+        let (calls_quarter, len_quarter) = grow(250_000);
+        let (calls_full, len_full) = grow(1_000_000);
+
+        assert!(
+            len_quarter >= 250_000,
+            "the grown text must reach the target, got {len_quarter}"
+        );
+        assert!(
+            len_full >= 1_000_000,
+            "the grown text must reach the target, got {len_full}"
+        );
+        // Doubling lands near log2(target) re-encodes; a one-fill-per-iteration
+        // regression would need ~1M calls.
+        assert!(
+            calls_full <= 32,
+            "1M-token growth used {calls_full} re-encodes; expected logarithmic growth"
+        );
+        assert!(
+            calls_full <= calls_quarter + 3,
+            "4x target added {} re-encodes ({calls_quarter} -> {calls_full})",
+            calls_full.saturating_sub(calls_quarter)
+        );
+    }
 }

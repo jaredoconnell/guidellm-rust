@@ -1,6 +1,5 @@
 //! Deterministic synthetic waveform generation.
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use guidellm_schemas::{AudioFormat, AudioInput, SyntheticAudioContent};
 use rand::rngs::StdRng;
@@ -91,7 +90,6 @@ pub fn synthesize_audio(request: SyntheticAudioRequest) -> Result<AudioInput, Au
     }
 
     let encoded = encode_pcm16(&pcm16, request.sample_rate, request.format)?;
-    let payload_base64 = STANDARD.encode(&encoded);
     let format = request.format.as_str().to_string();
     let file_name = format!(
         "synthetic_audio_{}_{}.{}",
@@ -108,7 +106,6 @@ pub fn synthesize_audio(request: SyntheticAudioRequest) -> Result<AudioInput, Au
         audio_samples: Some(num_samples),
         audio_seconds: Some(audio_seconds),
         transcript: None,
-        payload_base64: Some(payload_base64),
     })
 }
 
@@ -148,7 +145,7 @@ mod tests {
         assert_eq!(first.format, "wav");
         assert_eq!(first.mimetype.as_deref(), Some("audio/wav"));
         assert_eq!(first.file_name.as_deref(), Some("synthetic_audio_81_4.wav"));
-        assert!(first.payload_base64.is_some());
+        assert_eq!(first.audio_bytes, Some(first.data.len() as u64));
     }
 
     /// Non-finite and oversized durations are rejected before allocation.

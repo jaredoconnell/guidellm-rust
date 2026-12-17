@@ -11,6 +11,8 @@ use hf_hub::Cache;
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 
+use crate::arrow_rows::rows_from_batch;
+use crate::blocking::{run_blocking, run_blocking_with_progress};
 use crate::load_progress::{report_load_status, LoadStatus};
 use crate::trace::formats::{self, BuiltGraph};
 use crate::trace::session::{
@@ -412,14 +414,23 @@ async fn load_source(
 ) -> Result<Vec<Map<String, Value>>, DataError> {
     match source {
         DataArgs::JsonFile(file) => {
-            read_json_rows(Path::new(&file.path), status, max_conversations)
+            let path = std::path::PathBuf::from(&file.path);
+            run_blocking_with_progress(
+                move |progress| read_json_rows(&path, max_conversations, progress),
+                |message| report_load_status(status, message),
+            )
+            .await
         }
         DataArgs::ParquetFile(file) => {
-            let mut rows = read_parquet_rows(Path::new(&file.path))?;
-            if let Some(limit) = max_conversations {
-                rows.truncate(limit);
-            }
-            Ok(rows)
+            let path = std::path::PathBuf::from(&file.path);
+            run_blocking(move || {
+                let mut rows = read_parquet_rows(&path)?;
+                if let Some(limit) = max_conversations {
+                    rows.truncate(limit);
+                }
+                Ok(rows)
+            })
+            .await
         }
         DataArgs::HuggingFace {
             source,
@@ -441,8 +452,8 @@ async fn load_source(
 /// means exactly N rows.
 pub(crate) fn read_json_rows(
     path: &Path,
-    status: &mut Option<&mut dyn LoadStatus>,
     max_rows: Option<usize>,
+    progress: &mut dyn FnMut(String),
 ) -> Result<Vec<Map<String, Value>>, DataError> {
     let file = std::fs::File::open(path)
         .map_err(|e| DataError::Message(format!("read {}: {e}", path.display())))?;
@@ -471,13 +482,10 @@ pub(crate) fn read_json_rows(
     }
 
     if trimmed_first.starts_with('[') {
-        report_load_status(
-            status,
-            format!(
-                "Parsing JSON array {}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ),
-        );
+        progress(format!(
+            "Parsing JSON array {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
         let mut content = first_line;
         reader
             .read_to_string(&mut content)
@@ -505,7 +513,7 @@ pub(crate) fn read_json_rows(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
-    report_load_status(status, format!("Parsing {file_label}"));
+    progress(format!("Parsing {file_label}"));
 
     let mut rows = Vec::new();
     if max_rows != Some(0) {
@@ -541,10 +549,7 @@ pub(crate) fn read_json_rows(
                 elapsed_s,
                 "parsing jsonl trace file"
             );
-            report_load_status(
-                status,
-                format!("Parsing {file_label} ({} rows)", rows.len()),
-            );
+            progress(format!("Parsing {file_label} ({} rows)", rows.len()));
             last_progress_log = now;
         }
     }
@@ -678,13 +683,18 @@ pub(crate) async fn load_hf_rows(
         let before = rows.len();
         if file.ends_with(".parquet") {
             report_load_status(status, format!("Parsing parquet {file}"));
-            let mut chunk = read_parquet_rows(&path)?;
+            let mut chunk = run_blocking(move || read_parquet_rows(&path)).await?;
             if let Some(limit) = row_limit {
                 chunk.truncate(limit);
             }
             rows.extend(chunk);
         } else {
-            rows.extend(read_json_rows(&path, status, row_limit)?);
+            let chunk = run_blocking_with_progress(
+                move |progress| read_json_rows(&path, row_limit, progress),
+                |message| report_load_status(status, message),
+            )
+            .await?;
+            rows.extend(chunk);
         }
         let rows_added = rows.len() - before;
         let total_rows = rows.len();
@@ -790,32 +800,6 @@ pub(crate) fn read_parquet_rows(path: &Path) -> Result<Vec<Map<String, Value>>, 
         )?);
     }
     Ok(rows)
-}
-
-pub(crate) fn rows_from_batch(
-    batch: &arrow::record_batch::RecordBatch,
-    label: &str,
-) -> Result<Vec<Map<String, Value>>, DataError> {
-    let mut buf = Vec::new();
-    let mut writer = arrow_json::ArrayWriter::new(&mut buf);
-    writer
-        .write(batch)
-        .map_err(|e| DataError::Message(format!("{label}: {e}")))?;
-    writer
-        .finish()
-        .map_err(|e| DataError::Message(format!("{label}: {e}")))?;
-    let value: Value =
-        serde_json::from_slice(&buf).map_err(|e| DataError::Message(format!("{label}: {e}")))?;
-    let arr = value
-        .as_array()
-        .ok_or_else(|| DataError::Message(format!("{label}: expected a JSON array")))?;
-    arr.iter()
-        .map(|item| {
-            item.as_object()
-                .cloned()
-                .ok_or_else(|| DataError::Message(format!("{label}: rows must be objects")))
-        })
-        .collect()
 }
 
 #[cfg(test)]

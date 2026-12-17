@@ -252,7 +252,7 @@ pub struct GenerationRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pooling: Option<Value>,
     /// Audio inputs for this turn (voice-clone reference audio or chat
-    /// `input_audio` parts). Not serialized; pre-encoded base64 is cached.
+    /// `input_audio` parts). Not serialized; the backend derives wire base64.
     #[serde(skip)]
     pub audio: Vec<crate::AudioInput>,
     /// Reference transcript paired with voice-clone audio.
