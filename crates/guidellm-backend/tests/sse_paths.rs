@@ -402,3 +402,95 @@ async fn cancel_during_error_body_read_is_cancelled() {
         .unwrap();
     assert_eq!(outcome.info.status, RequestStatus::Cancelled);
 }
+
+/// Serve one chunked SSE body chunk, then stall so the test can cancel.
+async fn serve_chunk_then_stall(chunk: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let _ = socket.read(&mut buf).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        socket
+            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+            .await
+            .unwrap();
+        socket.write_all(&chunk).await.unwrap();
+        socket.write_all(b"\r\n").await.unwrap();
+        socket.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    format!("http://{addr}")
+}
+
+/// Cancelling while the backend is mid multi-byte character reports Cancelled,
+/// not a UTF-8 contract error.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn cancel_mid_utf8_character_is_cancelled() {
+    let mut chunk = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"".to_vec();
+    chunk.push(0xc3); // first byte of a two-byte character, no newline yet
+    let target = serve_chunk_then_stall(chunk).await;
+    let mut backend = backend(target);
+    backend.process_startup().await.unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_c = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel_c.cancel();
+    });
+    let outcome = backend
+        .resolve(
+            &GenerationRequest::new("q", 2, Some(1)),
+            RequestInfo::default(),
+            &[],
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.info.status, RequestStatus::Cancelled);
+    assert!(outcome.info.error.is_none(), "{:?}", outcome.info.error);
+}
+
+/// A natural end that truncates a multi-byte character is still errored.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn truncated_utf8_at_eof_is_errored() {
+    let mut chunk = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"".to_vec();
+    chunk.push(0xc3);
+    let target = serve_chunks(vec![chunk]).await;
+    let mut backend = backend(target);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Errored);
+    let error = outcome.info.error.unwrap_or_default();
+    assert!(error.contains("not valid UTF-8"), "{error}");
+}
+
+/// Python-tolerated timeout values do not panic during client construction.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn extreme_timeouts_do_not_panic_on_startup() {
+    let args = OpenaiHttpBackendArgs {
+        target: "http://127.0.0.1:1".into(),
+        model: "test".into(),
+        validate_backend: false,
+        stream: true,
+        http2: false,
+        timeout: Some(-1.0),
+        timeout_connect: Some(1e30),
+        ..Default::default()
+    };
+    let mut backend = OpenaiHttpBackend::new(args);
+    backend.process_startup().await.unwrap();
+    backend.process_shutdown().await.unwrap();
+}

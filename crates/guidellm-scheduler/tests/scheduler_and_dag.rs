@@ -1233,3 +1233,84 @@ async fn node_panic_fails_the_run() {
         other => panic!("expected a node panic, got {other:?}"),
     }
 }
+
+/// A trace timestamp too large for a `Duration` no longer panics the node
+/// task; the duration constraint cancels the far-future wait.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn far_future_trace_timestamp_does_not_panic() {
+    let backend = Arc::new(ScriptedBackend::default());
+    let constraints = vec![ConstraintArgs::MaxDuration {
+        seconds: Some(ConstraintValue::Scalar(0.1)),
+        stopping_scope: StoppingScope::Current,
+    }];
+    let strategy = StrategyConfig {
+        kind: "replay".into(),
+        streams: 1,
+        strategy_index: 0,
+        warmup: Default::default(),
+        cooldown: Default::default(),
+        session_limit: None,
+        ramp_scope: RampScope::Requests,
+        arrival: ArrivalPlan::Scheduled {
+            time_scale: 1.0,
+            schedule_turn: ScheduleTurn::Timestamp,
+        },
+    };
+    let scheduler = Scheduler::new(backend, &constraints, &strategy, CancellationToken::new());
+    let graph = linear_chain(&["far"], &[settings_at(1e30, None)]);
+    let (tx, mut rx) = mpsc::unbounded_channel::<RequestResult>();
+    let mut pending = Some(graph);
+    let started = Instant::now();
+    let result = scheduler.run(move || Ok(pending.take()), tx).await;
+    assert!(result.is_ok(), "unexpected scheduler error: {result:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(rx.try_recv().is_err(), "far-future request must not run");
+}
+
+/// Completed graph tasks are drained during admission without losing results.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn many_short_graphs_keep_all_results() {
+    const COUNT: usize = 2_000;
+    let backend = Arc::new(ScriptedBackend::default());
+    let constraints = vec![ConstraintArgs::MaxRequests {
+        count: Some(ConstraintValue::Scalar(COUNT as u64)),
+        stopping_scope: StoppingScope::Current,
+    }];
+    let strategy = StrategyConfig {
+        kind: "synchronous".into(),
+        streams: 4,
+        strategy_index: 0,
+        warmup: Default::default(),
+        cooldown: Default::default(),
+        session_limit: None,
+        ramp_scope: RampScope::Requests,
+        arrival: ArrivalPlan::ClosedLoop {
+            permits: Some(4),
+            rampup_duration: 0.0,
+        },
+    };
+    let scheduler = Scheduler::new(backend, &constraints, &strategy, CancellationToken::new());
+    let mut graphs = Vec::with_capacity(COUNT);
+    for _ in 0..COUNT {
+        graphs.push(one_node());
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<RequestResult>();
+    let collect = tokio::spawn(async move {
+        let mut count = 0;
+        while rx.recv().await.is_some() {
+            count += 1;
+        }
+        count
+    });
+    let mut pending = graphs.into_iter();
+    let reason = scheduler
+        .run(move || Ok(pending.next()), tx)
+        .await
+        .expect("run");
+    assert_eq!(reason, StrategyStopReason::Completed);
+    assert_eq!(collect.await.unwrap(), COUNT);
+}

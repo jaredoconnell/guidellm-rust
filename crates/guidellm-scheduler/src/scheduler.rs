@@ -35,6 +35,19 @@ fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Convert a float-seconds delay without panicking.
+///
+/// Python's `asyncio.sleep` accepts any float; unrepresentable delays simply
+/// never fire. Tokio treats `Duration::MAX` as a far-future deadline, so that
+/// is the closest equivalent here. Non-positive/NaN delays are immediate.
+fn duration_from_secs(seconds: f64) -> Duration {
+    if seconds > 0.0 {
+        Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Timer resolution subtracted from each loop-lag sample.
 ///
 /// Python subtracts 1 ms because uvloop timers fire to the millisecond; a
@@ -72,7 +85,7 @@ impl ExponentialInterval {
         self.state ^= self.state << 17;
         // +0.5 keeps the uniform draw strictly inside (0, 1).
         let unit = ((self.state >> 11) as f64 + 0.5) / ((1u64 << 53) as f64);
-        Duration::from_secs_f64(-unit.ln() * self.mean_secs)
+        duration_from_secs(-unit.ln() * self.mean_secs)
     }
 }
 
@@ -211,14 +224,21 @@ impl ArrivalPlan {
     /// Request concurrency permits. Zero is clamped to one; config validation
     /// should reject a zero stream/user count, but programmatic callers can
     /// still reach this clamp.
+    ///
+    /// Oversized values clamp to [`Semaphore::MAX_PERMITS`], which is
+    /// functionally unbounded and keeps `Semaphore::new` from panicking (and
+    /// `u64 -> usize` truncation on 32-bit targets from reaching zero).
     pub fn permits(self) -> usize {
-        match self {
-            Self::ClosedLoop { permits, .. } => permits.unwrap_or(1_000_000).max(1) as usize,
+        let raw = match self {
+            Self::ClosedLoop { permits, .. } => permits.unwrap_or(1_000_000),
             Self::OpenLoop {
                 max_concurrency, ..
-            } => max_concurrency.unwrap_or(1_000_000).max(1) as usize,
+            } => max_concurrency.unwrap_or(1_000_000),
             Self::Scheduled { .. } => 1_000_000,
-        }
+        };
+        usize::try_from(raw)
+            .unwrap_or(usize::MAX)
+            .clamp(1, Semaphore::MAX_PERMITS)
     }
 
     /// Whether completed turns gate their children by dataset `requeue_delay`.
@@ -753,6 +773,22 @@ impl Scheduler {
             if self.cancel.is_cancelled() {
                 break;
             }
+            // Tokio retains completed tasks in a JoinSet until they are
+            // collected, so drain them as admission proceeds. A failure stops
+            // admission; the final drain below still cleans up the rest.
+            let mut graph_failed = false;
+            while let Some(joined) = join_set.try_join_next() {
+                graph_failed |= observe_graph_join(
+                    Some(joined),
+                    &mut first_error,
+                    &self.cancel,
+                    &stop_all,
+                    &stop_queuing,
+                );
+            }
+            if graph_failed {
+                break;
+            }
             // Time / global stop before dequeuing another conversation graph.
             apply_update(
                 self.constraints.evaluate_time(),
@@ -830,7 +866,7 @@ impl Scheduler {
                 if wait > 0.0 {
                     tokio::select! {
                         _ = self.cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                        _ = tokio::time::sleep(duration_from_secs(wait)) => {}
                     }
                 }
             }
@@ -905,19 +941,15 @@ impl Scheduler {
             self.cancel.cancel();
         }
         while let Some(joined) = join_set.join_next().await {
-            let error = match joined {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(error),
-                Err(source) => Some(SchedulerError::GraphTask(source)),
-            };
-            if let Some(error) = error {
-                // A failed graph invalidates the run: stop admitting, cancel
-                // the remaining graphs, and keep draining so cleanup completes.
-                first_error.get_or_insert(error);
-                self.cancel.cancel();
-                stop_queuing.store(true, Ordering::SeqCst);
-                stop_all.store(true, Ordering::SeqCst);
-            }
+            // A failed graph invalidates the run: stop admitting, cancel the
+            // remaining graphs, and keep draining so cleanup completes.
+            let _ = observe_graph_join(
+                Some(joined),
+                &mut first_error,
+                &self.cancel,
+                &stop_all,
+                &stop_queuing,
+            );
         }
 
         // Stop the constraint checker and loop-lag probe before returning so the
@@ -964,6 +996,36 @@ fn apply_update(
         }
         SchedulerAction::Continue => {}
     }
+}
+
+/// Record a finished conversation-graph task.
+///
+/// Returns `true` when the task failed and admission must stop; the caller
+/// keeps draining so cleanup completes. Mirrors [`observe_node_join`] at the
+/// graph level.
+fn observe_graph_join(
+    joined: Option<Result<Result<(), SchedulerError>, tokio::task::JoinError>>,
+    first_error: &mut Option<SchedulerError>,
+    cancel: &CancellationToken,
+    stop_all: &AtomicBool,
+    stop_queuing: &AtomicBool,
+) -> bool {
+    let Some(joined) = joined else {
+        return false;
+    };
+    let error = match joined {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error),
+        Err(source) => Some(SchedulerError::GraphTask(source)),
+    };
+    let Some(error) = error else {
+        return false;
+    };
+    first_error.get_or_insert(error);
+    cancel.cancel();
+    stop_queuing.store(true, Ordering::SeqCst);
+    stop_all.store(true, Ordering::SeqCst);
+    true
 }
 
 /// Drive one conversation graph to completion: repeatedly claim ready DAG
@@ -1057,7 +1119,7 @@ async fn execute_graph(
                     );
                     continue;
                 }
-                _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                _ = tokio::time::sleep(duration_from_secs(wait)) => {}
             }
         }
 
@@ -1185,7 +1247,7 @@ async fn execute_graph(
                             state_c.lock().abort();
                             return;
                         }
-                        _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                        _ = tokio::time::sleep(duration_from_secs(wait)) => {}
                     }
                 }
 
@@ -1696,5 +1758,47 @@ mod arrival_tests {
             total += delay;
         }
         assert!((total / 1000.0 - LOOP_LAG_INTERVAL_SEC).abs() < 0.02);
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+
+    /// Unrepresentable float delays become far-future sleeps, never panics.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn duration_from_secs_never_panics() {
+        assert_eq!(duration_from_secs(-1.0), Duration::ZERO);
+        assert_eq!(duration_from_secs(f64::NAN), Duration::ZERO);
+        assert_eq!(duration_from_secs(1e30), Duration::MAX);
+        assert_eq!(duration_from_secs(2.5), Duration::from_secs_f64(2.5));
+    }
+
+    /// Oversized permit counts clamp to the Tokio semaphore maximum instead of
+    /// panicking or truncating to zero on 32-bit targets.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn permits_clamp_to_semaphore_max() {
+        let closed = ArrivalPlan::ClosedLoop {
+            permits: Some(u64::MAX),
+            rampup_duration: 0.0,
+        };
+        assert_eq!(closed.permits(), Semaphore::MAX_PERMITS);
+        let open = ArrivalPlan::OpenLoop {
+            rate: 1.0,
+            poisson: false,
+            max_concurrency: Some(u64::MAX),
+            rampup_duration: 0.0,
+            seed: 0,
+        };
+        assert_eq!(open.permits(), Semaphore::MAX_PERMITS);
+        let zero = ArrivalPlan::ClosedLoop {
+            permits: Some(0),
+            rampup_duration: 0.0,
+        };
+        assert_eq!(zero.permits(), 1);
     }
 }

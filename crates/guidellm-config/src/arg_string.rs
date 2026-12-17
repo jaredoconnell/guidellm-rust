@@ -18,6 +18,33 @@ pub enum ArgStringParseError {
     /// `ArgStringValueError`). Surfaces as a usage error (exit code 2).
     #[error("{0}")]
     Value(String),
+    /// A bracketed array index would expand the array past the safety bound.
+    #[error("array index {index} in '{path}' exceeds the supported maximum ({max})")]
+    IndexTooLarge {
+        path: String,
+        index: usize,
+        max: usize,
+    },
+}
+
+/// Largest array length an ArgString path may request.
+///
+/// The Python parser grows arrays with `None` padding for sparse indices, so a
+/// short input like `items[1000000000].weight=1` asks for a billion slots.
+/// Legitimate overrides address a handful of elements; this bound only rejects
+/// pathological input before allocation instead of exhausting memory.
+const MAX_ARG_ARRAY_LEN: usize = 100_000;
+
+/// Reject an array index that would grow the array beyond [`MAX_ARG_ARRAY_LEN`].
+fn check_array_index(path: &str, index: usize) -> Result<(), ArgStringParseError> {
+    if index >= MAX_ARG_ARRAY_LEN {
+        return Err(ArgStringParseError::IndexTooLarge {
+            path: path.to_string(),
+            index,
+            max: MAX_ARG_ARRAY_LEN,
+        });
+    }
+    Ok(())
 }
 
 /// Configurable decoder for the upstream GuideLLM "ArgString" mini-DSL
@@ -152,6 +179,7 @@ fn ensure_container(
                 let arr = list
                     .as_array_mut()
                     .expect("just coerced to Value::Array above");
+                check_array_index(name, idx)?;
                 while arr.len() <= idx {
                     arr.push(fill.clone());
                 }
@@ -171,6 +199,7 @@ fn ensure_container(
             let arr = list
                 .as_array_mut()
                 .expect("just coerced to Value::Array above");
+            check_array_index(name, idx)?;
             while arr.len() <= idx {
                 arr.push(Value::Object(Map::new()));
             }
@@ -225,6 +254,7 @@ fn set_path(
             .get_mut(name)
             .and_then(|v| v.as_array_mut())
             .ok_or_else(|| ArgStringParseError::Path(format!("expected list at {name}")))?;
+        check_array_index(name, idx)?;
         while arr.len() <= idx {
             arr.push(fill.clone());
         }
@@ -548,5 +578,31 @@ mod tests {
         p.set(&mut obj, "constraints[0].seconds", Value::from(120))
             .unwrap();
         assert_eq!(obj["constraints"][0]["seconds"], 120);
+    }
+}
+
+#[cfg(test)]
+mod index_bound_tests {
+    use super::*;
+
+    /// Pathological sparse indices are rejected before allocating.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn sparse_index_expansion_is_bounded() {
+        let err = loads("items[1000000000].weight=1").unwrap_err();
+        assert!(
+            matches!(err, ArgStringParseError::IndexTooLarge { .. }),
+            "{err}"
+        );
+    }
+
+    /// Normal sparse indices still pad with the configured fill value.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn small_sparse_index_still_pads() {
+        let m = loads("items[3]=x").unwrap();
+        assert_eq!(m["items"], serde_json::json!([null, null, null, "x"]));
     }
 }

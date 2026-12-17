@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -32,6 +32,19 @@ fn now() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// Convert a configured timeout without panicking.
+///
+/// Python/httpx treat non-positive timeouts as immediate, while values beyond
+/// `Duration`'s representable range behave as "never" in practice. Both map to
+/// Tokio/reqwest-compatible durations here instead of rejecting the config.
+fn timeout_duration(seconds: f64) -> Duration {
+    if seconds <= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+    }
 }
 
 /// Display text plus each `source()` cause.
@@ -1164,6 +1177,89 @@ impl StreamResult {
             error,
             timings,
         }
+    }
+}
+
+/// Upper bound for a single SSE line, including an unterminated tail.
+///
+/// Legitimate chat/audio events are orders of magnitude smaller; the bound
+/// only keeps a misbehaving backend from growing the line buffer without end.
+const MAX_SSE_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Why [`SseLineBuffer::next_line`] could not return a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseLineError {
+    /// The complete line was not valid UTF-8.
+    InvalidUtf8,
+    /// The line exceeded [`SseLineBuffer::max_line_bytes`].
+    TooLarge,
+}
+
+fn sse_line_too_large_message() -> String {
+    format!("SSE line exceeded the {MAX_SSE_LINE_BYTES}-byte limit")
+}
+
+/// Incremental newline-delimited byte buffer for SSE responses.
+///
+/// Bytes are decoded only once a complete `\n`-terminated line is available,
+/// so multi-byte UTF-8 characters split across network chunks stay intact.
+/// The scan cursor is preserved across chunks, and the unterminated line is
+/// capped so an endless event cannot exhaust memory.
+struct SseLineBuffer {
+    buf: Vec<u8>,
+    /// Offset of the first byte not yet returned as part of a line.
+    start: usize,
+    /// Offset up to which `buf` has been searched without finding `\n`.
+    scanned: usize,
+    max_line_bytes: usize,
+}
+
+impl SseLineBuffer {
+    fn with_limit(max_line_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            start: 0,
+            scanned: 0,
+            max_line_bytes,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.start > 0 {
+            self.buf.drain(..self.start);
+            self.scanned -= self.start;
+            self.start = 0;
+        }
+        self.buf.extend_from_slice(chunk);
+    }
+
+    /// Return the next complete line, excluding the trailing `\n`.
+    fn next_line(&mut self) -> Result<Option<&str>, SseLineError> {
+        if let Some(offset) = self.buf[self.scanned..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+        {
+            let line_start = self.start;
+            let line_end = self.scanned + offset;
+            if line_end - line_start > self.max_line_bytes {
+                return Err(SseLineError::TooLarge);
+            }
+            let line = std::str::from_utf8(&self.buf[line_start..line_end])
+                .map_err(|_| SseLineError::InvalidUtf8)?;
+            self.start = line_end + 1;
+            self.scanned = self.start;
+            return Ok(Some(line));
+        }
+        self.scanned = self.buf.len();
+        if self.buf.len() - self.start > self.max_line_bytes {
+            return Err(SseLineError::TooLarge);
+        }
+        Ok(None)
+    }
+
+    /// Bytes remaining after the last complete line (no trailing `\n`).
+    fn tail(&self) -> &[u8] {
+        &self.buf[self.start..]
     }
 }
 
@@ -2376,10 +2472,10 @@ impl Backend for OpenaiHttpBackend {
             });
 
         if let Some(connect) = self.args.timeout_connect {
-            builder = builder.connect_timeout(std::time::Duration::from_secs_f64(connect));
+            builder = builder.connect_timeout(timeout_duration(connect));
         }
         if let Some(timeout) = self.args.timeout {
-            builder = builder.timeout(std::time::Duration::from_secs_f64(timeout));
+            builder = builder.timeout(timeout_duration(timeout));
         }
         if !self.args.verify {
             builder = builder.danger_accept_invalid_certs(true);
@@ -2865,7 +2961,7 @@ async fn collect_speech_stream(
     let mut byte_stream = resp.bytes_stream();
     // Keep raw bytes: a multi-byte UTF-8 character can be split across TCP
     // chunks, and decoding each chunk separately corrupts it.
-    let mut buf: Vec<u8> = Vec::new();
+    let mut lines = SseLineBuffer::with_limit(MAX_SSE_LINE_BYTES);
     let mut events = Vec::new();
     let mut usage = None;
     let mut duration = None;
@@ -2885,17 +2981,23 @@ async fn collect_speech_stream(
                 first_iteration.get_or_insert(iter_time);
                 last_iteration = Some(iter_time);
                 iterations += 1;
-                buf.extend_from_slice(&chunk);
-                let mut consumed = 0;
+                lines.push(&chunk);
                 let mut terminal = false;
-                while let Some(idx) = buf[consumed..].iter().position(|byte| *byte == b'\n') {
-                    let line_end = consumed + idx;
-                    let Ok(line) = std::str::from_utf8(&buf[consumed..line_end]) else {
-                        error = Some("invalid UTF-8 in audio SSE stream".into());
-                        terminal = true;
-                        break;
+                loop {
+                    let line = match lines.next_line() {
+                        Ok(Some(line)) => line,
+                        Ok(None) => break,
+                        Err(SseLineError::InvalidUtf8) => {
+                            error = Some("invalid UTF-8 in audio SSE stream".into());
+                            terminal = true;
+                            break;
+                        }
+                        Err(SseLineError::TooLarge) => {
+                            error = Some(sse_line_too_large_message());
+                            terminal = true;
+                            break;
+                        }
                     };
-                    consumed = line_end + 1;
                     match speech_sse_event(line) {
                         Ok(Some(SpeechEvent::Delta {
                             audio_base64,
@@ -2934,7 +3036,6 @@ async fn collect_speech_stream(
                         }
                     }
                 }
-                buf.drain(..consumed);
                 if terminal {
                     break;
                 }
@@ -2997,7 +3098,7 @@ async fn collect_sse_stream(
     let mut byte_stream = resp.bytes_stream();
     // Raw bytes preserve multi-byte characters split across chunks; only
     // complete `\n`-terminated lines are decoded as UTF-8.
-    let mut buffer: Vec<u8> = Vec::new();
+    let mut lines = SseLineBuffer::with_limit(MAX_SSE_LINE_BYTES);
     let mut cancelled = false;
 
     loop {
@@ -3012,17 +3113,35 @@ async fn collect_sse_stream(
                 state.last_request_iteration = Some(iter_time);
                 state.request_iterations += 1;
                 state.arrival_s = (iter_time - state.request_start.unwrap_or(iter_time)).max(0.0);
-                buffer.extend_from_slice(&chunk);
-                // Scan with a cursor and drain all fully-consumed lines
-                // once per chunk, instead of once per line.
-                let mut consumed = 0;
-                while let Some(idx) = buffer[consumed..].iter().position(|byte| *byte == b'\n') {
-                    let line_end = consumed + idx;
-                    let completed = match std::str::from_utf8(&buffer[consumed..line_end]) {
-                        Ok(line) => state.add_line(line, format),
-                        Err(_) => Err("stream is not valid UTF-8"),
+                lines.push(&chunk);
+                loop {
+                    let line = match lines.next_line() {
+                        Ok(Some(line)) => line,
+                        Ok(None) => break,
+                        Err(err) => {
+                            let message = match err {
+                                SseLineError::InvalidUtf8 => {
+                                    "stream is not valid UTF-8".to_string()
+                                }
+                                SseLineError::TooLarge => sse_line_too_large_message(),
+                            };
+                            let timings = state.timing_snapshot();
+                            let (response, _) = state.into_response(
+                                request,
+                                history,
+                                usage_style,
+                                &prepared.audio,
+                                prepared.output_policy,
+                            );
+                            return StreamResult {
+                                response,
+                                status: RequestStatus::Errored,
+                                error: Some(message),
+                                timings,
+                            };
+                        }
                     };
-                    let completed = match completed {
+                    let completed = match state.add_line(line, format) {
                         Ok(completed) => completed,
                         Err(message) => {
                             let timings = state.timing_snapshot();
@@ -3041,10 +3160,9 @@ async fn collect_sse_stream(
                             };
                         }
                     };
-                    consumed = line_end + 1;
                     if completed {
-                        // Stream completed; `buffer` is dropped on
-                        // return, so no need to drain it.
+                        // Stream completed; the line buffer is dropped on
+                        // return, so no need to clear it.
                         let timings = state.timing_snapshot();
                         let terminal_error = state.terminal_error.take();
                         let (response, compile_error) = state.into_response(
@@ -3073,7 +3191,6 @@ async fn collect_sse_stream(
                         };
                     }
                 }
-                buffer.drain(..consumed);
             }
             Some(Err(e)) => {
                 if cancel.is_cancelled() {
@@ -3100,11 +3217,15 @@ async fn collect_sse_stream(
         }
     }
 
-    // Process any remaining buffered lines. A trailing partial byte sequence
-    // means the stream ended mid-character, which is a contract violation
-    // rather than something to decode lossily.
+    // Process any remaining buffered line. A trailing partial byte sequence
+    // after a natural end means the stream ended mid-character, which is a
+    // contract violation rather than something to decode lossily. A locally
+    // cancelled request is different: the partial suffix is simply the part we
+    // asked not to receive, so discard it (Python's incremental decoder is
+    // never flushed on cancellation either).
+    let locally_cancelled = cancelled || cancel.is_cancelled();
     let mut contract_error = None;
-    match std::str::from_utf8(&buffer) {
+    match std::str::from_utf8(lines.tail()) {
         Ok(tail) => {
             for line in tail.lines() {
                 match state.add_line(line, format) {
@@ -3117,6 +3238,7 @@ async fn collect_sse_stream(
                 }
             }
         }
+        Err(err) if locally_cancelled && err.error_len().is_none() => {}
         Err(_) => contract_error = Some("stream is not valid UTF-8"),
     }
 
@@ -4084,5 +4206,97 @@ mod extras_tests {
             .as_deref()
             .unwrap_or("")
             .contains("boom"));
+    }
+}
+
+#[cfg(test)]
+mod sse_buffer_tests {
+    use super::*;
+
+    fn lines_of(buffer: &mut SseLineBuffer) -> Result<Vec<String>, SseLineError> {
+        let mut out = Vec::new();
+        while let Some(line) = buffer.next_line()? {
+            out.push(line.to_string());
+        }
+        Ok(out)
+    }
+
+    /// Complete lines are assembled across chunk boundaries.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn assembles_lines_across_chunks() {
+        let mut buffer = SseLineBuffer::with_limit(16);
+        buffer.push(b"hel");
+        assert_eq!(lines_of(&mut buffer).unwrap(), Vec::<String>::new());
+        buffer.push(b"lo\nwor");
+        assert_eq!(lines_of(&mut buffer).unwrap(), vec!["hello"]);
+        buffer.push(b"ld\n");
+        assert_eq!(lines_of(&mut buffer).unwrap(), vec!["world"]);
+    }
+
+    /// A multi-byte character split across chunks is decoded once whole.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn preserves_split_multibyte_utf8() {
+        let mut buffer = SseLineBuffer::with_limit(16);
+        buffer.push(b"caf\xc3");
+        assert_eq!(lines_of(&mut buffer).unwrap(), Vec::<String>::new());
+        buffer.push(b"\xa9\n");
+        assert_eq!(lines_of(&mut buffer).unwrap(), vec!["café"]);
+    }
+
+    /// An unterminated line above the limit is rejected instead of buffered
+    /// without bound.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn rejects_oversized_unterminated_tail() {
+        let mut buffer = SseLineBuffer::with_limit(4);
+        buffer.push(b"abcde");
+        assert_eq!(buffer.next_line(), Err(SseLineError::TooLarge));
+    }
+
+    /// A complete line above the limit is rejected too.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn rejects_oversized_complete_line() {
+        let mut buffer = SseLineBuffer::with_limit(4);
+        buffer.push(b"abcde\n");
+        assert_eq!(buffer.next_line(), Err(SseLineError::TooLarge));
+    }
+
+    /// The limit applies per line, not to the size of one network chunk.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn large_chunk_with_small_lines_is_allowed() {
+        let mut buffer = SseLineBuffer::with_limit(4);
+        buffer.push(b"ab\ncd\nef\n");
+        assert_eq!(lines_of(&mut buffer).unwrap(), vec!["ab", "cd", "ef"]);
+    }
+
+    /// Invalid UTF-8 in a complete line is a contract error.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn rejects_invalid_utf8_line() {
+        let mut buffer = SseLineBuffer::with_limit(4);
+        buffer.push(&[0xff, b'\n']);
+        assert_eq!(buffer.next_line(), Err(SseLineError::InvalidUtf8));
+    }
+
+    /// Timeout values Python tolerates convert without panicking.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn timeout_duration_handles_python_values() {
+        assert_eq!(timeout_duration(-1.0), Duration::ZERO);
+        assert_eq!(timeout_duration(0.0), Duration::ZERO);
+        assert_eq!(timeout_duration(2.5), Duration::from_secs_f64(2.5));
+        assert_eq!(timeout_duration(1e30), Duration::MAX);
+        assert_eq!(timeout_duration(f64::NAN), Duration::MAX);
     }
 }
