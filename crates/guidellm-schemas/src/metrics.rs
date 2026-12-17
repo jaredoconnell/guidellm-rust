@@ -1790,9 +1790,8 @@ impl PyDistribution {
 /// Two-sided t-distribution confidence interval for the sample mean, using a
 /// Bessel-corrected (unbiased) std dev.
 ///
-/// The quantile is a Cornish-Fisher approximation, not an exact
-/// `scipy.stats.t.interval` port; it is close for large `count` but materially
-/// inaccurate for very small samples (see [`t_ppf`]).
+/// The quantile is obtained by inverting the Student's t CDF, so the bounds
+/// match the Python implementation for samples of every size.
 fn mean_confidence_interval(
     count: u64,
     mean: f64,
@@ -1812,17 +1811,171 @@ fn mean_confidence_interval(
     })
 }
 
-/// Student's t quantile via the normal quantile and a two-term Cornish-Fisher
-/// correction. Accurate for large `df`; for `df` in the single digits the error
-/// is significant (e.g. `df = 2` gives ~3.85 where the exact value is 4.303).
-fn t_ppf(probability: f64, df: f64) -> f64 {
-    let z = normal_ppf(probability);
-    if df >= 1000.0 {
-        return z;
+/// Degrees of freedom above which the t quantile is taken as the normal one.
+///
+/// At this point the two differ by roughly `2.4e-7` relative, below the
+/// accuracy the quantile is reported at, so the inversion is not worth running.
+const NORMAL_LIMIT_DF: f64 = 1.0e7;
+
+/// Iteration cap when inverting the t distribution CDF.
+const BISECTION_ITERATIONS: usize = 200;
+
+/// Iteration cap for the incomplete beta continued fraction.
+const BETA_CONTINUED_FRACTION_ITERATIONS: usize = 300;
+
+/// Relative change below which the continued fraction is taken as converged.
+const CONTINUED_FRACTION_TOLERANCE: f64 = 1e-15;
+
+/// Floor used to keep the continued fraction away from division by zero.
+const TINY: f64 = 1e-300;
+
+/// Lanczos coefficients for `ln Γ` with `g = 7`.
+const LANCZOS_COEFFICIENTS: [f64; 9] = [
+    0.999_999_999_999_809_9,
+    676.520_368_121_885_1,
+    -1_259.139_216_722_402_8,
+    771.323_428_777_653_1,
+    -176.615_029_162_140_6,
+    12.507_343_278_686_905,
+    -0.138_571_095_265_720_12,
+    9.984_369_578_019_572e-6,
+    1.505_632_735_149_311_6e-7,
+];
+
+/// Natural logarithm of the gamma function (Lanczos approximation).
+fn ln_gamma(x: f64) -> f64 {
+    if x < 0.5 {
+        // Reflection: `Γ(x) Γ(1 - x) = π / sin(π x)`.
+        let reflected = std::f64::consts::PI / (std::f64::consts::PI * x).sin();
+        return reflected.ln() - ln_gamma(1.0 - x);
     }
-    let g1 = (z.powi(3) + z) / (4.0 * df);
-    let g2 = (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * df * df);
-    z + g1 + g2
+    let g = 7.0;
+    let t = x + g - 0.5;
+    let mut series = LANCZOS_COEFFICIENTS[0];
+    for (index, coefficient) in LANCZOS_COEFFICIENTS.iter().enumerate().skip(1) {
+        series += coefficient / (x - 1.0 + index as f64);
+    }
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (x - 0.5) * t.ln() - t + series.ln()
+}
+
+/// Evaluate the continued fraction of the incomplete beta function using the
+/// modified Lentz algorithm.
+fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < TINY {
+        d = TINY;
+    }
+    d = 1.0 / d;
+    let mut result = d;
+
+    for iteration in 1..=BETA_CONTINUED_FRACTION_ITERATIONS {
+        let even = 2 * iteration;
+        let numerator = iteration as f64 * (b - iteration as f64) * x
+            / ((qam + even as f64) * (a + even as f64));
+        d = 1.0 + numerator * d;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = 1.0 + numerator / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        result *= d * c;
+
+        let numerator = -(a + iteration as f64) * (qab + iteration as f64) * x
+            / ((a + even as f64) * (qap + even as f64));
+        d = 1.0 + numerator * d;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = 1.0 + numerator / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let step = d * c;
+        result *= step;
+
+        if (step - 1.0).abs() < CONTINUED_FRACTION_TOLERANCE {
+            break;
+        }
+    }
+
+    result
+}
+
+/// Regularized incomplete beta function `I_x(a, b)`.
+fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+
+    let log_prefactor = ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (-x).ln_1p();
+    let prefactor = log_prefactor.exp();
+
+    if x < (a + 1.0) / (a + b + 2.0) {
+        prefactor * beta_continued_fraction(a, b, x) / a
+    } else {
+        1.0 - prefactor * beta_continued_fraction(b, a, 1.0 - x) / b
+    }
+}
+
+/// CDF of Student's t distribution.
+fn t_cdf(value: f64, df: f64) -> f64 {
+    let x = df / (df + value * value);
+    let tail = 0.5 * regularized_incomplete_beta(df / 2.0, 0.5, x);
+    if value > 0.0 {
+        1.0 - tail
+    } else {
+        tail
+    }
+}
+
+/// Student's t quantile, obtained by inverting [`t_cdf`] with a bisection
+/// search. Returns `NaN` for probabilities outside `(0, 1)` or non-positive
+/// degrees of freedom; callers clamp their inputs, so this stays panic-free.
+fn t_ppf(probability: f64, df: f64) -> f64 {
+    if !(0.0 < probability && probability < 1.0) || df <= 0.0 {
+        return f64::NAN;
+    }
+    if df >= NORMAL_LIMIT_DF {
+        return normal_ppf(probability);
+    }
+    if probability == 0.5 {
+        return 0.0;
+    }
+
+    // Widen a bracket until the CDF straddles the target probability.
+    let mut bound = normal_ppf(probability).abs().max(1.0);
+    while t_cdf(bound, df) < probability {
+        bound *= 2.0;
+    }
+    while t_cdf(-bound, df) > probability {
+        bound *= 2.0;
+    }
+
+    let mut low = -bound;
+    let mut high = bound;
+    for _ in 0..BISECTION_ITERATIONS {
+        let middle = 0.5 * (low + high);
+        if t_cdf(middle, df) < probability {
+            low = middle;
+        } else {
+            high = middle;
+        }
+        if high - low < 1e-12 * middle.abs().max(1.0) {
+            break;
+        }
+    }
+    0.5 * (low + high)
 }
 
 /// Inverse CDF (quantile function) of the standard normal distribution.
@@ -2081,5 +2234,84 @@ mod tests {
         assert_eq!(tpot.conforming_requests, 2);
         assert_eq!(tpot.determined_requests, 3);
         approx(tpot.attainment.expect("tpot attainment"), 2.0 / 3.0);
+    }
+
+    /// Exact t quantiles match published two-sided tables to their precision.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn t_ppf_matches_published_quantiles() {
+        let table = [
+            (1.0, 12.706205),
+            (2.0, 4.302653),
+            (3.0, 3.182446),
+            (4.0, 2.776445),
+            (5.0, 2.570582),
+            (6.0, 2.446912),
+            (7.0, 2.364624),
+            (8.0, 2.306004),
+            (9.0, 2.262157),
+            (10.0, 2.228139),
+            (20.0, 2.085963),
+            (30.0, 2.042272),
+            (60.0, 2.000298),
+            (120.0, 1.979930),
+            (1000.0, 1.962339),
+        ];
+        for (df, expected) in table {
+            let actual = t_ppf(0.975, df);
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "df = {df}: expected {expected}, got {actual}"
+            );
+        }
+    }
+
+    /// The quantile is symmetric about a median of zero and converges to the
+    /// normal quantile at large degrees of freedom.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn t_ppf_is_symmetric_and_converges() {
+        assert_eq!(t_ppf(0.5, 7.0), 0.0);
+        approx(t_ppf(0.3, 7.0), -t_ppf(0.7, 7.0));
+        approx(t_ppf(0.975, 1.0e9), normal_ppf(0.975));
+        assert!(t_ppf(0.0, 10.0).is_nan());
+        assert!(t_ppf(0.975, 0.0).is_nan());
+    }
+
+    /// Guards against restoring the small-sample Cornish-Fisher approximation.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn t_ppf_is_exact_for_small_samples() {
+        assert!(t_ppf(0.975, 1.0) > 12.0);
+        assert!(t_ppf(0.975, 2.0) > 4.3);
+    }
+
+    /// Mean confidence intervals match the Python implementation for
+    /// samples of two through ten observations.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn mean_confidence_interval_matches_python_for_small_samples() {
+        let expected = [
+            (2, -4.853_102_368_085_801, 7.853_102_368_085_801),
+            (3, -0.484_137_711_750_781_9, 4.484_137_711_750_781_5),
+            (4, 0.445_739_743_238_987_35, 4.554_260_256_761_013),
+            (5, 1.036_756_838_522_221_4, 4.963_243_161_477_779),
+            (6, 1.536_685_693_020_097_8, 5.463_314_306_979_902),
+            (7, 2.002_104_839_709_095_3, 5.997_895_160_290_905),
+            (8, 2.452_175_327_715_578_2, 6.547_824_672_284_422),
+            (9, 2.894_915_862_413_579_3, 7.105_084_137_586_42),
+            (10, 3.334_149_410_331_959_6, 7.665_850_589_668_040_4),
+        ];
+        for (count, lower, upper) in expected {
+            let values: Vec<f64> = (1..=count).map(|value| value as f64).collect();
+            let distribution = PyDistribution::from_samples(&values, Some(0.95));
+            let interval = distribution.mean_ci.expect("mean interval");
+            approx(interval.lower, lower);
+            approx(interval.upper, upper);
+        }
     }
 }

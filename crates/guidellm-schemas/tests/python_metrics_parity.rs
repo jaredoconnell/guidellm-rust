@@ -115,3 +115,62 @@ print(json.dumps({
     // Guard against silently matching an empty distribution.
     assert!(rate.count > 0);
 }
+
+/// Mean confidence intervals match Python for samples of two through ten.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn rust_mean_confidence_intervals_match_python() {
+    let Some(python) = python_path() else {
+        return;
+    };
+    let script = r#"
+import json
+from guidellm.schemas.base.statistics import DistributionSummary, SampleUncertainty
+
+results = []
+for n in range(2, 11):
+    values = [float(i) for i in range(1, n + 1)]
+    summary = DistributionSummary.from_values(
+        values, uncertainty=SampleUncertainty(confidence=0.95)
+    )
+    results.append({
+        "n": n,
+        "lower": summary.mean_ci.lower,
+        "upper": summary.mean_ci.upper,
+    })
+print(json.dumps(results))
+"#;
+    let output = Command::new(python)
+        .args(["-c", script])
+        .output()
+        .expect("run Python GuideLLM");
+    assert!(
+        output.status.success(),
+        "python failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let python: Value = serde_json::from_slice(&output.stdout).expect("parse Python intervals");
+    let python = python.as_array().expect("interval array");
+    assert_eq!(python.len(), 9, "one interval per sample size");
+
+    for entry in python {
+        let count = entry["n"].as_u64().expect("sample count") as usize;
+        let expected_lower = entry["lower"].as_f64().expect("lower bound");
+        let expected_upper = entry["upper"].as_f64().expect("upper bound");
+
+        let values: Vec<f64> = (1..=count).map(|value| value as f64).collect();
+        let distribution = PyDistribution::from_samples(&values, Some(0.95));
+        let interval = distribution.mean_ci.expect("Rust mean interval");
+        assert!(
+            (interval.lower - expected_lower).abs() < 1e-9,
+            "n = {count}: lower python {expected_lower}, rust {}",
+            interval.lower
+        );
+        assert!(
+            (interval.upper - expected_upper).abs() < 1e-9,
+            "n = {count}: upper python {expected_upper}, rust {}",
+            interval.upper
+        );
+    }
+}
