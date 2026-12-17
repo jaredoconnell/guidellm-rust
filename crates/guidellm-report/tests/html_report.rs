@@ -98,6 +98,68 @@ fn rust_shaped_metrics_map_into_the_same_view() {
     assert_eq!(view["turn_agents"][0]["label"], "default");
 }
 
+/// Typed detail rows keep the field names and values the Python assets read.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn detail_rows_keep_their_python_shape() {
+    let report = json!({
+        "metadata": {"guidellm_version": "0.6.0"},
+        "config": {"spec": {"backend": {"model": "demo", "target": "http://localhost:8000"}, "profile": {"kind": "constant"}}},
+        "benchmarks": [{
+            "strategy": {"type_": "constant", "rate": 1.5},
+            "duration": 60.0,
+            "metrics": {
+                "request_totals": {"successful": 10, "incomplete": 0, "errored": 0, "total": 10},
+                "request_latency": {"successful": {"mean": 100.0, "count": 10, "percentiles": {"p95": 100.0, "p99": 120.0}}},
+                "prompt_token_count": {"successful": {"median": 12.0, "percentiles": {"p95": 20.0}}},
+                "output_token_count": {"successful": {"median": 4.0, "percentiles": {"p95": 8.0}}},
+                "time_per_output_token_ms": {"successful": {"percentiles": {"p95": 2.0, "p99": 3.0}}},
+                "avg_round_trip_time_ms": {"successful": {"percentiles": {"p95": 4.0, "p99": 5.0}}},
+                "time_to_last_round_trip_ms": {"successful": {"percentiles": {"p95": 6.0, "p99": 7.0}}},
+                "text": {
+                    "tokens": {
+                        "input": {"successful": {"mean": 8.0, "count": 10, "percentiles": {"p95": 8.0}}},
+                        "output": {"successful": {"mean": 4.0, "count": 10, "percentiles": {"p95": 4.0}}}
+                    }
+                },
+                "audio": {
+                    "seconds": {"output": {"successful": {"count": 1, "total_sum": 2.5}}},
+                    "audio_throughput": 1.25,
+                    "aggregate_rtf": 0.8
+                }
+            },
+            "requests": {"successful": []}
+        }]
+    });
+    let view = build_report_view(&report);
+    let details = &view["details"];
+
+    assert_eq!(
+        details["extra_latency_rows"][0]["strategy"],
+        "constant@1.50"
+    );
+    assert_eq!(details["extra_latency_rows"][0]["tpot_p95_ms"], 2.0);
+    assert_eq!(
+        details["request_size_rows"][0]["prompt_tokens_median"],
+        12.0
+    );
+    assert_eq!(details["request_size_rows"][0]["output_tokens_p95"], 8.0);
+    assert_eq!(details["rtt_rows"][0]["avg_p95_ms"], 4.0);
+    assert_eq!(details["rtt_rows"][0]["last_p99_ms"], 7.0);
+
+    let text_section = &details["modality_sections"]["text"]["metrics"][0];
+    assert_eq!(text_section["key"], "tokens");
+    assert_eq!(text_section["rows"][0]["input_mean"], 8.0);
+    assert_eq!(text_section["rows"][0]["output_p95"], 4.0);
+
+    let summary = &details["modality_sections"]["audio"]["summary_rows"][0];
+    assert_eq!(summary["generated_audio_s"], 2.5);
+    assert_eq!(summary["measurement_duration_s"], 60.0);
+    assert_eq!(summary["audio_throughput"], 1.25);
+    assert_eq!(summary["aggregate_rtf"], 0.8);
+}
+
 #[test]
 fn html_assets_match_python_when_checkout_present() {
     let py = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

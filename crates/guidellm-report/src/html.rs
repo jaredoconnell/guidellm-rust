@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::{strategy_label_from_strategy, ReportError};
@@ -577,7 +578,81 @@ fn strategy_display(strategy: &Value) -> (String, String, Value, Value) {
 }
 
 /// Expanded per-run detail panels (distributions, modality breakdowns,
-/// per-turn stats) shown when a user drills into a specific run in the report.
+/// Stable row shapes in the `details` view. `serde_json::Map` is a `BTreeMap`,
+/// so `row_value` emits the same key-sorted objects the previous `json!`
+/// construction produced.
+#[derive(Serialize)]
+struct MetricRow {
+    strategy: Value,
+    input_mean: Value,
+    input_p95: Value,
+    output_mean: Value,
+    output_p95: Value,
+}
+
+#[derive(Serialize)]
+struct MetricSection<'a> {
+    key: &'a str,
+    label: &'a str,
+    rows: Vec<MetricRow>,
+}
+
+#[derive(Serialize)]
+struct AudioSummaryRow {
+    strategy: Value,
+    generated_audio_s: Option<f64>,
+    measurement_duration_s: Option<Value>,
+    audio_throughput: Option<f64>,
+    aggregate_rtf: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct ExtraLatencyRow {
+    strategy: Value,
+    tpot_p95_ms: Value,
+    tpot_p99_ms: Value,
+    ttfot_p95_ms: Value,
+    ttfot_p99_ms: Value,
+}
+
+#[derive(Serialize)]
+struct RequestSizeRow {
+    strategy: Value,
+    prompt_tokens_median: Value,
+    prompt_tokens_p95: Value,
+    output_tokens_median: Value,
+    output_tokens_p95: Value,
+}
+
+#[derive(Serialize)]
+struct RttRow {
+    strategy: Value,
+    avg_p95_ms: Value,
+    avg_p99_ms: Value,
+    last_p95_ms: Value,
+    last_p99_ms: Value,
+}
+
+#[derive(Serialize)]
+struct DetailsView {
+    benchmark_count: usize,
+    extra_latency_rows: Vec<ExtraLatencyRow>,
+    modality_sections: Map<String, Value>,
+    request_size_rows: Vec<RequestSizeRow>,
+    rtt_rows: Vec<RttRow>,
+    show_rtt: bool,
+    show_ttfot: bool,
+}
+
+fn row_value<T: Serialize>(row: T) -> Value {
+    serde_json::to_value(row).unwrap_or(Value::Null)
+}
+
+/// Cloned object field, or JSON `null` when it is absent.
+fn field_or_null(value: &Value, key: &str) -> Value {
+    value.get(key).cloned().unwrap_or(Value::Null)
+}
+
 /// Build the `runs[].details` view consumed by the vendored `report.js`.
 ///
 /// Groups metrics by modality and appends audio/summary sections. Keep the
@@ -607,7 +682,7 @@ fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
 
     let mut modality_sections = Map::new();
     for (modality, groups) in MODALITIES {
-        let mut metrics_out = Vec::new();
+        let mut metrics_out: Vec<MetricSection> = Vec::new();
         for (attr, label) in *groups {
             let mut metric_rows = Vec::new();
             for (index, benchmark) in benchmarks.iter().enumerate() {
@@ -619,10 +694,10 @@ fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
                 );
                 let input = stats.get("input").cloned().unwrap_or(Value::Null);
                 let output = stats.get("output").cloned().unwrap_or(Value::Null);
-                let input_mean = input.get("mean").cloned().unwrap_or(Value::Null);
-                let input_p95 = input.get("p95").cloned().unwrap_or(Value::Null);
-                let output_mean = output.get("mean").cloned().unwrap_or(Value::Null);
-                let output_p95 = output.get("p95").cloned().unwrap_or(Value::Null);
+                let input_mean = field_or_null(&input, "mean");
+                let input_p95 = field_or_null(&input, "p95");
+                let output_mean = field_or_null(&output, "mean");
+                let output_p95 = field_or_null(&output, "p95");
                 let values = [&input_mean, &input_p95, &output_mean, &output_p95];
                 let all_null = values.iter().all(|v| v.is_null());
                 let all_zero = values
@@ -631,24 +706,21 @@ fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
                 if all_null || (*modality != "audio" && all_zero) {
                     continue;
                 }
-                let strategy = run
-                    .and_then(|r| r.get("label").or_else(|| r.get("strategy")))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                metric_rows.push(json!({
-                    "strategy": strategy,
-                    "input_mean": input_mean,
-                    "input_p95": input_p95,
-                    "output_mean": output_mean,
-                    "output_p95": output_p95,
-                }));
+                let strategy = run.map(run_label).unwrap_or(Value::Null);
+                metric_rows.push(MetricRow {
+                    strategy,
+                    input_mean,
+                    input_p95,
+                    output_mean,
+                    output_p95,
+                });
             }
             if !metric_rows.is_empty() {
-                metrics_out.push(json!({
-                    "key": attr,
-                    "label": label,
-                    "rows": metric_rows,
-                }));
+                metrics_out.push(MetricSection {
+                    key: attr,
+                    label,
+                    rows: metric_rows,
+                });
             }
         }
         if !metrics_out.is_empty() || *modality == "audio" {
@@ -657,7 +729,7 @@ fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
                 "metrics": metrics_out,
             });
             if *modality == "audio" {
-                let summary_rows: Vec<Value> = benchmarks
+                let summary_rows: Vec<AudioSummaryRow> = benchmarks
                     .iter()
                     .enumerate()
                     .filter_map(|(index, benchmark)| {
@@ -677,21 +749,18 @@ fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
                         if seconds.is_none() && throughput.is_none() && aggregate_rtf.is_none() {
                             return None;
                         }
-                        let strategy = run
-                            .and_then(|r| r.get("label").or_else(|| r.get("strategy")))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        Some(json!({
-                            "strategy": strategy,
-                            "generated_audio_s": seconds,
-                            "measurement_duration_s": benchmark.get("duration"),
-                            "audio_throughput": throughput,
-                            "aggregate_rtf": aggregate_rtf,
-                        }))
+                        let strategy = run.map(run_label).unwrap_or(Value::Null);
+                        Some(AudioSummaryRow {
+                            strategy,
+                            generated_audio_s: seconds,
+                            measurement_duration_s: benchmark.get("duration").cloned(),
+                            audio_throughput: throughput,
+                            aggregate_rtf,
+                        })
                     })
                     .collect();
                 if !summary_rows.is_empty() {
-                    section["summary_rows"] = Value::Array(summary_rows);
+                    section["summary_rows"] = row_value(summary_rows);
                 }
             }
             if section
@@ -708,54 +777,48 @@ fn build_details(benchmarks: &[Value], runs: &[Value]) -> Value {
         }
     }
 
-    let extra_latency_rows: Vec<Value> = runs
+    let extra_latency_rows: Vec<ExtraLatencyRow> = runs
         .iter()
-        .map(|run| {
-            json!({
-                "strategy": run_label(run),
-                "tpot_p95_ms": run.get("tpot_p95_ms").cloned().unwrap_or(Value::Null),
-                "tpot_p99_ms": run.get("tpot_p99_ms").cloned().unwrap_or(Value::Null),
-                "ttfot_p95_ms": run.get("ttfot_p95_ms").cloned().unwrap_or(Value::Null),
-                "ttfot_p99_ms": run.get("ttfot_p99_ms").cloned().unwrap_or(Value::Null),
-            })
+        .map(|run| ExtraLatencyRow {
+            strategy: run_label(run),
+            tpot_p95_ms: field_or_null(run, "tpot_p95_ms"),
+            tpot_p99_ms: field_or_null(run, "tpot_p99_ms"),
+            ttfot_p95_ms: field_or_null(run, "ttfot_p95_ms"),
+            ttfot_p99_ms: field_or_null(run, "ttfot_p99_ms"),
         })
         .collect();
-    let request_size_rows: Vec<Value> = runs
+    let request_size_rows: Vec<RequestSizeRow> = runs
         .iter()
-        .map(|run| {
-            json!({
-                "strategy": run_label(run),
-                "prompt_tokens_median": run.get("prompt_tokens_median").cloned().unwrap_or(Value::Null),
-                "prompt_tokens_p95": run.get("prompt_tokens_p95").cloned().unwrap_or(Value::Null),
-                "output_tokens_median": run.get("output_tokens_median").cloned().unwrap_or(Value::Null),
-                "output_tokens_p95": run.get("output_tokens_p95").cloned().unwrap_or(Value::Null),
-            })
+        .map(|run| RequestSizeRow {
+            strategy: run_label(run),
+            prompt_tokens_median: field_or_null(run, "prompt_tokens_median"),
+            prompt_tokens_p95: field_or_null(run, "prompt_tokens_p95"),
+            output_tokens_median: field_or_null(run, "output_tokens_median"),
+            output_tokens_p95: field_or_null(run, "output_tokens_p95"),
         })
         .collect();
-    let rtt_rows: Vec<Value> = if show_rtt {
+    let rtt_rows: Vec<RttRow> = if show_rtt {
         runs.iter()
-            .map(|run| {
-                json!({
-                    "strategy": run_label(run),
-                    "avg_p95_ms": run.get("rtt_avg_p95_ms").cloned().unwrap_or(Value::Null),
-                    "avg_p99_ms": run.get("rtt_avg_p99_ms").cloned().unwrap_or(Value::Null),
-                    "last_p95_ms": run.get("rtt_last_p95_ms").cloned().unwrap_or(Value::Null),
-                    "last_p99_ms": run.get("rtt_last_p99_ms").cloned().unwrap_or(Value::Null),
-                })
+            .map(|run| RttRow {
+                strategy: run_label(run),
+                avg_p95_ms: field_or_null(run, "rtt_avg_p95_ms"),
+                avg_p99_ms: field_or_null(run, "rtt_avg_p99_ms"),
+                last_p95_ms: field_or_null(run, "rtt_last_p95_ms"),
+                last_p99_ms: field_or_null(run, "rtt_last_p99_ms"),
             })
             .collect()
     } else {
         Vec::new()
     };
 
-    json!({
-        "show_ttfot": show_ttfot,
-        "show_rtt": show_rtt,
-        "modality_sections": modality_sections,
-        "extra_latency_rows": extra_latency_rows,
-        "request_size_rows": request_size_rows,
-        "rtt_rows": rtt_rows,
-        "benchmark_count": benchmarks.len(),
+    row_value(DetailsView {
+        benchmark_count: benchmarks.len(),
+        extra_latency_rows,
+        modality_sections,
+        request_size_rows,
+        rtt_rows,
+        show_rtt,
+        show_ttfot,
     })
 }
 
