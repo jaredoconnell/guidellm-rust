@@ -13,7 +13,7 @@ use guidellm_config::{
 };
 use guidellm_scheduler::{
     closed_loop_ramp, ArrivalPlan, DAGExecutionState, GraphStart, RampScope, Scheduler,
-    StrategyConfig, StrategyStopReason,
+    SchedulerError, StrategyConfig, StrategyStopReason,
 };
 use guidellm_schemas::{
     ConversationEdge, ConversationGraph, ConversationNode, GenerationRequest, GenerationResponse,
@@ -80,14 +80,15 @@ async fn max_requests_exact_count() {
             move || {
                 n += 1;
                 if n > 20 {
-                    None
+                    Ok(None)
                 } else {
-                    Some(one_node())
+                    Ok(Some(one_node()))
                 }
             },
             tx,
         )
-        .await;
+        .await
+        .expect("run");
     assert_eq!(reason, StrategyStopReason::Completed);
     let mut got = 0;
     while rx.try_recv().is_ok() {
@@ -191,7 +192,10 @@ async fn max_requests_is_strict_with_concurrent_graphs() {
             CancellationToken::new(),
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let reason = scheduler.run(|| Some(one_node()), tx).await;
+        let reason = scheduler
+            .run(|| Ok(Some(one_node())), tx)
+            .await
+            .expect("run");
 
         assert_eq!(reason, StrategyStopReason::Completed);
         assert_eq!(
@@ -232,7 +236,10 @@ async fn scope_all_stop_reason() {
     };
     let scheduler = Scheduler::new(backend, &constraints, &strategy, CancellationToken::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let reason = scheduler.run(|| Some(one_node()), tx).await;
+    let reason = scheduler
+        .run(|| Ok(Some(one_node())), tx)
+        .await
+        .expect("run");
     assert_eq!(reason, StrategyStopReason::ConstraintAll);
     assert!(rx.try_recv().is_ok());
     let _ = ProfileArgs::Synchronous {
@@ -278,13 +285,13 @@ fn chain() -> ConversationGraph {
 /// ## WRITTEN BY AI ##
 #[test]
 fn delay_turn_index_and_abort() {
-    let mut state = DAGExecutionState::new(chain());
+    let mut state = DAGExecutionState::new(chain()).expect("valid graph");
     assert_eq!(state.compute_turn_index("a"), 0);
     assert_eq!(state.compute_turn_index("b"), 1);
     let (ready, _) = state.next_node_ready_at().unwrap();
     assert_eq!(ready, "a");
     state.claim_node("a").unwrap();
-    state.mark_completed("a", GenerationRequest::new("a", 1, Some(1)), None);
+    state.mark_completed("a", &GenerationRequest::new("a", 1, Some(1)), None);
     let (child, ready_at) = state.next_node_ready_at().unwrap();
     assert_eq!(child, "b");
     assert!(ready_at > 0.0);
@@ -298,13 +305,38 @@ fn delay_turn_index_and_abort() {
 /// ## WRITTEN BY AI ##
 #[test]
 fn dag_with_requeue_delay_disabled_ignores_parent_delay() {
-    let mut state = DAGExecutionState::with_requeue_delay(chain(), false);
+    let mut state = DAGExecutionState::with_requeue_delay(chain(), false).expect("valid graph");
     state.claim_node("a").unwrap();
-    state.mark_completed("a", GenerationRequest::new("a", 1, Some(1)), None);
+    state.mark_completed("a", &GenerationRequest::new("a", 1, Some(1)), None);
     let (child, ready_at) = state.next_node_ready_at().unwrap();
     assert_eq!(child, "b");
     assert!(ready_at <= unix_now() + 0.001, "ready_at={ready_at}");
     state.claim_node("b").unwrap();
+}
+
+/// Construction rejects dangling edge endpoints and cycles.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn dag_construction_validates_the_graph() {
+    let mut dangling = chain();
+    dangling.edges.push(ConversationEdge {
+        source_node_id: "a".into(),
+        target_node_id: "missing".into(),
+        history_context: HistoryContext::Last,
+    });
+    assert!(DAGExecutionState::new(dangling).is_err());
+
+    let mut cycle = linear_chain(
+        &["a", "b"],
+        &[RequestSettings::default(), RequestSettings::default()],
+    );
+    cycle.edges.push(ConversationEdge {
+        source_node_id: "b".into(),
+        target_node_id: "a".into(),
+        history_context: HistoryContext::Last,
+    });
+    assert!(DAGExecutionState::new(cycle).is_err());
 }
 
 fn linear_chain(ids: &[&str], settings: &[RequestSettings]) -> ConversationGraph {
@@ -385,7 +417,10 @@ async fn constant_rate_paces_each_node() {
         marks
     });
     let mut pending = Some(graph);
-    let reason = scheduler.run(move || pending.take(), tx).await;
+    let reason = scheduler
+        .run(move || Ok(pending.take()), tx)
+        .await
+        .expect("run");
     assert_eq!(reason, StrategyStopReason::Completed);
     let marks = collect.await.unwrap();
     assert_eq!(marks.len(), 3);
@@ -433,7 +468,10 @@ async fn replay_waits_for_trace_time() {
         marks
     });
     let mut pending = vec![early, later, again].into_iter();
-    let reason = scheduler.run(move || pending.next(), tx).await;
+    let reason = scheduler
+        .run(move || Ok(pending.next()), tx)
+        .await
+        .expect("run");
     assert_eq!(reason, StrategyStopReason::Completed);
     let marks = collect.await.unwrap();
     assert_eq!(marks.len(), 3);
@@ -488,10 +526,11 @@ async fn replay_profile_ignores_dataset_requeue_delay() {
     let mut pending = vec![graph].into_iter();
     let reason = tokio::time::timeout(
         Duration::from_secs(2),
-        scheduler.run(move || pending.next(), tx),
+        scheduler.run(move || Ok(pending.next()), tx),
     )
     .await
-    .expect("replay must not wait out a 0.3s dataset delay");
+    .expect("replay must not wait out a 0.3s dataset delay")
+    .expect("run");
     assert_eq!(reason, StrategyStopReason::Completed);
     let marks = collect.await.unwrap();
     assert_eq!(marks.len(), 2);
@@ -582,7 +621,10 @@ async fn users_inter_turn_gap_uses_dataset_delay() {
         marks
     });
     let mut pending = Some(graph);
-    let reason = scheduler.run(move || pending.take(), tx).await;
+    let reason = scheduler
+        .run(move || Ok(pending.take()), tx)
+        .await
+        .expect("run");
     assert_eq!(reason, StrategyStopReason::Completed);
     let marks = collect.await.unwrap();
     assert_eq!(marks.len(), 3);
@@ -684,15 +726,16 @@ async fn users_session_slots_cap_active_graphs() {
         .run(
             move || {
                 if remaining == 0 {
-                    None
+                    Ok(None)
                 } else {
                     remaining -= 1;
-                    Some(two_turn_chain(&format!("g{remaining}")))
+                    Ok(Some(two_turn_chain(&format!("g{remaining}"))))
                 }
             },
             tx,
         )
-        .await;
+        .await
+        .expect("run");
     assert_eq!(reason, StrategyStopReason::Completed);
     let count = collect.await.unwrap();
     assert_eq!(count, 12);
@@ -896,7 +939,7 @@ async fn delayed_timer_does_not_block_unblocked_children() {
     let scheduler = Scheduler::new(backend, &[], &strategy, cancel.clone());
     let (tx, mut rx) = mpsc::unbounded_channel::<RequestResult>();
     let mut pending = vec![stale_timer_graph()].into_iter();
-    let run = tokio::spawn(async move { scheduler.run(move || pending.next(), tx).await });
+    let run = tokio::spawn(async move { scheduler.run(move || Ok(pending.next()), tx).await });
 
     let start = Instant::now();
     let saw_c = tokio::time::timeout(Duration::from_secs(3), async {
@@ -933,7 +976,10 @@ async fn recorded_events(
     let (tx, mut rx) = mpsc::unbounded_channel();
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let mut queue = graphs.into_iter();
-    let reason = scheduler.run(move || queue.next(), tx).await;
+    let reason = scheduler
+        .run(move || Ok(queue.next()), tx)
+        .await
+        .expect("run");
     assert_eq!(reason, StrategyStopReason::Completed);
     drain.await.expect("drain results");
     let recorded = events.lock().expect("recording backend lock");
@@ -1028,7 +1074,10 @@ async fn users_request_cap_limits_branched_session() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let mut pending = Some(branched_graph("branched"));
-        let reason = scheduler.run(move || pending.take(), tx).await;
+        let reason = scheduler
+            .run(move || Ok(pending.take()), tx)
+            .await
+            .expect("run");
         assert_eq!(reason, StrategyStopReason::Completed);
         drain.await.expect("drain results");
         max_in_flight.load(AtomicOrdering::SeqCst)
@@ -1084,14 +1133,15 @@ async fn runtime_metrics_are_collected() {
             move || {
                 n += 1;
                 if n > 10 {
-                    return None;
+                    return Ok(None);
                 }
                 std::thread::sleep(Duration::from_millis(30));
-                Some(one_node())
+                Ok(Some(one_node()))
             },
             tx,
         )
-        .await;
+        .await
+        .expect("run");
     assert_eq!(reason, StrategyStopReason::Completed);
 
     let lags = scheduler.runtime_scheduling_lags();
@@ -1105,4 +1155,81 @@ async fn runtime_metrics_are_collected() {
     let queue = scheduler.runtime_global_queue_depths();
     assert!(!queue.is_empty(), "expected queue depth samples");
     assert!(queue.iter().all(|depth| *depth >= 0.0));
+}
+
+struct PanickingBackend;
+
+#[async_trait]
+impl Backend for PanickingBackend {
+    async fn process_startup(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn process_shutdown(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn validate(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn default_model(&self) -> Option<String> {
+        Some("panic".into())
+    }
+
+    async fn resolve(
+        &self,
+        _request: &GenerationRequest,
+        _info: RequestInfo,
+        _history: &[HistoryMessage],
+        _cancel: CancellationToken,
+    ) -> Result<ResolveOutcome, BackendError> {
+        panic!("backend exploded");
+    }
+}
+
+/// A backend panic fails the strategy instead of reporting completion.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn node_panic_fails_the_run() {
+    let strategy = StrategyConfig {
+        kind: "synchronous".into(),
+        streams: 1,
+        strategy_index: 0,
+        warmup: Default::default(),
+        cooldown: Default::default(),
+        session_limit: None,
+        ramp_scope: RampScope::Requests,
+        arrival: ArrivalPlan::ClosedLoop {
+            permits: Some(1),
+            rampup_duration: 0.0,
+        },
+    };
+    let scheduler = Scheduler::new(
+        Arc::new(PanickingBackend),
+        &[],
+        &strategy,
+        CancellationToken::new(),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut pending = Some(one_node());
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        scheduler.run(move || Ok(pending.take()), tx),
+    )
+    .await
+    .expect("a node panic must not hang the scheduler");
+    match result {
+        Err(SchedulerError::NodePanic {
+            graph,
+            node,
+            message,
+        }) => {
+            assert_eq!(graph, "g");
+            assert_eq!(node, "n");
+            assert!(message.contains("backend exploded"), "{message}");
+        }
+        other => panic!("expected a node panic, got {other:?}"),
+    }
 }

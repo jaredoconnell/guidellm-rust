@@ -8,10 +8,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use guidellm_config::DataArgs;
-use guidellm_data::{open_graph_source, GraphFeed, GraphSource};
+use guidellm_config::{DataArgs, DataLoaderArgs, FileDataArgs};
+use guidellm_data::{open_graph_source, DataError, GraphFeed, GraphSource};
 use guidellm_schemas::{ConversationGraph, ConversationTurnData, GenerationRequest};
 use guidellm_tokenizer::Tokenizer;
+use serde_json::Map;
 
 fn idle_progress() -> Arc<AtomicU64> {
     Arc::new(AtomicU64::new(0))
@@ -32,6 +33,107 @@ fn one_turn(id: &str) -> ConversationGraph {
         )],
     )
     .unwrap()
+}
+
+struct Fails {
+    yielded: bool,
+}
+
+impl GraphSource for Fails {
+    fn next_graph(&mut self) -> Result<Option<ConversationGraph>, DataError> {
+        if self.yielded {
+            return Err(DataError::Message("loader exploded".into()));
+        }
+        self.yielded = true;
+        Ok(Some(one_turn("only")))
+    }
+}
+
+/// A producer error after prefetch must surface as an error, not as end of
+/// input, and a cycling cursor must not restart from the partial cache.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn producer_error_surfaces_instead_of_exhaustion() {
+    for cycle in [false, true] {
+        let mut feed = GraphFeed::spawn(
+            0,
+            4096,
+            cycle,
+            Box::new(Fails { yielded: false }),
+            idle_progress(),
+        );
+        let start = std::time::Instant::now();
+        while !feed.is_finished() && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(feed.is_finished(), "producer did not finish");
+        feed.join();
+        let mut cursor = feed.cursor();
+        assert!(cursor.next_graph().unwrap().is_some());
+        let err = cursor
+            .next_graph()
+            .expect_err("producer error must surface");
+        assert!(matches!(err, DataError::Feed(_)), "{err:?}");
+        assert!(err.to_string().contains("loader exploded"), "{err}");
+        assert!(cursor.next_graph().is_err(), "cycle must not restart");
+    }
+}
+
+/// A `samples` shortfall from the loader reaches the cursor, including when
+/// the cursor is cycling.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn sample_limit_error_surfaces_from_the_cursor() {
+    let path =
+        std::env::temp_dir().join(format!("guidellm-samples-short-{}.csv", std::process::id()));
+    std::fs::write(&path, "prompt\na\nb\n").unwrap();
+    let loader = DataLoaderArgs::Pytorch {
+        samples: 5,
+        shuffle: false,
+        num_workers: 1,
+        prefetch_factor: 4096,
+        min_prefetch: (),
+        buffer_turns: 1024,
+    };
+    let data = [DataArgs::CsvFile(FileDataArgs {
+        path: path.to_string_lossy().into_owned(),
+        load_kwargs: Map::new(),
+    })];
+    let mut status = None;
+    let opened = open_graph_source(
+        &data,
+        None,
+        Some(&loader),
+        Arc::new(WordTokenizer),
+        3,
+        false,
+        &mut status,
+    )
+    .await
+    .unwrap();
+    assert!(opened.cycle);
+    let feed = GraphFeed::spawn(0, 4096, opened.cycle, opened.source, opened.in_progress);
+    let start = std::time::Instant::now();
+    while !feed.is_finished() && start.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(feed.is_finished(), "producer did not finish");
+    let mut cursor = feed.cursor();
+    let mut served = 0;
+    loop {
+        match cursor.next_graph() {
+            Ok(Some(_)) => served += 1,
+            Ok(None) => panic!("sample shortfall must not look like exhaustion"),
+            Err(err) => {
+                assert!(err.to_string().contains("requested 5 samples"), "{err}");
+                break;
+            }
+        }
+    }
+    assert_eq!(served, 2);
+    let _ = std::fs::remove_file(path);
 }
 
 struct Gated {
@@ -99,7 +201,7 @@ fn starvation_warns_when_the_buffer_is_empty() {
     let feed = GraphFeed::spawn(0, 1, false, Box::new(source), idle_progress());
     feed.wait_ready().unwrap();
     let mut cursor = feed.cursor();
-    assert!(cursor.next_graph().is_some());
+    assert!(cursor.next_graph().unwrap().is_some());
     let cursor = Arc::new(Mutex::new(cursor));
     let reader = Arc::clone(&cursor);
     let handle = thread::spawn(move || reader.lock().unwrap().next_graph());
@@ -113,7 +215,7 @@ fn starvation_warns_when_the_buffer_is_empty() {
         *lock.lock().unwrap() = true;
         cv.notify_all();
     }
-    assert!(handle.join().unwrap().is_some());
+    assert!(handle.join().unwrap().unwrap().is_some());
 }
 
 struct Infinite {
@@ -137,7 +239,7 @@ fn indefinite_feed_compacts_consumed_graphs() {
     feed.wait_ready().unwrap();
     let mut cursor = feed.cursor();
     for _ in 0..2000 {
-        assert!(cursor.next_graph().is_some());
+        assert!(cursor.next_graph().unwrap().is_some());
     }
     // At most one compaction batch (256) plus the prefetch window (4) remains.
     assert!(
@@ -235,7 +337,7 @@ async fn streamed_weka_matches_batch_prompts() {
     feed.wait_ready().unwrap();
     let mut cursor = feed.cursor();
     let mut streamed = Vec::new();
-    while let Some(graph) = cursor.next_graph() {
+    while let Some(graph) = cursor.next_graph().unwrap() {
         streamed.push(graph);
     }
     drop(cursor);
@@ -289,7 +391,7 @@ async fn streamed_weka_matches_batch_requeue_delays() {
     feed.wait_ready().unwrap();
     let mut cursor = feed.cursor();
     let mut streamed = Vec::new();
-    while let Some(graph) = cursor.next_graph() {
+    while let Some(graph) = cursor.next_graph().unwrap() {
         streamed.push(graph);
     }
     drop(cursor);
@@ -351,7 +453,7 @@ async fn streamed_weka_matches_batch_max_concurrent_sessions() {
     feed.wait_ready().unwrap();
     let mut cursor = feed.cursor();
     let mut streamed = Vec::new();
-    while let Some(graph) = cursor.next_graph() {
+    while let Some(graph) = cursor.next_graph().unwrap() {
         streamed.push(graph);
     }
     drop(cursor);
@@ -425,11 +527,11 @@ fn oversized_graph_does_not_deadlock_the_buffer() {
     let feed = GraphFeed::spawn(-1, 1, false, Box::new(source), idle_progress());
     feed.wait_ready().unwrap();
     let mut cursor = feed.cursor();
-    let first = cursor.next_graph().expect("first graph");
-    let second = cursor.next_graph().expect("second graph");
+    let first = cursor.next_graph().unwrap().expect("first graph");
+    let second = cursor.next_graph().unwrap().expect("second graph");
     assert_eq!(first.nodes.len(), 3);
     assert_eq!(second.nodes.len(), 5);
-    assert!(cursor.next_graph().is_none());
+    assert!(cursor.next_graph().unwrap().is_none());
 }
 
 /// Dropping the feed must not join a producer blocked inside `next_graph`.
@@ -468,7 +570,7 @@ fn stop_unblocks_a_waiting_cursor() {
     let feed = GraphFeed::spawn(0, 1, false, Box::new(source), idle_progress());
     let mut cursor = feed.cursor();
     let (tx, rx) = mpsc::channel();
-    let reader = thread::spawn(move || tx.send(cursor.next_graph()).unwrap());
+    let reader = thread::spawn(move || tx.send(cursor.next_graph().unwrap()).unwrap());
     thread::sleep(Duration::from_millis(100));
     feed.stop();
     assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_none());
@@ -490,9 +592,9 @@ fn stop_does_not_cycle() {
     feed.wait_ready().unwrap();
     feed.join();
     let mut cursor = feed.cursor();
-    assert!(cursor.next_graph().is_some());
+    assert!(cursor.next_graph().unwrap().is_some());
     feed.stop();
-    assert!(cursor.next_graph().is_none());
+    assert!(cursor.next_graph().unwrap().is_none());
 }
 
 /// `min_prefetch=0` is ready before the producer finishes.
@@ -563,13 +665,13 @@ fn prefetch_factor_caps_ahead_without_gating_ready() {
     thread::sleep(Duration::from_millis(150));
     assert_eq!(feed.produced(), 1);
     let mut cursor = feed.cursor();
-    assert!(cursor.next_graph().is_some());
+    assert!(cursor.next_graph().unwrap().is_some());
     {
         let (lock, cv) = &*release;
         *lock.lock().unwrap() = true;
         cv.notify_all();
     }
-    assert!(cursor.next_graph().is_some());
+    assert!(cursor.next_graph().unwrap().is_some());
 }
 
 /// A wait larger than `prefetch_factor` is not stuck before a cursor exists.

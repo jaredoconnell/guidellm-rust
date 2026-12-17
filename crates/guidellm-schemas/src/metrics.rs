@@ -1076,7 +1076,16 @@ impl MetricsAccumulator {
         window: &MeasurementWindow,
         slo: Option<&GoodputSlo>,
     ) -> CompiledWindow {
-        let in_request = |stats: &&GenerativeRequestStats| {
+        let MetricsAccumulator {
+            terminal,
+            successful_requests,
+            incomplete_requests,
+            errored_requests,
+            defines_arrival_schedule,
+            confidence,
+            ..
+        } = self;
+        let in_request = |stats: &GenerativeRequestStats| {
             event_overlaps(
                 stats.request_start_time,
                 stats.request_end_time,
@@ -1084,29 +1093,24 @@ impl MetricsAccumulator {
                 window.measure_end,
             )
         };
-        let successful: Vec<_> = self
-            .terminal
-            .iter()
-            .filter(|s| s.info.status == RequestStatus::Completed)
-            .filter(in_request)
-            .cloned()
-            .collect();
-        let incomplete: Vec<_> = self
-            .terminal
-            .iter()
-            .filter(|s| {
-                s.info.status == RequestStatus::Cancelled && s.info.timings.resolve_start.is_some()
-            })
-            .filter(in_request)
-            .cloned()
-            .collect();
-        let errored: Vec<_> = self
-            .terminal
-            .iter()
-            .filter(|s| s.info.status == RequestStatus::Errored)
-            .filter(in_request)
-            .cloned()
-            .collect();
+        // Move each in-window record into one status bucket, preserving the
+        // accumulator's completion order.
+        let mut successful = Vec::new();
+        let mut incomplete = Vec::new();
+        let mut errored = Vec::new();
+        for stats in terminal {
+            if !in_request(&stats) {
+                continue;
+            }
+            match stats.info.status {
+                RequestStatus::Completed => successful.push(stats),
+                RequestStatus::Cancelled if stats.info.timings.resolve_start.is_some() => {
+                    incomplete.push(stats);
+                }
+                RequestStatus::Errored => errored.push(stats),
+                _ => {}
+            }
+        }
 
         let ttft = |stats: &GenerativeRequestStats| {
             event_overlaps(
@@ -1133,62 +1137,25 @@ impl MetricsAccumulator {
             )
         };
 
-        let confidence = self.confidence;
         let successful_m = bucket_from(
             &successful,
-            &successful
-                .iter()
-                .filter(|s| ttft(s))
-                .cloned()
-                .collect::<Vec<_>>(),
-            &successful
-                .iter()
-                .filter(|s| ttfot(s))
-                .cloned()
-                .collect::<Vec<_>>(),
-            &successful
-                .iter()
-                .filter(|s| itl(s))
-                .cloned()
-                .collect::<Vec<_>>(),
+            successful.iter().filter(|s| ttft(s)),
+            successful.iter().filter(|s| ttfot(s)),
+            successful.iter().filter(|s| itl(s)),
             confidence,
         );
         let incomplete_m = bucket_from(
             &incomplete,
-            &incomplete
-                .iter()
-                .filter(|s| ttft(s))
-                .cloned()
-                .collect::<Vec<_>>(),
-            &incomplete
-                .iter()
-                .filter(|s| ttfot(s))
-                .cloned()
-                .collect::<Vec<_>>(),
-            &incomplete
-                .iter()
-                .filter(|s| itl(s))
-                .cloned()
-                .collect::<Vec<_>>(),
+            incomplete.iter().filter(|s| ttft(s)),
+            incomplete.iter().filter(|s| ttfot(s)),
+            incomplete.iter().filter(|s| itl(s)),
             confidence,
         );
         let errored_m = bucket_from(
             &errored,
-            &errored
-                .iter()
-                .filter(|s| ttft(s))
-                .cloned()
-                .collect::<Vec<_>>(),
-            &errored
-                .iter()
-                .filter(|s| ttfot(s))
-                .cloned()
-                .collect::<Vec<_>>(),
-            &errored
-                .iter()
-                .filter(|s| itl(s))
-                .cloned()
-                .collect::<Vec<_>>(),
+            errored.iter().filter(|s| ttft(s)),
+            errored.iter().filter(|s| ttfot(s)),
+            errored.iter().filter(|s| itl(s)),
             confidence,
         );
 
@@ -1233,14 +1200,13 @@ impl MetricsAccumulator {
         let (slo_attainment, slo_determined_requests, request_goodput) =
             compile_goodput(slo, &successful, &errored, window);
 
-        let overlapped: Vec<GenerativeRequestStats> = successful
-            .iter()
-            .cloned()
-            .chain(incomplete.iter().cloned())
-            .chain(errored.iter().cloned())
-            .collect();
-        let samples = schedule_samples(&overlapped);
-        let root_dispatch_delay = if self.defines_arrival_schedule {
+        let samples = schedule_samples(
+            successful
+                .iter()
+                .chain(incomplete.iter())
+                .chain(errored.iter()),
+        );
+        let root_dispatch_delay = if defines_arrival_schedule {
             let delays: Vec<f64> = samples
                 .iter()
                 .filter(|sample| sample.preceding_nodes == 0)
@@ -1286,7 +1252,7 @@ impl MetricsAccumulator {
             request_goodput,
             tool_call: ToolCallMetrics::from_successful(&successful),
         };
-        if self.defines_arrival_schedule {
+        if defines_arrival_schedule {
             metrics.request_dispatch_delay =
                 Some(status_dist(&samples, confidence, |s| s.dispatch));
             metrics.request_scheduled_latency =
@@ -1297,9 +1263,9 @@ impl MetricsAccumulator {
                 Some(status_dist(&samples, confidence, |s| s.scheduling));
         }
         let requests = BenchmarkRequests {
-            successful: self.successful_requests,
-            errored: self.errored_requests,
-            incomplete: self.incomplete_requests,
+            successful: successful_requests,
+            errored: errored_requests,
+            incomplete: incomplete_requests,
             total: None,
         };
         CompiledWindow {
@@ -1317,11 +1283,11 @@ impl MetricsAccumulator {
 /// Build a [`StatusMetrics`] for one status, but with ttft/ttfot/itl samples
 /// restricted to requests whose *event* (not whole lifetime) overlaps the
 /// measurement window, since those events can fall outside the request span.
-fn bucket_from(
+fn bucket_from<'a>(
     requests: &[GenerativeRequestStats],
-    ttft: &[GenerativeRequestStats],
-    ttfot: &[GenerativeRequestStats],
-    itl: &[GenerativeRequestStats],
+    ttft: impl Iterator<Item = &'a GenerativeRequestStats>,
+    ttfot: impl Iterator<Item = &'a GenerativeRequestStats>,
+    itl: impl Iterator<Item = &'a GenerativeRequestStats>,
     confidence: Option<f64>,
 ) -> StatusMetrics {
     let mut bucket = BucketAcc::default();
@@ -1395,6 +1361,12 @@ fn token_weight_in_window<'a>(
 /// Estimate how many of a request's output tokens were generated inside
 /// `window`, by assuming tokens are evenly spaced between the first and last
 /// token iteration timestamps (matching Python's linspace-based estimate).
+///
+/// Mirrors `output_tokens_timings` in Python
+/// (`guidellm/schemas/base/request_stats.py`): without iteration data, or with
+/// a single iteration, every output token is counted at `last_token_iteration`
+/// (falling back to `request_end_time`). Only multi-iteration requests are
+/// spread between the first and last timestamp.
 fn output_tokens_inside(stats: &GenerativeRequestStats, window: &MeasurementWindow) -> f64 {
     let tokens = stats.output_tokens.unwrap_or(0) as f64;
     let first = stats.info.timings.first_token_iteration;
@@ -1408,12 +1380,13 @@ fn output_tokens_inside(stats: &GenerativeRequestStats, window: &MeasurementWind
         return 0.0;
     };
     let inside = |t: f64| t >= window.measure_start && t <= window.measure_end;
-    let Some(first) = first.filter(|_| iters > 1) else {
+    // Python's single-timing case: count everything at the last token.
+    if iters <= 1 {
+        return if inside(last) { tokens } else { 0.0 };
+    }
+    let Some(first) = first else {
         return if inside(last) { tokens } else { 0.0 };
     };
-    if iters == 1 {
-        return if inside(first) { tokens } else { 0.0 };
-    }
     // Evenly space iterations from first to last, matching Python linspace.
     let mut sum = 0.0;
     let per = if tokens > 1.0 {
@@ -1458,9 +1431,10 @@ fn compile_goodput(
 
 /// Flatten per-request stats into the lightweight [`ScheduleSample`] rows used
 /// by [`status_dist`] and [`compile_turns`] for status/turn-bucketed distributions.
-fn schedule_samples(stats: &[GenerativeRequestStats]) -> Vec<ScheduleSample> {
+fn schedule_samples<'a>(
+    stats: impl Iterator<Item = &'a GenerativeRequestStats>,
+) -> Vec<ScheduleSample> {
     stats
-        .iter()
         .map(|stats| ScheduleSample {
             successful: stats.info.status == RequestStatus::Completed,
             errored: stats.info.status == RequestStatus::Errored,
@@ -2114,6 +2088,7 @@ fn compile_turns(samples: &[ScheduleSample]) -> Option<Vec<TurnMetrics>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{GenerationRequest, GenerationResponse, RequestInfo};
     use serde_json::json;
 
     fn approx(left: f64, right: f64) {
@@ -2287,6 +2262,113 @@ mod tests {
     fn t_ppf_is_exact_for_small_samples() {
         assert!(t_ppf(0.975, 1.0) > 12.0);
         assert!(t_ppf(0.975, 2.0) > 4.3);
+    }
+
+    fn output_stats(
+        tokens: u64,
+        first: Option<f64>,
+        last: Option<f64>,
+        iters: u64,
+        end: Option<f64>,
+    ) -> GenerativeRequestStats {
+        let mut stats = stats(None, None, None);
+        stats.output_tokens = Some(tokens);
+        stats.request_start_time = Some(0.0);
+        stats.request_end_time = end;
+        stats.info.timings.first_token_iteration = first;
+        stats.info.timings.last_token_iteration = last;
+        stats.info.timings.token_iterations = iters;
+        stats
+    }
+
+    /// Single-iteration requests count all output tokens at the last token
+    /// timestamp, matching Python's `output_tokens_timings`.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn output_tokens_single_iteration_uses_the_last_timestamp() {
+        let window = MeasurementWindow {
+            request_start: 0.0,
+            request_end: 10.0,
+            measure_start: 2.0,
+            measure_end: 4.0,
+        };
+        // Distinct first/last timestamps: Python uses `last`, not `first`.
+        let stats = output_stats(5, Some(9.0), Some(3.0), 1, Some(10.0));
+        approx(output_tokens_inside(&stats, &window), 5.0);
+
+        let outside = output_stats(5, Some(9.0), Some(9.0), 1, Some(10.0));
+        approx(output_tokens_inside(&outside, &window), 0.0);
+
+        let no_iterations = output_stats(5, None, None, 0, Some(3.0));
+        approx(output_tokens_inside(&no_iterations, &window), 5.0);
+    }
+
+    /// Multi-iteration requests spread tokens evenly from first to last.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn output_tokens_multi_iteration_uses_linspace() {
+        let window = MeasurementWindow {
+            request_start: 0.0,
+            request_end: 10.0,
+            measure_start: 2.0,
+            measure_end: 4.0,
+        };
+        let stats = output_stats(11, Some(0.0), Some(10.0), 11, Some(10.0));
+        // Iterations at t = 0..10; only t = 2, 3, 4 fall inside the window.
+        approx(output_tokens_inside(&stats, &window), 3.0);
+    }
+
+    fn request_result(
+        request_id: &str,
+        status: RequestStatus,
+        start: f64,
+        end: f64,
+    ) -> RequestResult {
+        let mut info = RequestInfo {
+            status,
+            ..Default::default()
+        };
+        info.timings.resolve_start = Some(start);
+        info.timings.request_start = Some(start);
+        info.timings.request_end = Some(end);
+        info.timings.first_token_iteration = Some(start + 0.5);
+        info.timings.first_output_token_iteration = Some(start + 0.5);
+        info.timings.last_token_iteration = Some(end);
+        info.timings.token_iterations = 2;
+        let mut request = GenerationRequest::new(request_id, 1, Some(1));
+        request.request_id = request_id.to_string();
+        RequestResult {
+            request,
+            response: Some(GenerationResponse::default()),
+            info,
+            request_args: None,
+        }
+    }
+
+    /// Compilation keeps per-status ordering and trims whole requests by span.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn compile_window_preserves_status_order_and_filters_requests() {
+        let mut accumulator = MetricsAccumulator::new(false);
+        accumulator.update(&request_result("a", RequestStatus::Completed, 0.0, 1.0));
+        accumulator.update(&request_result("b", RequestStatus::Completed, 2.0, 3.0));
+        accumulator.update(&request_result("c", RequestStatus::Errored, 3.0, 4.0));
+        let window = MeasurementWindow {
+            request_start: 0.0,
+            request_end: 4.0,
+            measure_start: 2.5,
+            measure_end: 3.5,
+        };
+        let compiled = accumulator.compile_window(&window, None);
+        assert_eq!(compiled.metric_requests.successful.len(), 1);
+        assert_eq!(compiled.metric_requests.successful[0].request_id, "b");
+        assert_eq!(compiled.metric_requests.errored.len(), 1);
+        assert_eq!(compiled.metric_requests.errored[0].request_id, "c");
+        assert_eq!(compiled.metrics.successful.request_count, 1);
+        assert_eq!(compiled.metrics.total.request_count, 2);
     }
 
     /// Mean confidence intervals match the Python implementation for

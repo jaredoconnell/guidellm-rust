@@ -18,7 +18,9 @@ use guidellm_data::{open_graph_source, FeedControl, GraphFeed, LoadStatus};
 use guidellm_report::{
     load_report_for_export, write_outputs, GenerativeBenchmark, GenerativeBenchmarksReport,
 };
-use guidellm_scheduler::{ArrivalPlan, Scheduler, StrategyConfig, StrategyStopReason};
+use guidellm_scheduler::{
+    ArrivalPlan, Scheduler, SchedulerError, StrategyConfig, StrategyStopReason,
+};
 use guidellm_schemas::{CompiledWindow, MetricsAccumulator};
 use guidellm_tokenizer::{HfTokenizer, Tokenizer};
 use thiserror::Error;
@@ -286,8 +288,7 @@ pub async fn benchmark_with_deps(
         let samples = scenario.spec.data_samples();
         (samples > 0).then_some(samples as usize)
     };
-    let schedule = trim_offsets(&opened.start_offsets, sample_cap).to_vec();
-    let replay_offsets = schedule.clone();
+    let replay_offsets = trim_offsets(&opened.start_offsets, sample_cap).to_vec();
     let indefinite = opened.indefinite;
     let feed = GraphFeed::spawn(
         0,
@@ -330,7 +331,7 @@ pub async fn benchmark_with_deps(
         let choice = resolve_profile_prefetch(
             scenario.spec.min_prefetch(),
             single_trace,
-            &schedule,
+            &replay_offsets,
             horizon,
             request_prefetch_count(&scenario.spec.constraints, strategy_index),
         )
@@ -439,7 +440,9 @@ pub async fn benchmark_with_deps(
             move || {
                 tokio::task::block_in_place(|| match finite.as_mut() {
                     Some(sequence) => {
-                        let graph = sequence.next_graph();
+                        let graph = sequence
+                            .next_graph()
+                            .map_err(|err| SchedulerError::Data(err.to_string()))?;
                         match &graph {
                             Some(_) => {
                                 graphs_taken += 1;
@@ -449,9 +452,9 @@ pub async fn benchmark_with_deps(
                             }
                             None => exhaustion_flag.store(true, Ordering::SeqCst),
                         }
-                        graph
+                        Ok(graph)
                     }
-                    None => None,
+                    None => Ok(None),
                 })
             }
         };
@@ -459,7 +462,17 @@ pub async fn benchmark_with_deps(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let stop_reason = scheduler.run(next_graph, tx).await;
+        let stop_reason = match scheduler.run(next_graph, tx).await {
+            Ok(reason) => reason,
+            Err(error) => {
+                // Drain the result channel before returning so the consumer
+                // task exits with the scheduler.
+                let _ = consumer.await;
+                return Err(BenchmarkError::Message(format!(
+                    "strategy '{strategy_label}' failed: {error}"
+                )));
+            }
+        };
         let generation_delay = guidellm_schemas::PyDistribution::from_samples(
             &scheduler.generation_delays(),
             scenario.spec.metrics.confidence,

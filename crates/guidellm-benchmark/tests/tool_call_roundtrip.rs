@@ -106,9 +106,9 @@ async fn synthetic_tool_call_round_trip() {
     let live_id = first.response.tool_calls.as_ref().unwrap()[0].id.clone();
     assert_eq!(live_id, "call_mock");
 
-    let mut state = DAGExecutionState::new(graph.clone());
+    let mut state = DAGExecutionState::new(graph.clone()).expect("valid graph");
     state.claim_node("main_0").unwrap();
-    state.mark_completed("main_0", call, Some(first.response));
+    state.mark_completed("main_0", &call, Some(&first.response));
     let history: Vec<HistoryMessage> = state.assemble_history("main_0_tool");
     let injection = graph.nodes.get("main_0_tool").unwrap().request.clone();
     let second = backend

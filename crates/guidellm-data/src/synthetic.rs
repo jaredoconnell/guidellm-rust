@@ -21,6 +21,10 @@ use crate::{sample_optional_delay, IntegerRangeSampler};
 pub enum DataError {
     #[error("{0}")]
     Message(String),
+    /// Typed producer error retained by the shared feed and surfaced to the
+    /// cursor, so a background dataset failure is not mistaken for exhaustion.
+    #[error("{0}")]
+    Feed(Arc<DataError>),
     #[error(transparent)]
     Tokenizer(#[from] guidellm_tokenizer::TokenizerError),
     #[error(transparent)]

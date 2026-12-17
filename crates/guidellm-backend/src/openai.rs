@@ -110,15 +110,69 @@ fn decode_error_body(raw: &[u8]) -> String {
 }
 
 /// Read at most [`ERROR_BODY_LIMIT`] bytes from a non-success response.
+///
+/// Each chunk is truncated to the remaining limit so an oversized body is not
+/// copied in full. A read failure is logged and ends the best-effort read.
 async fn read_error_body(resp: &mut reqwest::Response) -> String {
     let mut raw = Vec::with_capacity(ERROR_BODY_LIMIT);
     while raw.len() < ERROR_BODY_LIMIT {
         match resp.chunk().await {
-            Ok(Some(chunk)) => raw.extend_from_slice(&chunk),
-            Ok(None) | Err(_) => break,
+            Ok(Some(chunk)) => {
+                let remaining = ERROR_BODY_LIMIT - raw.len();
+                raw.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                debug!(error = %err, "error response body read failed");
+                break;
+            }
         }
     }
     decode_error_body(&raw)
+}
+
+/// Outcome of sending a request while racing cancellation.
+enum Sent {
+    Response(reqwest::Response),
+    Cancelled,
+}
+
+/// Send `req`, returning `Cancelled` instead of waiting when the token fires.
+async fn send_with_cancel(
+    req: reqwest::RequestBuilder,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Sent, BackendError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(Sent::Cancelled),
+        response = req.send() => Ok(Sent::Response(response.map_err(|e| http_error(&e))?)),
+    }
+}
+
+/// Non-success handling shared by streaming and non-streaming responses.
+enum StatusCheck {
+    Success,
+    Error(String),
+    Cancelled,
+}
+
+/// Classify `resp`; for a non-success status, read the (truncated) body while
+/// honoring cancellation.
+async fn check_status(
+    resp: &mut reqwest::Response,
+    cancel: &tokio_util::sync::CancellationToken,
+    url: &str,
+) -> StatusCheck {
+    let status = resp.status();
+    if status.is_success() {
+        return StatusCheck::Success;
+    }
+    let body = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return StatusCheck::Cancelled,
+        body = read_error_body(resp) => body,
+    };
+    StatusCheck::Error(status_error_with_body(status, url, &body))
 }
 
 /// Human-readable status error in the same shape as httpx's
@@ -1039,6 +1093,57 @@ fn stream_error_message(error: &Value) -> String {
         .or_else(|| error.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| error.to_string())
+}
+
+/// Token/request arrival timings produced by a streaming decoder.
+#[derive(Clone, Copy, Default)]
+struct StreamTimings {
+    first_token_iteration: Option<f64>,
+    first_output_token_iteration: Option<f64>,
+    last_token_iteration: Option<f64>,
+    token_iterations: u64,
+    request_iterations: u64,
+    first_request_iteration: Option<f64>,
+    last_request_iteration: Option<f64>,
+}
+
+/// Terminal result of a streaming decoder, before `RequestInfo` is filled in.
+struct StreamResult {
+    response: GenerationResponse,
+    status: RequestStatus,
+    error: Option<String>,
+    timings: StreamTimings,
+}
+
+impl StreamResult {
+    /// A result with no token timings (raw-byte and speech streams).
+    fn without_token_timings(
+        response: GenerationResponse,
+        status: RequestStatus,
+        error: Option<String>,
+        timings: StreamTimings,
+    ) -> Self {
+        Self {
+            response,
+            status,
+            error,
+            timings,
+        }
+    }
+}
+
+impl StreamState {
+    fn timing_snapshot(&self) -> StreamTimings {
+        StreamTimings {
+            first_token_iteration: self.first_token_at,
+            first_output_token_iteration: self.first_output_token_at,
+            last_token_iteration: self.last_token_at,
+            token_iterations: self.token_iterations,
+            request_iterations: self.request_iterations,
+            first_request_iteration: self.first_request_iteration,
+            last_request_iteration: self.last_request_iteration,
+        }
+    }
 }
 
 /// Accumulates a streamed response (SSE lines) into text, tool calls, usage,
@@ -2363,10 +2468,9 @@ impl Backend for OpenaiHttpBackend {
 
         if !prepared.stream {
             info.timings.request_start = Some(now());
-            let send = req.send();
-            let mut resp = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
+            let mut resp = match send_with_cancel(req, &cancel).await? {
+                Sent::Response(resp) => resp,
+                Sent::Cancelled => {
                     info.status = RequestStatus::Cancelled;
                     info.timings.resolve_end = Some(now());
                     return Ok(ResolveOutcome {
@@ -2375,36 +2479,33 @@ impl Backend for OpenaiHttpBackend {
                             ..Default::default()
                         },
                         info,
-                        request_args: request_args.clone(),
+                        request_args,
                     });
                 }
-                r = send => r.map_err(|e| http_error(&e))?,
             };
-            let status = resp.status();
-            if !status.is_success() {
-                let body = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        info.status = RequestStatus::Cancelled;
-                        info.timings.request_end = Some(now());
-                        info.timings.resolve_end = Some(now());
-                        return Ok(ResolveOutcome {
-                            response: GenerationResponse::default(),
-                            info,
-                            request_args: request_args.clone(),
-                        });
-                    }
-                    body = read_error_body(&mut resp) => body,
-                };
-                info.timings.request_end = Some(now());
-                info.timings.resolve_end = Some(now());
-                info.status = RequestStatus::Errored;
-                info.error = Some(status_error_with_body(status, &url, &body));
-                return Ok(ResolveOutcome {
-                    response: GenerationResponse::default(),
-                    info,
-                    request_args: request_args.clone(),
-                });
+            match check_status(&mut resp, &cancel, &url).await {
+                StatusCheck::Success => {}
+                StatusCheck::Cancelled => {
+                    info.status = RequestStatus::Cancelled;
+                    info.timings.request_end = Some(now());
+                    info.timings.resolve_end = Some(now());
+                    return Ok(ResolveOutcome {
+                        response: GenerationResponse::default(),
+                        info,
+                        request_args,
+                    });
+                }
+                StatusCheck::Error(message) => {
+                    info.timings.request_end = Some(now());
+                    info.timings.resolve_end = Some(now());
+                    info.status = RequestStatus::Errored;
+                    info.error = Some(message);
+                    return Ok(ResolveOutcome {
+                        response: GenerationResponse::default(),
+                        info,
+                        request_args,
+                    });
+                }
             }
             let headers = lower_headers(resp.headers());
             // Body download is part of the request; honor cancellation while
@@ -2421,7 +2522,7 @@ impl Backend for OpenaiHttpBackend {
                             ..Default::default()
                         },
                         info,
-                        request_args: request_args.clone(),
+                        request_args,
                     });
                 }
                 raw = resp.bytes() => raw.map_err(|e| http_error(&e))?,
@@ -2445,7 +2546,7 @@ impl Backend for OpenaiHttpBackend {
                         ..Default::default()
                     },
                     info,
-                    request_args: request_args.clone(),
+                    request_args,
                 });
             }
 
@@ -2460,7 +2561,7 @@ impl Backend for OpenaiHttpBackend {
                     return Ok(ResolveOutcome {
                         response: GenerationResponse::default(),
                         info,
-                        request_args: request_args.clone(),
+                        request_args,
                     });
                 }
             }
@@ -2487,7 +2588,7 @@ impl Backend for OpenaiHttpBackend {
                     return Ok(ResolveOutcome {
                         response: GenerationResponse::default(),
                         info,
-                        request_args: request_args.clone(),
+                        request_args,
                     });
                 }
             };
@@ -2498,7 +2599,7 @@ impl Backend for OpenaiHttpBackend {
                 return Ok(ResolveOutcome {
                     response: GenerationResponse::default(),
                     info,
-                    request_args: request_args.clone(),
+                    request_args,
                 });
             }
             info.status = RequestStatus::Completed;
@@ -2519,16 +2620,15 @@ impl Backend for OpenaiHttpBackend {
             return Ok(ResolveOutcome {
                 response,
                 info,
-                request_args: request_args.clone(),
+                request_args,
             });
         }
 
         // Streaming path with cancel-safe partial compile.
         info.timings.request_start = Some(now());
-        let send = req.send();
-        let mut resp = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
+        let mut resp = match send_with_cancel(req, &cancel).await? {
+            Sent::Response(resp) => resp,
+            Sent::Cancelled => {
                 info.status = RequestStatus::Cancelled;
                 info.timings.resolve_end = Some(now());
                 return Ok(ResolveOutcome {
@@ -2537,437 +2637,76 @@ impl Backend for OpenaiHttpBackend {
                         ..Default::default()
                     },
                     info,
-                    request_args: request_args.clone(),
+                    request_args,
                 });
             }
-            r = send => r.map_err(|e| http_error(&e))?,
         };
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = read_error_body(&mut resp).await;
-            info.status = RequestStatus::Errored;
-            info.error = Some(status_error_with_body(status, &url, &body));
-            info.timings.request_end = Some(now());
-            info.timings.resolve_end = Some(now());
-            return Ok(ResolveOutcome {
-                response: GenerationResponse::default(),
-                info,
-                request_args: request_args.clone(),
-            });
-        }
-
-        if prepared.stream_mode == StreamMode::RawBytes {
-            let start = info.timings.request_start.unwrap_or_else(now);
-            let headers = lower_headers(resp.headers());
-            let mut byte_stream = resp.bytes_stream();
-            let mut chunks: Vec<CapturedChunk> = Vec::new();
-            let mut cancelled = false;
-            let mut first_iteration = None;
-            let mut last_iteration = None;
-            let mut iterations = 0u64;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        cancelled = true;
-                        break;
-                    }
-                    next = byte_stream.next() => {
-                        match next {
-                            Some(Ok(chunk)) => {
-                                if chunk.is_empty() {
-                                    continue;
-                                }
-                                let iter_time = now();
-                                first_iteration.get_or_insert(iter_time);
-                                last_iteration = Some(iter_time);
-                                iterations += 1;
-                                chunks.push(CapturedChunk {
-                                    arrival_s: (iter_time - start).max(0.0),
-                                    data: chunk,
-                                });
-                            }
-                            Some(Err(err)) => {
-                                if cancel.is_cancelled() {
-                                    cancelled = true;
-                                } else {
-                                    info.status = RequestStatus::Errored;
-                                    info.error = Some(error_chain(&err));
-                                }
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                }
+        match check_status(&mut resp, &cancel, &url).await {
+            StatusCheck::Success => {}
+            StatusCheck::Cancelled => {
+                info.status = RequestStatus::Cancelled;
+                info.timings.request_end = Some(now());
+                info.timings.resolve_end = Some(now());
+                return Ok(ResolveOutcome {
+                    response: GenerationResponse::default(),
+                    info,
+                    request_args,
+                });
             }
-            let total_bytes: usize = chunks.iter().map(|chunk| chunk.data.len()).sum();
-            info.timings.request_end = Some(now());
-            info.timings.resolve_end = Some(now());
-            info.timings.first_request_iteration = first_iteration;
-            info.timings.last_request_iteration = last_iteration;
-            info.timings.request_iterations = iterations;
-            // Raw streaming carries no usage event/headers upstream; leave
-            // input tokens to the request estimate so prompt accounting works.
-            let input = UsageMetrics::default();
-            let output = UsageMetrics {
-                audio_bytes: Some(total_bytes as u64),
-                ..Default::default()
-            };
-            let capture = prepared
-                .audio
-                .capture(CaptureMode::Raw { chunks, headers }, true);
-            if info.status != RequestStatus::Errored {
-                info.status = if cancelled {
-                    RequestStatus::Cancelled
-                } else {
-                    RequestStatus::Completed
-                };
-            }
-            return Ok(ResolveOutcome {
-                response: GenerationResponse {
-                    request_id: Some(request.request_id.clone()),
-                    input_metrics: input,
-                    output_metrics: output,
-                    output_policy: prepared.output_policy,
-                    audio_capture: Some(capture),
-                    ..Default::default()
-                },
-                info,
-                request_args,
-            });
-        }
-
-        if format == RequestFormat::AudioSpeech {
-            let start = info.timings.request_start.unwrap_or_else(now);
-            let mut byte_stream = resp.bytes_stream();
-            // Keep raw bytes: a multi-byte UTF-8 character can be split across
-            // TCP chunks, and decoding each chunk separately corrupts it.
-            let mut buf: Vec<u8> = Vec::new();
-            let mut events = Vec::new();
-            let mut usage = None;
-            let mut duration = None;
-            let mut cancelled = false;
-            let mut error = None;
-            let mut first_iteration = None;
-            let mut last_iteration = None;
-            let mut iterations = 0u64;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        cancelled = true;
-                        break;
-                    }
-                    next = byte_stream.next() => {
-                        match next {
-                            Some(Ok(chunk)) => {
-                                let iter_time = now();
-                                first_iteration.get_or_insert(iter_time);
-                                last_iteration = Some(iter_time);
-                                iterations += 1;
-                                buf.extend_from_slice(&chunk);
-                                let mut consumed = 0;
-                                let mut terminal = false;
-                                while let Some(idx) =
-                                    buf[consumed..].iter().position(|byte| *byte == b'\n')
-                                {
-                                    let line_end = consumed + idx;
-                                    let Ok(line) = std::str::from_utf8(&buf[consumed..line_end])
-                                    else {
-                                        error =
-                                            Some("invalid UTF-8 in audio SSE stream".into());
-                                        terminal = true;
-                                        break;
-                                    };
-                                    consumed = line_end + 1;
-                                    match speech_sse_event(line) {
-                                        Ok(Some(SpeechEvent::Delta {
-                                            audio_base64,
-                                            format,
-                                            sample_rate,
-                                            channels,
-                                        })) => events.push(CapturedEvent::SpeechDelta {
-                                            arrival_s: (iter_time - start).max(0.0),
-                                            audio_base64,
-                                            format,
-                                            sample_rate,
-                                            channels,
-                                        }),
-                                        Ok(Some(SpeechEvent::Done {
-                                            usage: stream_usage,
-                                            duration: stream_duration,
-                                        })) => {
-                                            usage = stream_usage.clone();
-                                            duration = stream_duration;
-                                            events.push(CapturedEvent::SpeechDone {
-                                                usage: stream_usage,
-                                                duration: stream_duration,
-                                            });
-                                            terminal = true;
-                                            break;
-                                        }
-                                        Ok(Some(SpeechEvent::DoneMarker)) => {
-                                            terminal = true;
-                                            break;
-                                        }
-                                        Ok(None) => {}
-                                        Err(message) => {
-                                            error = Some(message);
-                                            terminal = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                buf.drain(..consumed);
-                                if terminal {
-                                    break;
-                                }
-                            }
-                            Some(Err(err)) => {
-                                if cancel.is_cancelled() {
-                                    cancelled = true;
-                                } else {
-                                    error = Some(error_chain(&err));
-                                }
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-            info.timings.request_end = Some(now());
-            info.timings.resolve_end = Some(now());
-            info.timings.first_request_iteration = first_iteration;
-            info.timings.last_request_iteration = last_iteration;
-            info.timings.request_iterations = iterations;
-            let (input, output) = speech_stream_usage(usage.as_ref(), duration, None);
-            let capture = prepared.audio.capture(CaptureMode::Sse { events }, true);
-            if let Some(message) = error {
+            StatusCheck::Error(message) => {
                 info.status = RequestStatus::Errored;
                 info.error = Some(message);
-            } else {
-                info.status = if cancelled {
-                    RequestStatus::Cancelled
-                } else {
-                    RequestStatus::Completed
-                };
-            }
-            return Ok(ResolveOutcome {
-                response: GenerationResponse {
-                    request_id: Some(request.request_id.clone()),
-                    input_metrics: input,
-                    output_metrics: output,
-                    output_policy: prepared.output_policy,
-                    audio_capture: Some(capture),
-                    ..Default::default()
-                },
-                info,
-                request_args,
-            });
-        }
-
-        let mut state = StreamState {
-            request_start: info.timings.request_start,
-            audio_requested: prepared.audio.audio_requested,
-            ..Default::default()
-        };
-        let mut byte_stream = resp.bytes_stream();
-        // Raw bytes preserve multi-byte characters split across chunks; only
-        // complete `\n`-terminated lines are decoded as UTF-8.
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut cancelled = false;
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    cancelled = true;
-                    break;
-                }
-                next = byte_stream.next() => {
-                    match next {
-                        Some(Ok(chunk)) => {
-                            let iter_time = now();
-                            state.first_request_iteration.get_or_insert(iter_time);
-                            state.last_request_iteration = Some(iter_time);
-                            state.request_iterations += 1;
-                            state.arrival_s = (iter_time
-                                - state.request_start.unwrap_or(iter_time))
-                            .max(0.0);
-                            buffer.extend_from_slice(&chunk);
-                            // Scan with a cursor and drain all fully-consumed
-                            // lines once per chunk, instead of once per line.
-                            let mut consumed = 0;
-                            while let Some(idx) =
-                                buffer[consumed..].iter().position(|byte| *byte == b'\n')
-                            {
-                                let line_end = consumed + idx;
-                                let completed = match std::str::from_utf8(
-                                    &buffer[consumed..line_end],
-                                ) {
-                                    Ok(line) => state.add_line(line, format),
-                                    Err(_) => Err("stream is not valid UTF-8"),
-                                };
-                                let completed = match completed {
-                                    Ok(completed) => completed,
-                                    Err(message) => {
-                                        info.timings.request_end = Some(now());
-                                        info.timings.resolve_end = Some(now());
-                                        apply_stream_timings(&mut info, &state);
-                                        info.status = RequestStatus::Errored;
-                                        info.error = Some(message.to_string());
-                                        let (response, _) = state.into_response(
-                                            request,
-                                            history,
-                                            usage_style,
-                                            &prepared.audio,
-                                            prepared.output_policy,
-                                        );
-                                        return Ok(ResolveOutcome {
-                                            response,
-                                            info,
-                                            request_args,
-                                        });
-                                    }
-                                };
-                                consumed = line_end + 1;
-                                if completed {
-                                    // Stream completed; `buffer` is dropped on
-                                    // return, so no need to drain it.
-                                    info.timings.request_end = Some(now());
-                                    apply_stream_timings(&mut info, &state);
-                                    let terminal_error = state.terminal_error.take();
-                                    let (mut response, compile_error) = state.into_response(
-                                        request,
-                                        history,
-                                        usage_style,
-                                        &prepared.audio,
-                                        prepared.output_policy,
-                                    );
-                                    let validation_error =
-                                        validate_transcription_response(format, &response)
-                                            .err();
-                                    let error = terminal_error.or(compile_error).or(validation_error);
-                                    match error {
-                                        Some(message) => {
-                                            info.status = RequestStatus::Errored;
-                                            info.error = Some(message);
-                                            response = GenerationResponse::default();
-                                        }
-                                        None => info.status = RequestStatus::Completed,
-                                    }
-                                    info.timings.resolve_end = Some(now());
-                                    if info.status == RequestStatus::Completed {
-                                        apply_missing_tool_call(
-                                            &mut info,
-                                            request,
-                                            &response,
-                                            &self.args.tool_call_missing_behavior,
-                                        );
-                                    }
-                                    return Ok(ResolveOutcome {
-                                        response,
-                                        info,
-                                        request_args,
-                                    });
-                                }
-                            }
-                            buffer.drain(..consumed);
-                        }
-                        Some(Err(e)) => {
-                            if cancel.is_cancelled() {
-                                cancelled = true;
-                                break;
-                            }
-                            warn!(error = %e, "stream read error");
-                            info.status = RequestStatus::Errored;
-                            info.error = Some(error_chain(&e));
-                            info.timings.request_end = Some(now());
-                            info.timings.resolve_end = Some(now());
-                            apply_stream_timings(&mut info, &state);
-                            let (response, _) = state.into_response(
-                                request,
-                                history,
-                                usage_style,
-                                &prepared.audio,
-                                prepared.output_policy,
-                            );
-                            return Ok(ResolveOutcome {
-                                response,
-                                info,
-                                request_args: request_args.clone(),
-                            });
-                        }
-                        None => break,
-                    }
-                }
+                info.timings.request_end = Some(now());
+                info.timings.resolve_end = Some(now());
+                return Ok(ResolveOutcome {
+                    response: GenerationResponse::default(),
+                    info,
+                    request_args,
+                });
             }
         }
 
-        // Process any remaining buffered lines. A trailing partial byte
-        // sequence means the stream ended mid-character, which is a contract
-        // violation rather than something to decode lossily.
-        let mut contract_error = None;
-        match std::str::from_utf8(&buffer) {
-            Ok(tail) => {
-                for line in tail.lines() {
-                    match state.add_line(line, format) {
-                        Ok(true) => break,
-                        Ok(false) => {}
-                        Err(message) => {
-                            contract_error = Some(message);
-                            break;
-                        }
-                    }
-                }
-            }
-            Err(_) => contract_error = Some("stream is not valid UTF-8"),
-        }
-
-        apply_stream_timings(&mut info, &state);
-        info.timings.request_end = Some(now());
-        info.timings.resolve_end = Some(now());
-
-        // Capture terminal state before `into_response` consumes `state`.
-        let stream_done = state.stream_done;
-        let terminal_error = state.terminal_error.take();
-        // Critical: compile partial usage before surfacing cancel.
-        let (mut response, compile_error) = state.into_response(
-            request,
-            history,
-            usage_style,
-            &prepared.audio,
-            prepared.output_policy,
-        );
-        if let Some(message) = contract_error {
-            info.status = RequestStatus::Errored;
-            info.error = Some(message.to_string());
-        } else if let Some(message) = terminal_error {
-            info.status = RequestStatus::Errored;
-            info.error = Some(message);
-        } else if cancelled || cancel.is_cancelled() {
-            debug!(
-                tokens = ?response.output_metrics.text_tokens,
-                "compiled partial streaming response on cancel"
-            );
-            info.status = RequestStatus::Cancelled;
-        } else if let Some(message) = compile_error {
-            info.status = RequestStatus::Errored;
-            info.error = Some(message);
-            response = GenerationResponse::default();
-        } else if !stream_done {
-            // A stream that merely stops is not a successful completion.
-            info.status = RequestStatus::Errored;
-            info.error = Some("stream ended without a terminal event".into());
-        } else if let Err(message) = validate_transcription_response(format, &response) {
-            info.status = RequestStatus::Errored;
-            info.error = Some(message);
-            response = GenerationResponse::default();
+        let apply_tool_call_check =
+            prepared.stream_mode != StreamMode::RawBytes && format != RequestFormat::AudioSpeech;
+        let result = if prepared.stream_mode == StreamMode::RawBytes {
+            collect_raw_stream(
+                resp,
+                request,
+                &prepared,
+                info.timings.request_start,
+                &cancel,
+            )
+            .await
+        } else if format == RequestFormat::AudioSpeech {
+            collect_speech_stream(
+                resp,
+                request,
+                &prepared,
+                info.timings.request_start,
+                &cancel,
+            )
+            .await
         } else {
-            info.status = RequestStatus::Completed;
+            collect_sse_stream(
+                resp,
+                request,
+                history,
+                format,
+                usage_style,
+                &prepared,
+                info.timings.request_start,
+                &cancel,
+            )
+            .await
+        };
+
+        info.timings.request_end = Some(now());
+        apply_stream_result_timings(&mut info, &result.timings);
+        info.timings.resolve_end = Some(now());
+        info.status = result.status;
+        info.error = result.error;
+        let response = result.response;
+        if apply_tool_call_check && info.status == RequestStatus::Completed {
             apply_missing_tool_call(
                 &mut info,
                 request,
@@ -2975,23 +2714,450 @@ impl Backend for OpenaiHttpBackend {
                 &self.args.tool_call_missing_behavior,
             );
         }
+        // Keep the compiler's unused-mut warning away when the response is
+        // moved below; the value itself is final at this point.
         Ok(ResolveOutcome {
             response,
             info,
-            request_args: request_args.clone(),
+            request_args,
         })
     }
 }
 
-/// Copy token-arrival timings accumulated during streaming onto `info`.
-fn apply_stream_timings(info: &mut RequestInfo, state: &StreamState) {
-    info.timings.first_token_iteration = state.first_token_at;
-    info.timings.first_output_token_iteration = state.first_output_token_at;
-    info.timings.last_token_iteration = state.last_token_at;
-    info.timings.token_iterations = state.token_iterations;
-    info.timings.request_iterations = state.request_iterations;
-    info.timings.first_request_iteration = state.first_request_iteration;
-    info.timings.last_request_iteration = state.last_request_iteration;
+/// Copy a streaming decoder's timing snapshot onto `info`.
+fn apply_stream_result_timings(info: &mut RequestInfo, timings: &StreamTimings) {
+    info.timings.first_token_iteration = timings.first_token_iteration;
+    info.timings.first_output_token_iteration = timings.first_output_token_iteration;
+    info.timings.last_token_iteration = timings.last_token_iteration;
+    info.timings.token_iterations = timings.token_iterations;
+    info.timings.request_iterations = timings.request_iterations;
+    info.timings.first_request_iteration = timings.first_request_iteration;
+    info.timings.last_request_iteration = timings.last_request_iteration;
+}
+
+/// Drain a raw-byte stream into captured chunks (audio and other binaries).
+async fn collect_raw_stream(
+    resp: reqwest::Response,
+    request: &GenerationRequest,
+    prepared: &PreparedRequest,
+    request_start: Option<f64>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> StreamResult {
+    let start = request_start.unwrap_or_else(now);
+    let headers = lower_headers(resp.headers());
+    let mut byte_stream = resp.bytes_stream();
+    let mut chunks: Vec<CapturedChunk> = Vec::new();
+    let mut cancelled = false;
+    let mut error = None;
+    let mut first_iteration = None;
+    let mut last_iteration = None;
+    let mut iterations = 0u64;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                break;
+            }
+            next = byte_stream.next() => {
+                match next {
+                    Some(Ok(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let iter_time = now();
+                        first_iteration.get_or_insert(iter_time);
+                        last_iteration = Some(iter_time);
+                        iterations += 1;
+                        chunks.push(CapturedChunk {
+                            arrival_s: (iter_time - start).max(0.0),
+                            data: chunk,
+                        });
+                    }
+                    Some(Err(err)) => {
+                        if cancel.is_cancelled() {
+                            cancelled = true;
+                        } else {
+                            error = Some(error_chain(&err));
+                        }
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    let total_bytes: usize = chunks.iter().map(|chunk| chunk.data.len()).sum();
+    // Raw streaming carries no usage event/headers upstream; leave input tokens
+    // to the request estimate so prompt accounting works.
+    let input = UsageMetrics::default();
+    let output = UsageMetrics {
+        audio_bytes: Some(total_bytes as u64),
+        ..Default::default()
+    };
+    let capture = prepared
+        .audio
+        .capture(CaptureMode::Raw { chunks, headers }, true);
+    let (status, error) = match error {
+        Some(message) => (RequestStatus::Errored, Some(message)),
+        None if cancelled => (RequestStatus::Cancelled, None),
+        None => (RequestStatus::Completed, None),
+    };
+    StreamResult::without_token_timings(
+        GenerationResponse {
+            request_id: Some(request.request_id.clone()),
+            input_metrics: input,
+            output_metrics: output,
+            output_policy: prepared.output_policy,
+            audio_capture: Some(capture),
+            ..Default::default()
+        },
+        status,
+        error,
+        StreamTimings {
+            request_iterations: iterations,
+            first_request_iteration: first_iteration,
+            last_request_iteration: last_iteration,
+            ..Default::default()
+        },
+    )
+}
+
+/// Drain a speech SSE byte stream into speech capture events.
+async fn collect_speech_stream(
+    resp: reqwest::Response,
+    request: &GenerationRequest,
+    prepared: &PreparedRequest,
+    request_start: Option<f64>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> StreamResult {
+    let start = request_start.unwrap_or_else(now);
+    let mut byte_stream = resp.bytes_stream();
+    // Keep raw bytes: a multi-byte UTF-8 character can be split across TCP
+    // chunks, and decoding each chunk separately corrupts it.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut events = Vec::new();
+    let mut usage = None;
+    let mut duration = None;
+    let mut cancelled = false;
+    let mut error = None;
+    let mut first_iteration = None;
+    let mut last_iteration = None;
+    let mut iterations = 0u64;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                break;
+            }
+            next = byte_stream.next() => {
+                match next {
+                    Some(Ok(chunk)) => {
+                        let iter_time = now();
+                        first_iteration.get_or_insert(iter_time);
+                        last_iteration = Some(iter_time);
+                        iterations += 1;
+                        buf.extend_from_slice(&chunk);
+                        let mut consumed = 0;
+                        let mut terminal = false;
+                        while let Some(idx) =
+                            buf[consumed..].iter().position(|byte| *byte == b'\n')
+                        {
+                            let line_end = consumed + idx;
+                            let Ok(line) = std::str::from_utf8(&buf[consumed..line_end]) else {
+                                error = Some("invalid UTF-8 in audio SSE stream".into());
+                                terminal = true;
+                                break;
+                            };
+                            consumed = line_end + 1;
+                            match speech_sse_event(line) {
+                                Ok(Some(SpeechEvent::Delta {
+                                    audio_base64,
+                                    format,
+                                    sample_rate,
+                                    channels,
+                                })) => events.push(CapturedEvent::SpeechDelta {
+                                    arrival_s: (iter_time - start).max(0.0),
+                                    audio_base64,
+                                    format,
+                                    sample_rate,
+                                    channels,
+                                }),
+                                Ok(Some(SpeechEvent::Done {
+                                    usage: stream_usage,
+                                    duration: stream_duration,
+                                })) => {
+                                    usage = stream_usage.clone();
+                                    duration = stream_duration;
+                                    events.push(CapturedEvent::SpeechDone {
+                                        usage: stream_usage,
+                                        duration: stream_duration,
+                                    });
+                                    terminal = true;
+                                    break;
+                                }
+                                Ok(Some(SpeechEvent::DoneMarker)) => {
+                                    terminal = true;
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(message) => {
+                                    error = Some(message);
+                                    terminal = true;
+                                    break;
+                                }
+                            }
+                        }
+                        buf.drain(..consumed);
+                        if terminal {
+                            break;
+                        }
+                    }
+                    Some(Err(err)) => {
+                        if cancel.is_cancelled() {
+                            cancelled = true;
+                        } else {
+                            error = Some(error_chain(&err));
+                        }
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    let (input, output) = speech_stream_usage(usage.as_ref(), duration, None);
+    let capture = prepared.audio.capture(CaptureMode::Sse { events }, true);
+    let (status, error) = match error {
+        Some(message) => (RequestStatus::Errored, Some(message)),
+        None if cancelled => (RequestStatus::Cancelled, None),
+        None => (RequestStatus::Completed, None),
+    };
+    StreamResult::without_token_timings(
+        GenerationResponse {
+            request_id: Some(request.request_id.clone()),
+            input_metrics: input,
+            output_metrics: output,
+            output_policy: prepared.output_policy,
+            audio_capture: Some(capture),
+            ..Default::default()
+        },
+        status,
+        error,
+        StreamTimings {
+            request_iterations: iterations,
+            first_request_iteration: first_iteration,
+            last_request_iteration: last_iteration,
+            ..Default::default()
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Drain a line-oriented SSE stream (chat/completions/responses/pooling).
+async fn collect_sse_stream(
+    resp: reqwest::Response,
+    request: &GenerationRequest,
+    history: &[HistoryMessage],
+    format: RequestFormat,
+    usage_style: UsageStyle,
+    prepared: &PreparedRequest,
+    request_start: Option<f64>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> StreamResult {
+    let mut state = StreamState {
+        request_start,
+        audio_requested: prepared.audio.audio_requested,
+        ..Default::default()
+    };
+    let mut byte_stream = resp.bytes_stream();
+    // Raw bytes preserve multi-byte characters split across chunks; only
+    // complete `\n`-terminated lines are decoded as UTF-8.
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut cancelled = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                break;
+            }
+            next = byte_stream.next() => {
+                match next {
+                    Some(Ok(chunk)) => {
+                        let iter_time = now();
+                        state.first_request_iteration.get_or_insert(iter_time);
+                        state.last_request_iteration = Some(iter_time);
+                        state.request_iterations += 1;
+                        state.arrival_s = (iter_time
+                            - state.request_start.unwrap_or(iter_time))
+                        .max(0.0);
+                        buffer.extend_from_slice(&chunk);
+                        // Scan with a cursor and drain all fully-consumed lines
+                        // once per chunk, instead of once per line.
+                        let mut consumed = 0;
+                        while let Some(idx) =
+                            buffer[consumed..].iter().position(|byte| *byte == b'\n')
+                        {
+                            let line_end = consumed + idx;
+                            let completed = match std::str::from_utf8(
+                                &buffer[consumed..line_end],
+                            ) {
+                                Ok(line) => state.add_line(line, format),
+                                Err(_) => Err("stream is not valid UTF-8"),
+                            };
+                            let completed = match completed {
+                                Ok(completed) => completed,
+                                Err(message) => {
+                                    let timings = state.timing_snapshot();
+                                    let (response, _) = state.into_response(
+                                        request,
+                                        history,
+                                        usage_style,
+                                        &prepared.audio,
+                                        prepared.output_policy,
+                                    );
+                                    return StreamResult {
+                                        response,
+                                        status: RequestStatus::Errored,
+                                        error: Some(message.to_string()),
+                                        timings,
+                                    };
+                                }
+                            };
+                            consumed = line_end + 1;
+                            if completed {
+                                // Stream completed; `buffer` is dropped on
+                                // return, so no need to drain it.
+                                let timings = state.timing_snapshot();
+                                let terminal_error = state.terminal_error.take();
+                                let (response, compile_error) = state.into_response(
+                                    request,
+                                    history,
+                                    usage_style,
+                                    &prepared.audio,
+                                    prepared.output_policy,
+                                );
+                                let validation_error =
+                                    validate_transcription_response(format, &response).err();
+                                let error =
+                                    terminal_error.or(compile_error).or(validation_error);
+                                let (status, error, response) = match error {
+                                    Some(message) => (
+                                        RequestStatus::Errored,
+                                        Some(message),
+                                        GenerationResponse::default(),
+                                    ),
+                                    None => (RequestStatus::Completed, None, response),
+                                };
+                                return StreamResult {
+                                    response,
+                                    status,
+                                    error,
+                                    timings,
+                                };
+                            }
+                        }
+                        buffer.drain(..consumed);
+                    }
+                    Some(Err(e)) => {
+                        if cancel.is_cancelled() {
+                            cancelled = true;
+                            break;
+                        }
+                        warn!(error = %e, "stream read error");
+                        let timings = state.timing_snapshot();
+                        let (response, _) = state.into_response(
+                            request,
+                            history,
+                            usage_style,
+                            &prepared.audio,
+                            prepared.output_policy,
+                        );
+                        return StreamResult {
+                            response,
+                            status: RequestStatus::Errored,
+                            error: Some(error_chain(&e)),
+                            timings,
+                        };
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    // Process any remaining buffered lines. A trailing partial byte sequence
+    // means the stream ended mid-character, which is a contract violation
+    // rather than something to decode lossily.
+    let mut contract_error = None;
+    match std::str::from_utf8(&buffer) {
+        Ok(tail) => {
+            for line in tail.lines() {
+                match state.add_line(line, format) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(message) => {
+                        contract_error = Some(message);
+                        break;
+                    }
+                }
+            }
+        }
+        Err(_) => contract_error = Some("stream is not valid UTF-8"),
+    }
+
+    let timings = state.timing_snapshot();
+    // Capture terminal state before `into_response` consumes `state`.
+    let stream_done = state.stream_done;
+    let terminal_error = state.terminal_error.take();
+    // Critical: compile partial usage before surfacing cancel.
+    let (response, compile_error) = state.into_response(
+        request,
+        history,
+        usage_style,
+        &prepared.audio,
+        prepared.output_policy,
+    );
+    let (status, error, response) = if let Some(message) = contract_error {
+        (RequestStatus::Errored, Some(message.to_string()), response)
+    } else if let Some(message) = terminal_error {
+        (RequestStatus::Errored, Some(message), response)
+    } else if cancelled || cancel.is_cancelled() {
+        debug!(
+            tokens = ?response.output_metrics.text_tokens,
+            "compiled partial streaming response on cancel"
+        );
+        (RequestStatus::Cancelled, None, response)
+    } else if let Some(message) = compile_error {
+        (
+            RequestStatus::Errored,
+            Some(message),
+            GenerationResponse::default(),
+        )
+    } else if !stream_done {
+        (
+            RequestStatus::Errored,
+            Some("stream ended without a terminal event".into()),
+            response,
+        )
+    } else if let Err(message) = validate_transcription_response(format, &response) {
+        (
+            RequestStatus::Errored,
+            Some(message),
+            GenerationResponse::default(),
+        )
+    } else {
+        (RequestStatus::Completed, None, response)
+    };
+    StreamResult {
+        response,
+        status,
+        error,
+        timings,
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use guidellm_backend::HistoryMessage;
 use guidellm_config::MultiturnReasoning;
 use guidellm_schemas::{
-    ConversationEdge, ConversationGraph, GenerationRequest, GenerationResponse, HistoryContext,
+    ConversationEdge, ConversationGraph, GenerationRequest, GenerationResponse, GraphError,
+    HistoryContext, ToolCall, ToolResultMessage, TurnType,
 };
 
 fn now() -> f64 {
@@ -16,10 +17,56 @@ fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The subset of a completed response that chat history needs.
+#[derive(Clone)]
+struct CompletedResponse {
+    injected_tool_messages: Vec<ToolResultMessage>,
+    reasoning_text: Option<String>,
+    text: Option<String>,
+    tool_calls: Option<Vec<ToolCall>>,
+    response_id: Option<String>,
+}
+
+/// History-specific view of one completed node.
+///
+/// Only the fields `append_pair` replays are retained, so the scheduler can
+/// move the full request/response into the metrics channel.
 #[derive(Clone)]
 pub struct CompletedNodeData {
-    pub request: GenerationRequest,
-    pub response: Option<GenerationResponse>,
+    /// User-side messages replayed for this turn (recorded transcript or text).
+    user_messages: Vec<HistoryMessage>,
+    turn_type: TurnType,
+    response: Option<CompletedResponse>,
+}
+
+impl CompletedNodeData {
+    fn from_parts(request: &GenerationRequest, response: Option<&GenerationResponse>) -> Self {
+        let user_messages = if let Some(recorded) = &request.messages {
+            recorded
+                .iter()
+                .filter_map(guidellm_backend::history_from_recorded)
+                .collect()
+        } else if let Some(text) = &request.text {
+            vec![HistoryMessage {
+                role: "user".into(),
+                content: text.clone(),
+                ..Default::default()
+            }]
+        } else {
+            Vec::new()
+        };
+        Self {
+            user_messages,
+            turn_type: request.turn_type,
+            response: response.map(|response| CompletedResponse {
+                injected_tool_messages: response.injected_tool_messages.clone(),
+                reasoning_text: response.reasoning_text.clone(),
+                text: response.text.clone(),
+                tool_calls: response.tool_calls.clone(),
+                response_id: response.response_id.clone(),
+            }),
+        }
+    }
 }
 
 /// Tracks which conversation-graph nodes are ready, in flight, or completed,
@@ -39,47 +86,43 @@ pub struct DAGExecutionState {
 
 impl DAGExecutionState {
     /// Build a state that applies dataset `requeue_delay` between turns.
-    pub fn new(graph: ConversationGraph) -> Self {
+    pub fn new(graph: ConversationGraph) -> Result<Self, GraphError> {
         Self::with_requeue_delay(graph, true)
     }
 
     /// Build a state that either applies or ignores dataset `requeue_delay`.
     ///
     /// Strategies that compute their own between-turn timing, such as trace
-    /// replay, pass `false`.
-    pub fn with_requeue_delay(graph: ConversationGraph, apply_requeue_delay: bool) -> Self {
-        let mut incoming: HashMap<String, Vec<ConversationEdge>> = graph
-            .nodes
-            .keys()
-            .map(|k| (k.clone(), Vec::new()))
-            .collect();
-        let mut outgoing: HashMap<String, Vec<ConversationEdge>> = graph
-            .nodes
-            .keys()
-            .map(|k| (k.clone(), Vec::new()))
-            .collect();
-        let mut parent_count: HashMap<String, usize> =
-            graph.nodes.keys().map(|k| (k.clone(), 0usize)).collect();
+    /// replay, pass `false`. The graph is validated here so callers cannot
+    /// inject dangling edges or cycles into the executor.
+    pub fn with_requeue_delay(
+        graph: ConversationGraph,
+        apply_requeue_delay: bool,
+    ) -> Result<Self, GraphError> {
+        graph.validate()?;
+        let mut incoming: HashMap<String, Vec<ConversationEdge>> = HashMap::new();
+        let mut outgoing: HashMap<String, Vec<ConversationEdge>> = HashMap::new();
+        let mut parent_count: HashMap<String, usize> = HashMap::new();
+        for key in graph.nodes.keys() {
+            incoming.insert(key.clone(), Vec::new());
+            outgoing.insert(key.clone(), Vec::new());
+            parent_count.insert(key.clone(), 0usize);
+        }
 
-        // `incoming`/`outgoing`/`parent_count` are keyed from every node in
-        // `graph`, and `graph.edges` is validated (by `ConversationGraph::validate`)
-        // to only reference existing node ids, so every lookup below succeeds.
         for edge in &graph.edges {
             incoming
-                .get_mut(&edge.target_node_id)
-                .expect("edge target validated against graph nodes")
+                .entry(edge.target_node_id.clone())
+                .or_default()
                 .push(edge.clone());
             outgoing
-                .get_mut(&edge.source_node_id)
-                .expect("edge source validated against graph nodes")
+                .entry(edge.source_node_id.clone())
+                .or_default()
                 .push(edge.clone());
-            *parent_count
-                .get_mut(&edge.target_node_id)
-                .expect("edge target validated against graph nodes") += 1;
+            *parent_count.entry(edge.target_node_id.clone()).or_default() += 1;
         }
 
         let available_after = graph.nodes.keys().map(|k| (k.clone(), 0.0)).collect();
-        Self {
+        Ok(Self {
             remaining_parents: parent_count,
             graph,
             incoming,
@@ -89,7 +132,7 @@ impl DAGExecutionState {
             in_progress: HashSet::new(),
             aborted: false,
             apply_requeue_delay,
-        }
+        })
     }
 
     pub fn graph(&self) -> &ConversationGraph {
@@ -118,13 +161,15 @@ impl DAGExecutionState {
         let now = now();
         let mut earliest_delayed: Option<(String, f64)> = None;
         for nid in self.graph.nodes.keys() {
-            if self.completed.contains_key(nid)
-                || self.in_progress.contains(nid)
-                || self.remaining_parents[nid] != 0
-            {
+            if self.completed.contains_key(nid) || self.in_progress.contains(nid) {
                 continue;
             }
-            let ready_at = self.available_after[nid];
+            if self.remaining_parents.get(nid).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            let Some(&ready_at) = self.available_after.get(nid) else {
+                continue;
+            };
             if now >= ready_at {
                 return Some((nid.clone(), ready_at));
             }
@@ -148,10 +193,10 @@ impl DAGExecutionState {
         if self.completed.contains_key(node_id) || self.in_progress.contains(node_id) {
             return Err(format!("Node '{node_id}' is not claimable"));
         }
-        if self.remaining_parents[node_id] != 0 {
+        if self.remaining_parents.get(node_id).copied().unwrap_or(0) != 0 {
             return Err(format!("Node '{node_id}' still has unmet parents"));
         }
-        if now() < self.available_after[node_id] {
+        if now() < self.available_after.get(node_id).copied().unwrap_or(0.0) {
             return Err(format!("Node '{node_id}' is still time-gated"));
         }
         self.in_progress.insert(node_id.to_string());
@@ -165,11 +210,13 @@ impl DAGExecutionState {
     pub fn mark_completed(
         &mut self,
         node_id: &str,
-        request: GenerationRequest,
-        response: Option<GenerationResponse>,
+        request: &GenerationRequest,
+        response: Option<&GenerationResponse>,
     ) -> Vec<String> {
-        self.completed
-            .insert(node_id.to_string(), CompletedNodeData { request, response });
+        self.completed.insert(
+            node_id.to_string(),
+            CompletedNodeData::from_parts(request, response),
+        );
         self.in_progress.remove(node_id);
 
         let completed_at = now();
@@ -189,21 +236,18 @@ impl DAGExecutionState {
         // `remaining_parents`/`available_after`/`graph`, so no clone is needed.
         for edge in self.outgoing.get(node_id).into_iter().flatten() {
             let child = &edge.target_node_id;
-            let rem = self
-                .remaining_parents
-                .get_mut(child)
-                .expect("edge target is a node id, present in remaining_parents");
-            *rem -= 1;
+            let Some(rem) = self.remaining_parents.get_mut(child) else {
+                continue;
+            };
+            *rem = rem.saturating_sub(1);
             if *rem == 0 && !self.completed.contains_key(child) {
                 if let Some(info) = self.graph.request_infos.get_mut(child) {
                     // Think time stays on available_after and is not predecessor delay.
                     info.timings.predecessor_completed = Some(completed_at);
                 }
-                let entry = self
-                    .available_after
-                    .get_mut(child)
-                    .expect("edge target is a node id, present in available_after");
-                *entry = (*entry).max(unlock_at);
+                if let Some(entry) = self.available_after.get_mut(child) {
+                    *entry = (*entry).max(unlock_at);
+                }
                 newly_ready.push(child.clone());
             }
         }
@@ -300,21 +344,9 @@ fn append_pair(
     data: &CompletedNodeData,
     reasoning_mode: &MultiturnReasoning,
 ) {
-    // Recorded transcripts already include the user side. `text` is the same
-    // content in that case, so emitting both would duplicate the turn.
-    if let Some(recorded) = &data.request.messages {
-        for value in recorded {
-            if let Some(message) = guidellm_backend::history_from_recorded(value) {
-                messages.push(message);
-            }
-        }
-    } else if let Some(text) = &data.request.text {
-        messages.push(HistoryMessage {
-            role: "user".into(),
-            content: text.clone(),
-            ..Default::default()
-        });
-    }
+    // Recorded transcripts already include the user side; `from_parts` builds
+    // exactly one user-side representation, so extending cannot duplicate it.
+    messages.extend(data.user_messages.iter().cloned());
     if let Some(resp) = &data.response {
         for injected in &resp.injected_tool_messages {
             messages.push(HistoryMessage {
@@ -340,7 +372,7 @@ fn append_pair(
                 content,
                 tool_calls: resp.tool_calls.clone(),
                 response_id: resp.response_id.clone(),
-                turn_type: data.request.turn_type,
+                turn_type: data.turn_type,
                 ..Default::default()
             });
         }

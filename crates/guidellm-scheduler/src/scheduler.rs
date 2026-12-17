@@ -1,14 +1,17 @@
 //! Single-process Tokio scheduler for sync/concurrent profiles.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures::FutureExt;
 use guidellm_backend::Backend;
 use guidellm_config::{ConstraintArgs, MultiturnReasoning, ProfileArgs, ScheduleTurn};
 use guidellm_schemas::{ConversationGraph, RequestResult, RequestStatus};
 use parking_lot::Mutex;
+use thiserror::Error;
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -101,6 +104,80 @@ pub enum StrategyStopReason {
     ConstraintAll,
     /// Parent cancel (ctrl-c).
     Cancelled,
+}
+
+/// A failure that must abort the benchmark instead of reporting completion.
+#[derive(Debug, Error)]
+pub enum SchedulerError {
+    /// The graph-source callback failed (for example, a streaming dataset).
+    #[error("dataset source failed: {0}")]
+    Data(String),
+    /// A conversation graph failed validation.
+    #[error(transparent)]
+    Graph(#[from] guidellm_schemas::GraphError),
+    /// A graph task ended without returning a result (runtime shutdown/abort).
+    #[error("conversation graph task failed: {0}")]
+    GraphTask(#[source] tokio::task::JoinError),
+    /// A graph task panicked.
+    #[error("conversation graph '{graph}' task panicked: {message}")]
+    GraphPanic { graph: String, message: String },
+    /// A node task ended without returning a result (runtime shutdown/abort).
+    #[error("a node task in conversation graph '{graph}' failed: {source}")]
+    NodeTask {
+        graph: String,
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// A scheduler monitor task ended without returning a result.
+    #[error("scheduler monitor task failed: {0}")]
+    MonitorTask(#[source] tokio::task::JoinError),
+    /// A node task panicked.
+    #[error("node '{node}' in conversation graph '{graph}' failed: {message}")]
+    NodePanic {
+        graph: String,
+        node: String,
+        message: String,
+    },
+}
+
+/// Decrements the in-flight request counter exactly once, including on unwind.
+struct InFlightGuard {
+    counter: Arc<AtomicU64>,
+    released: bool,
+}
+
+impl InFlightGuard {
+    /// Take ownership of a count already incremented with `fetch_add`.
+    fn hold(counter: Arc<AtomicU64>) -> Self {
+        Self {
+            counter,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.counter.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Best-effort text for a caught panic payload.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "panic".to_string()
+    }
 }
 
 /// How request start targets are chosen.
@@ -534,13 +611,16 @@ impl Scheduler {
     }
 
     /// Run until constraints stop; `next_graph` supplies conversation graphs.
+    ///
+    /// Returns the stop reason, or the first task/source failure after all
+    /// in-flight work has been drained.
     pub async fn run<F>(
         &self,
-        next_graph: F,
+        mut next_graph: F,
         results_tx: mpsc::UnboundedSender<RequestResult>,
-    ) -> StrategyStopReason
+    ) -> Result<StrategyStopReason, SchedulerError>
     where
-        F: FnMut() -> Option<ConversationGraph> + Send + 'static,
+        F: FnMut() -> Result<Option<ConversationGraph>, SchedulerError>,
     {
         let stop_queuing = Arc::new(AtomicBool::new(false));
         let stop_all = Arc::new(AtomicBool::new(false));
@@ -570,7 +650,7 @@ impl Scheduler {
         let bench_start = now();
         *self.run_start.lock() = bench_start;
         let open_clock = OpenLoopClock::from_arrival(self.arrival, bench_start);
-        let next_graph = Arc::new(Mutex::new(next_graph));
+        let mut first_error: Option<SchedulerError> = None;
 
         // Periodic time-constraint checker.
         let checker_stop = CancellationToken::new();
@@ -699,13 +779,19 @@ impl Scheduler {
             }
 
             let gen_started = Instant::now();
-            let graph = {
-                let mut guard = next_graph.lock();
-                (guard)()
-            };
-            let Some(graph) = graph else {
-                debug!("data source exhausted");
-                break;
+            let graph = match next_graph() {
+                Ok(Some(graph)) => graph,
+                Ok(None) => {
+                    debug!("data source exhausted");
+                    break;
+                }
+                Err(error) => {
+                    // Drain in-flight work, then fail the strategy rather than
+                    // reporting a completed run over a broken dataset.
+                    first_error.get_or_insert(error);
+                    stop_queuing.store(true, Ordering::SeqCst);
+                    break;
+                }
             };
             self.generation_delays
                 .lock()
@@ -765,12 +851,13 @@ impl Scheduler {
             let open_clock = open_clock.clone();
             let history_reasoning = self.history_reasoning.clone();
             let graph_instance = graph_instances.fetch_add(1, Ordering::SeqCst);
+            let graph_id = graph.graph_id.clone();
 
             join_set.spawn(async move {
                 // users: session slot; other profiles: graph admission slot.
                 // Both are held until the whole conversation finishes.
                 let _graph_permit = graph_permit;
-                execute_graph(
+                let result = AssertUnwindSafe(execute_graph(
                     backend,
                     graph,
                     results_tx,
@@ -788,8 +875,16 @@ impl Scheduler {
                     completions,
                     open_clock,
                     history_reasoning,
-                )
+                ))
+                .catch_unwind()
                 .await;
+                match result {
+                    Ok(result) => result,
+                    Err(payload) => Err(SchedulerError::GraphPanic {
+                        graph: graph_id,
+                        message: panic_message(payload),
+                    }),
+                }
             });
 
             if stop_all.load(Ordering::SeqCst) {
@@ -809,22 +904,44 @@ impl Scheduler {
         if stop_all.load(Ordering::SeqCst) {
             self.cancel.cancel();
         }
-        while join_set.join_next().await.is_some() {}
+        while let Some(joined) = join_set.join_next().await {
+            let error = match joined {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(source) => Some(SchedulerError::GraphTask(source)),
+            };
+            if let Some(error) = error {
+                // A failed graph invalidates the run: stop admitting, cancel
+                // the remaining graphs, and keep draining so cleanup completes.
+                first_error.get_or_insert(error);
+                self.cancel.cancel();
+                stop_queuing.store(true, Ordering::SeqCst);
+                stop_all.store(true, Ordering::SeqCst);
+            }
+        }
 
         // Stop the constraint checker and loop-lag probe before returning so the
         // sample vectors are complete and neither task outlives this strategy.
         checker_stop.cancel();
-        let _ = lag_probe.await;
-        let _ = checker.await;
+        if let Err(source) = lag_probe.await {
+            first_error.get_or_insert(SchedulerError::MonitorTask(source));
+        }
+        if let Err(source) = checker.await {
+            first_error.get_or_insert(SchedulerError::MonitorTask(source));
+        }
 
-        if self.constraints.triggered_stop_all_scope() {
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+
+        Ok(if self.constraints.triggered_stop_all_scope() {
             StrategyStopReason::ConstraintAll
         } else if self.cancel.is_cancelled() && !stop_all.load(Ordering::SeqCst) {
             // External cancel (e.g. ctrl-c) without a constraint StopAll.
             StrategyStopReason::Cancelled
         } else {
             StrategyStopReason::Completed
-        }
+        })
     }
 }
 
@@ -872,13 +989,15 @@ async fn execute_graph(
     completions: Arc<Mutex<HashMap<(u64, String), TraceCompletion>>>,
     open_clock: Option<Arc<OpenLoopClock>>,
     history_reasoning: MultiturnReasoning,
-) {
+) -> Result<(), SchedulerError> {
     let ramp_root = ramp_root(&graph);
+    let graph_id = graph.graph_id.clone();
     let state = Arc::new(Mutex::new(DAGExecutionState::with_requeue_delay(
         graph,
         arrival.uses_dataset_requeue_delay(),
-    )));
+    )?));
     let mut tasks = tokio::task::JoinSet::new();
+    let mut first_error: Option<SchedulerError> = None;
 
     // Claim/drain invariant: only this loop claims unclaimed ready nodes.
     // In-flight tasks own their node until `mark_completed`. `stop_queuing`
@@ -893,7 +1012,13 @@ async fn execute_graph(
             if tasks.is_empty() {
                 break;
             }
-            let _ = tasks.join_next().await;
+            observe_node_join(
+                tasks.join_next().await,
+                &graph_id,
+                &mut first_error,
+                &state,
+                &cancel,
+            );
             continue;
         }
 
@@ -902,7 +1027,13 @@ async fn execute_graph(
             if tasks.is_empty() {
                 break;
             }
-            let _ = tasks.join_next().await;
+            observe_node_join(
+                tasks.join_next().await,
+                &graph_id,
+                &mut first_error,
+                &state,
+                &cancel,
+            );
             continue;
         };
 
@@ -916,7 +1047,14 @@ async fn execute_graph(
                 // A time-gated node can coexist with in-flight work. If a task
                 // finishes early and unblocks a child, wake immediately instead
                 // of sleeping until an unrelated node's timer.
-                _ = tasks.join_next(), if !tasks.is_empty() => {
+                joined = tasks.join_next(), if !tasks.is_empty() => {
+                    observe_node_join(
+                        joined,
+                        &graph_id,
+                        &mut first_error,
+                        &state,
+                        &cancel,
+                    );
                     continue;
                 }
                 _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
@@ -950,6 +1088,7 @@ async fn execute_graph(
 
         // Include this request in the concurrent count before constraint hooks.
         let concurrent = processing_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut in_flight = InFlightGuard::hold(Arc::clone(&processing_requests));
         let ctx = ConstraintStartCtx {
             concurrent_requests: concurrent,
             elapsed_secs: strategy_start.elapsed().as_secs_f64(),
@@ -961,13 +1100,11 @@ async fn execute_graph(
         let created_update = constraints.on_created(&ctx);
         apply_update(created_update, &stop_all, &stop_queuing, &cancel);
         if !created_update.admitted {
-            processing_requests.fetch_sub(1, Ordering::SeqCst);
             // The stop flags were just applied; the loop top drains in-flight
             // node tasks instead of dispatching this node.
             continue;
         }
         if stop_all.load(Ordering::SeqCst) {
-            processing_requests.fetch_sub(1, Ordering::SeqCst);
             state.lock().abort();
             break;
         }
@@ -975,7 +1112,6 @@ async fn execute_graph(
         {
             let mut guard = state.lock();
             if guard.claim_node(&node_id).is_err() {
-                processing_requests.fetch_sub(1, Ordering::SeqCst);
                 continue;
             }
         }
@@ -987,7 +1123,6 @@ async fn execute_graph(
         let constraints_c = Arc::clone(&constraints);
         let stop_all_c = Arc::clone(&stop_all);
         let stop_queuing_c = Arc::clone(&stop_queuing);
-        let processing_c = Arc::clone(&processing_requests);
         let completions_c = Arc::clone(&completions);
         let history_reasoning = history_reasoning.clone();
         // Take the open-loop slot when the node is claimed, not when the
@@ -996,195 +1131,240 @@ async fn execute_graph(
         // Users ramps only the first topological root of the conversation;
         // sibling roots and follow-up turns target the benchmark start.
         let node_target = graph_start.node_target(ramp_root.as_deref() == Some(node_id.as_str()));
+        let node_id_c = node_id.clone();
+        let graph_id_c = graph_id.clone();
 
         tasks.spawn(async move {
-            let _permit = request_permit;
-            let (request, history, mut info) = {
-                let guard = state_c.lock();
-                // `claim_node` just confirmed `node_id` is in the graph, and
-                // `graph.nodes` never changes after construction.
-                let node = guard
-                    .graph()
-                    .nodes
-                    .get(&node_id)
-                    .expect("claim_node validated node_id above");
-                let request = node.request.clone();
-                let history = guard.assemble_history_with(&node_id, &history_reasoning);
-                let mut info = guard
-                    .graph()
-                    .request_infos
-                    .get(&node_id)
-                    .cloned()
-                    .unwrap_or_else(|| guidellm_schemas::RequestInfo::new_for_node(&node_id));
-                fill_trace_settings(&mut info.settings, &node.settings);
-                info.conversation_id = Some(guard.graph().graph_id.clone());
-                info.node_id = Some(node_id.clone());
-                info.agent_id = Some(node.agent_id.clone());
-                info.history_len = history.len() as u64;
-                info.turn_index = guard.compute_turn_index(&node_id);
-                info.scheduler_start_time = now();
-                (request, history, info)
-            };
-            let dequeued_at = now();
-            // `queued` is when the loader accepted the graph. A missing stamp
-            // means this graph did not come from the feed.
-            if info.timings.queued.is_none() {
-                info.timings.queued = Some(dequeued_at);
-            }
-            info.timings.dequeued = Some(dequeued_at);
-            info.timings.scheduled_at = Some(dequeued_at);
-            let target = if let Some(target) = open_target {
-                target
-            } else if matches!(arrival, ArrivalPlan::Scheduled { .. }) {
-                scheduled_target(&arrival, bench_start, &info, graph_instance, &completions_c)
-            } else {
-                node_target
-            };
-            info.timings.targeted_start = Some(target);
-            let wait = target - now();
-            if wait > 0.0 {
-                tokio::select! {
-                    _ = cancel_c.cancelled() => {
-                        state_c.lock().abort();
-                        processing_c.fetch_sub(1, Ordering::SeqCst);
+            let result = AssertUnwindSafe(async move {
+                let _permit = request_permit;
+                let (request, history, mut info) = {
+                    let guard = state_c.lock();
+                    // `claim_node` just confirmed `node_id` is in the graph, and
+                    // `graph.nodes` never changes after construction.
+                    let Some(node) = guard.graph().nodes.get(&node_id) else {
+                        warn!(node = %node_id, "claimed node missing from the graph");
                         return;
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                    };
+                    let request = node.request.clone();
+                    let history = guard.assemble_history_with(&node_id, &history_reasoning);
+                    let mut info = guard
+                        .graph()
+                        .request_infos
+                        .get(&node_id)
+                        .cloned()
+                        .unwrap_or_else(|| guidellm_schemas::RequestInfo::new_for_node(&node_id));
+                    fill_trace_settings(&mut info.settings, &node.settings);
+                    info.conversation_id = Some(guard.graph().graph_id.clone());
+                    info.node_id = Some(node_id.clone());
+                    info.agent_id = Some(node.agent_id.clone());
+                    info.history_len = history.len() as u64;
+                    info.turn_index = guard.compute_turn_index(&node_id);
+                    info.scheduler_start_time = now();
+                    (request, history, info)
+                };
+                let dequeued_at = now();
+                // `queued` is when the loader accepted the graph. A missing stamp
+                // means this graph did not come from the feed.
+                if info.timings.queued.is_none() {
+                    info.timings.queued = Some(dequeued_at);
                 }
-            }
-
-            // Keep the prepared metadata so an Err from `resolve` can still
-            // attribute the request (ids, settings, timings) in the report.
-            let info_for_error = info.clone();
-            let outcome = if request.skip_backend {
-                info.timings.request_start = Some(now());
-                info.timings.request_end = Some(now());
-                info.status = RequestStatus::Completed;
-                Ok(guidellm_backend::ResolveOutcome {
-                    info: info.clone(),
-                    response: guidellm_schemas::GenerationResponse {
-                        text: Some(String::new()),
-                        ..Default::default()
-                    },
-                    request_args: None,
-                })
-            } else {
-                backend
-                    .resolve(&request, info, &history, cancel_c.clone())
-                    .await
-            };
-
-            // Deferred audio work runs once per response, after the network
-            // stream ends, and before DAG history clones the response.
-            let outcome = match outcome {
-                Ok(mut outcome) => {
-                    if let Some(capture) = outcome.response.audio_capture.take() {
-                        let timings = outcome.info.timings.clone();
-                        let expected_complete = outcome.info.status == RequestStatus::Completed;
-                        let measured_seconds = outcome.response.output_metrics.audio_seconds;
-                        match tokio::task::spawn_blocking(move || {
-                            guidellm_backend::finalize_audio(
-                                capture,
-                                &timings,
-                                expected_complete,
-                                measured_seconds,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(Ok(mut audio)) => {
-                                let has_text = outcome.response.text.is_some()
-                                    || outcome.response.reasoning_text.is_some()
-                                    || outcome.response.tool_calls.is_some();
-                                audio.audio_only = !audio.media.is_empty() && !has_text;
-                                if outcome.response.text.is_none() {
-                                    if let Some(text) = audio.transcript_text.clone() {
-                                        outcome.response.text = Some(text);
-                                    }
-                                }
-                                if !audio.media.is_empty() {
-                                    outcome.response.output_media = Some(audio.media.clone());
-                                }
-                                outcome.response.audio = Some(audio);
-                            }
-                            Ok(Err(err)) => {
-                                outcome.info.status = RequestStatus::Errored;
-                                outcome.info.error = Some(err.to_string());
-                            }
-                            Err(err) => {
-                                outcome.info.status = RequestStatus::Errored;
-                                outcome.info.error = Some(format!("audio finalizer failed: {err}"));
-                            }
+                info.timings.dequeued = Some(dequeued_at);
+                info.timings.scheduled_at = Some(dequeued_at);
+                let target = if let Some(target) = open_target {
+                    target
+                } else if matches!(arrival, ArrivalPlan::Scheduled { .. }) {
+                    scheduled_target(&arrival, bench_start, &info, graph_instance, &completions_c)
+                } else {
+                    node_target
+                };
+                info.timings.targeted_start = Some(target);
+                let wait = target - now();
+                if wait > 0.0 {
+                    tokio::select! {
+                        _ = cancel_c.cancelled() => {
+                            state_c.lock().abort();
+                            return;
                         }
+                        _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
                     }
-                    Ok(outcome)
                 }
-                Err(err) => Err(err),
-            };
 
-            let info = match outcome {
-                Ok(outcome) => {
-                    let mut info = outcome.info;
-                    info.timings.finalized = Some(now());
-                    let response = outcome.response;
-                    record_trace_completion(&arrival, graph_instance, &completions_c, &info);
-                    {
-                        let mut guard = state_c.lock();
-                        if info.status == RequestStatus::Errored
-                            || info.error.as_deref()
-                                == Some(guidellm_schemas::TOOL_CALL_MISSING_STOP)
-                        {
-                            guard.abort();
-                        }
-                        guard.mark_completed(&node_id, request.clone(), Some(response.clone()));
-                    }
-                    let _ = results_tx.send(RequestResult {
-                        request,
-                        response: Some(response),
+                // Keep the prepared metadata so an Err from `resolve` can still
+                // attribute the request (ids, settings, timings) in the report.
+                let info_for_error = info.clone();
+                let outcome = if request.skip_backend {
+                    info.timings.request_start = Some(now());
+                    info.timings.request_end = Some(now());
+                    info.status = RequestStatus::Completed;
+                    Ok(guidellm_backend::ResolveOutcome {
                         info: info.clone(),
-                        request_args: outcome.request_args,
-                    });
-                    info
-                }
-                Err(e) => {
-                    warn!(error = %e, node = %node_id, "backend resolve failed");
-                    let mut info = info_for_error;
-                    // A cancellation can surface as an Err; it must not be
-                    // counted as a backend error or flip the stop reason.
-                    if cancel_c.is_cancelled() {
-                        info.status = RequestStatus::Cancelled;
-                        info.error = None;
-                    } else {
-                        info.status = RequestStatus::Errored;
-                        info.error = Some(e.to_string());
-                    }
-                    info.timings.finalized = Some(now());
-                    state_c.lock().abort();
-                    let _ = results_tx.send(RequestResult {
-                        request,
-                        response: None,
-                        info: info.clone(),
+                        response: guidellm_schemas::GenerationResponse {
+                            text: Some(String::new()),
+                            ..Default::default()
+                        },
                         request_args: None,
-                    });
-                    info
-                }
-            };
+                    })
+                } else {
+                    backend
+                        .resolve(&request, info, &history, cancel_c.clone())
+                        .await
+                };
 
-            processing_c.fetch_sub(1, Ordering::SeqCst);
-            apply_update(
-                constraints_c.on_processed(&info),
-                &stop_all_c,
-                &stop_queuing_c,
-                &cancel_c,
-            );
+                // Deferred audio work runs once per response, after the network
+                // stream ends, and before DAG history clones the response.
+                let outcome = match outcome {
+                    Ok(mut outcome) => {
+                        if let Some(capture) = outcome.response.audio_capture.take() {
+                            let timings = outcome.info.timings.clone();
+                            let expected_complete = outcome.info.status == RequestStatus::Completed;
+                            let measured_seconds = outcome.response.output_metrics.audio_seconds;
+                            match tokio::task::spawn_blocking(move || {
+                                guidellm_backend::finalize_audio(
+                                    capture,
+                                    &timings,
+                                    expected_complete,
+                                    measured_seconds,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(mut audio)) => {
+                                    let has_text = outcome.response.text.is_some()
+                                        || outcome.response.reasoning_text.is_some()
+                                        || outcome.response.tool_calls.is_some();
+                                    audio.audio_only = !audio.media.is_empty() && !has_text;
+                                    if outcome.response.text.is_none() {
+                                        if let Some(text) = audio.transcript_text.clone() {
+                                            outcome.response.text = Some(text);
+                                        }
+                                    }
+                                    if !audio.media.is_empty() {
+                                        outcome.response.output_media = Some(audio.media.clone());
+                                    }
+                                    outcome.response.audio = Some(audio);
+                                }
+                                Ok(Err(err)) => {
+                                    outcome.info.status = RequestStatus::Errored;
+                                    outcome.info.error = Some(err.to_string());
+                                }
+                                Err(err) => {
+                                    outcome.info.status = RequestStatus::Errored;
+                                    outcome.info.error =
+                                        Some(format!("audio finalizer failed: {err}"));
+                                }
+                            }
+                        }
+                        Ok(outcome)
+                    }
+                    Err(err) => Err(err),
+                };
+
+                let info = match outcome {
+                    Ok(outcome) => {
+                        let mut info = outcome.info;
+                        info.timings.finalized = Some(now());
+                        let response = outcome.response;
+                        record_trace_completion(&arrival, graph_instance, &completions_c, &info);
+                        {
+                            let mut guard = state_c.lock();
+                            if info.status == RequestStatus::Errored
+                                || info.error.as_deref()
+                                    == Some(guidellm_schemas::TOOL_CALL_MISSING_STOP)
+                            {
+                                guard.abort();
+                            }
+                            guard.mark_completed(&node_id, &request, Some(&response));
+                        }
+                        let _ = results_tx.send(RequestResult {
+                            request,
+                            response: Some(response),
+                            info: info.clone(),
+                            request_args: outcome.request_args,
+                        });
+                        info
+                    }
+                    Err(e) => {
+                        warn!(error = %e, node = %node_id, "backend resolve failed");
+                        let mut info = info_for_error;
+                        // A cancellation can surface as an Err; it must not be
+                        // counted as a backend error or flip the stop reason.
+                        if cancel_c.is_cancelled() {
+                            info.status = RequestStatus::Cancelled;
+                            info.error = None;
+                        } else {
+                            info.status = RequestStatus::Errored;
+                            info.error = Some(e.to_string());
+                        }
+                        info.timings.finalized = Some(now());
+                        state_c.lock().abort();
+                        let _ = results_tx.send(RequestResult {
+                            request,
+                            response: None,
+                            info: info.clone(),
+                            request_args: None,
+                        });
+                        info
+                    }
+                };
+
+                in_flight.release();
+                apply_update(
+                    constraints_c.on_processed(&info),
+                    &stop_all_c,
+                    &stop_queuing_c,
+                    &cancel_c,
+                );
+            })
+            .catch_unwind()
+            .await;
+            match result {
+                Ok(()) => Ok(()),
+                Err(payload) => Err(SchedulerError::NodePanic {
+                    graph: graph_id_c,
+                    node: node_id_c,
+                    message: panic_message(payload),
+                }),
+            }
         });
     }
 
-    while tasks.join_next().await.is_some() {}
+    while let Some(joined) = tasks.join_next().await {
+        observe_node_join(Some(joined), &graph_id, &mut first_error, &state, &cancel);
+    }
     // This copy can no longer be a parent for anything; drop its bookkeeping.
     completions
         .lock()
         .retain(|(instance, _), _| *instance != graph_instance);
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Record a node task's failure, abort the graph, and cancel its local token.
+fn observe_node_join(
+    joined: Option<Result<Result<(), SchedulerError>, tokio::task::JoinError>>,
+    graph: &str,
+    first_error: &mut Option<SchedulerError>,
+    state: &Mutex<DAGExecutionState>,
+    cancel: &CancellationToken,
+) {
+    let Some(joined) = joined else {
+        return;
+    };
+    let error = match joined {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error),
+        Err(source) => Some(SchedulerError::NodeTask {
+            graph: graph.to_string(),
+            source,
+        }),
+    };
+    if let Some(error) = error {
+        first_error.get_or_insert(error);
+        state.lock().abort();
+        cancel.cancel();
+    }
 }
 
 /// Tiny deterministic RNG so Poisson arrivals are reproducible without a new crate.

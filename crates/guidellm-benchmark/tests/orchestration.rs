@@ -206,3 +206,46 @@ async fn dataset_incomplete_tracks_natural_exhaustion() {
             .dataset_incomplete
     );
 }
+
+/// A dataset source that fails after the run starts must fail the benchmark
+/// with the loader error instead of reporting a completed run.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dataset_error_after_prefetch_fails_the_run() {
+    let path =
+        std::env::temp_dir().join(format!("guidellm-short-samples-{}.csv", std::process::id()));
+    std::fs::write(&path, "prompt\na\nb\n").unwrap();
+    let scenario = build_run_scenario(&RunSpec {
+        backend: Some(
+            "kind=openai_http,target=http://127.0.0.1:9,validate_backend=false,model=m".into(),
+        ),
+        // Start streaming immediately so the producer error lands mid-run.
+        profile: Some("kind=synchronous,prefetch=0".into()),
+        data: vec![format!("kind=csv_file,path={}", path.display())],
+        constraints: vec!["kind=max_duration,seconds=5".into()],
+        data_loader: Some("kind=pytorch,samples=5".into()),
+        outputs: vec!["kind=console".into()],
+        ..Default::default()
+    })
+    .unwrap();
+
+    let error = benchmark_with_deps(
+        scenario,
+        BenchmarkDeps {
+            backend: Arc::new(ScriptedBackend::default()),
+            tokenizer: Arc::new(WordTokenizer),
+            install_ctrl_c: false,
+            console: guidellm_benchmark::ConsoleOptions::default(),
+        },
+        None,
+    )
+    .await
+    .expect_err("a dataset shortfall must fail the run");
+    let message = error.to_string();
+    assert!(
+        message.contains("requested 5 samples"),
+        "expected the loader error, got: {message}"
+    );
+    let _ = std::fs::remove_file(path);
+}

@@ -57,13 +57,13 @@ fn assemble_history_branch_merge() {
     };
     graph.validate().unwrap();
 
-    let mut state = DAGExecutionState::new(graph);
+    let mut state = DAGExecutionState::new(graph).expect("valid graph");
     // branch with new context should see empty history
     state.claim_node("main_0").unwrap();
     state.mark_completed(
         "main_0",
-        GenerationRequest::new("m0", 1, Some(1)),
-        Some(GenerationResponse {
+        &GenerationRequest::new("m0", 1, Some(1)),
+        Some(&GenerationResponse {
             text: Some("a0".into()),
             ..Default::default()
         }),
@@ -71,8 +71,8 @@ fn assemble_history_branch_merge() {
     state.claim_node("main_1").unwrap();
     state.mark_completed(
         "main_1",
-        GenerationRequest::new("m1", 1, Some(1)),
-        Some(GenerationResponse {
+        &GenerationRequest::new("m1", 1, Some(1)),
+        Some(&GenerationResponse {
             text: Some("a1".into()),
             ..Default::default()
         }),
@@ -83,8 +83,8 @@ fn assemble_history_branch_merge() {
 
     state.mark_completed(
         "branch_0_0",
-        GenerationRequest::new("b0", 1, Some(1)),
-        Some(GenerationResponse {
+        &GenerationRequest::new("b0", 1, Some(1)),
+        Some(&GenerationResponse {
             text: Some("ba".into()),
             ..Default::default()
         }),
@@ -127,12 +127,12 @@ fn two_turn_graph() -> ConversationGraph {
 fn multiturn_reasoning_wraps_prior_assistant_content() {
     use guidellm_config::MultiturnReasoning;
 
-    let mut state = DAGExecutionState::new(two_turn_graph());
+    let mut state = DAGExecutionState::new(two_turn_graph()).expect("valid graph");
     state.claim_node("main_0").unwrap();
     state.mark_completed(
         "main_0",
-        GenerationRequest::new("m0", 1, Some(1)),
-        Some(GenerationResponse {
+        &GenerationRequest::new("m0", 1, Some(1)),
+        Some(&GenerationResponse {
             text: Some("answer".into()),
             reasoning_text: Some("why".into()),
             ..Default::default()
@@ -171,12 +171,12 @@ fn multiturn_reasoning_wraps_prior_assistant_content() {
 fn multiturn_reasoning_replays_reasoning_only_turn() {
     use guidellm_config::MultiturnReasoning;
 
-    let mut state = DAGExecutionState::new(two_turn_graph());
+    let mut state = DAGExecutionState::new(two_turn_graph()).expect("valid graph");
     state.claim_node("main_0").unwrap();
     state.mark_completed(
         "main_0",
-        GenerationRequest::new("m0", 1, Some(1)),
-        Some(GenerationResponse {
+        &GenerationRequest::new("m0", 1, Some(1)),
+        Some(&GenerationResponse {
             reasoning_text: Some("why".into()),
             ..Default::default()
         }),
@@ -268,12 +268,12 @@ fn injection_turn_follow_up_tool_calls_in_history() {
     };
     graph.validate().unwrap();
 
-    let mut state = DAGExecutionState::new(graph);
+    let mut state = DAGExecutionState::new(graph).expect("valid graph");
     state.claim_node("main_0").unwrap();
     state.mark_completed(
         "main_0",
-        first,
-        Some(GenerationResponse {
+        &first,
+        Some(&GenerationResponse {
             tool_calls: Some(vec![tool_call("call_1", "Paris")]),
             ..Default::default()
         }),
@@ -281,8 +281,8 @@ fn injection_turn_follow_up_tool_calls_in_history() {
     state.claim_node("main_0_tool").unwrap();
     state.mark_completed(
         "main_0_tool",
-        injection,
-        Some(GenerationResponse {
+        &injection,
+        Some(&GenerationResponse {
             text: Some("Checking London.".into()),
             reasoning_text: Some("Need London too.".into()),
             tool_calls: Some(vec![tool_call("call_2", "London")]),

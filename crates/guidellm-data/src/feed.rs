@@ -30,7 +30,7 @@ struct FeedState {
     /// When false, the producer does not block (strategy finished or preload).
     backpressure: bool,
     finished: bool,
-    error: Option<String>,
+    error: Option<Arc<DataError>>,
     /// Times a cursor blocked on an empty queue while the producer was running.
     starvation_events: u64,
     last_starve_warn: Option<Instant>,
@@ -138,7 +138,7 @@ impl GraphFeed {
                     break;
                 }
                 Err(err) => {
-                    producer.mark_finished(Some(err.to_string()));
+                    producer.mark_finished(Some(Arc::new(err)));
                     break;
                 }
             }
@@ -196,7 +196,7 @@ impl GraphFeed {
                 return Ok(());
             }
             if let Some(err) = &state.error {
-                return Err(DataError::Message(err.clone()));
+                return Err(DataError::Feed(Arc::clone(err)));
             }
             let graphs = state.graphs.len();
             if prefetch_ready(self.inner.prefetch_target(), graphs, state.finished) {
@@ -209,7 +209,7 @@ impl GraphFeed {
                 return Ok(());
             }
             if let Some(err) = &state.error {
-                return Err(DataError::Message(err.clone()));
+                return Err(DataError::Feed(Arc::clone(err)));
             }
             let still_waiting = !prefetch_ready(
                 self.inner.prefetch_target(),
@@ -382,7 +382,7 @@ impl Inner {
         Some(factor)
     }
 
-    fn mark_finished(&self, error: Option<String>) {
+    fn mark_finished(&self, error: Option<Arc<DataError>>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.finished = true;
         state.error = error;
@@ -392,12 +392,12 @@ impl Inner {
 }
 
 impl FeedCursor {
-    pub fn next_graph(&mut self) -> Option<ConversationGraph> {
+    pub fn next_graph(&mut self) -> Result<Option<ConversationGraph>, DataError> {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             // Stop wins over a remaining cache, including a cycling cursor.
             if self.inner.is_stopped() {
-                return None;
+                return Ok(None);
             }
             if self.index < state.graphs.len() {
                 let graph = state.graphs[self.index].clone();
@@ -408,14 +408,20 @@ impl FeedCursor {
                 compact_consumed(&self.inner, &mut self.index, &mut state);
                 drop(state);
                 self.inner.cv.notify_all();
-                return Some(graph);
+                return Ok(Some(graph));
             }
             if state.finished {
+                // A producer failure is not exhaustion: surface it instead of
+                // ending the strategy or restarting a cycling cursor from the
+                // partial cache.
+                if let Some(err) = &state.error {
+                    return Err(DataError::Feed(Arc::clone(err)));
+                }
                 if self.inner.cycle && !state.graphs.is_empty() {
                     self.index = 0;
                     continue;
                 }
-                return None;
+                return Ok(None);
             }
             let now = Instant::now();
             let should_warn = state

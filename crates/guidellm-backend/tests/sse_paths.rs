@@ -329,3 +329,76 @@ async fn delayed_headers_are_included_in_ttft() {
     );
     assert!(start >= outcome.info.timings.resolve_start.unwrap());
 }
+
+/// A non-success body larger than the error cap is truncated.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn oversized_error_body_is_truncated() {
+    let body = "x".repeat(5000);
+    let response = leak(format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    ));
+    let target = serve(response).await;
+    let mut backend = backend_with(target, RequestFormat::ChatCompletions, false);
+    backend.process_startup().await.unwrap();
+    let outcome = resolve(&mut backend).await;
+    assert_eq!(outcome.info.status, RequestStatus::Errored);
+    let error = outcome.info.error.unwrap_or_default();
+    assert!(error.contains("Server error '500"), "{error}");
+    assert!(error.contains("Response body: xxx"), "{error}");
+    assert!(
+        error.len() < 1200,
+        "error body was not truncated: {} bytes",
+        error.len()
+    );
+}
+
+/// Serve a non-success status with a partial body, then stall.
+async fn serve_partial_error_body() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let _ = socket.read(&mut buf).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4096\r\nConnection: close\r\n\r\npartial",
+            )
+            .await
+            .unwrap();
+        socket.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    format!("http://{addr}")
+}
+
+/// Cancelling while a non-success streaming body is still arriving reports
+/// Cancelled rather than waiting for the body or timing out.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn cancel_during_error_body_read_is_cancelled() {
+    let target = serve_partial_error_body().await;
+    let mut backend = backend(target);
+    backend.process_startup().await.unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_c = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_c.cancel();
+    });
+    let outcome = backend
+        .resolve(
+            &GenerationRequest::new("q", 2, Some(1)),
+            RequestInfo::default(),
+            &[],
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.info.status, RequestStatus::Cancelled);
+}
