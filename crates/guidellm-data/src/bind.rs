@@ -353,6 +353,9 @@ fn merge_partials(parts: Vec<PartialRequest>) -> Option<GenerationRequest> {
     let mut input = UsageMetrics::default();
     add_text_metrics(&mut input, prefix.as_deref().unwrap_or(""));
     add_text_metrics(&mut input, text.as_deref().unwrap_or(""));
+    for item in &audio {
+        input.add_audio_metrics(item);
+    }
     if let Some(tokens) = input_tokens {
         input.text_tokens = Some(tokens);
         input.total_tokens = Some(tokens);
@@ -458,6 +461,35 @@ mod tests {
         let text = format!("{}é", "x".repeat(31));
         let error = parse_audio_string(&text).unwrap_err().to_string();
         assert!(error.contains('é'));
+    }
+
+    /// Audio metadata sums into the request input metrics.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn merge_partials_sums_audio_metrics() {
+        let audio = |samples, seconds, bytes| AudioInput {
+            data: Bytes::from_static(b"abcd"),
+            format: "wav".into(),
+            audio_samples: Some(samples),
+            audio_seconds: Some(seconds),
+            audio_bytes: Some(bytes),
+            ..Default::default()
+        };
+        let request = merge_partials(vec![PartialRequest {
+            text: None,
+            prefix: None,
+            messages: None,
+            input_tokens: None,
+            output_tokens: None,
+            tools: None,
+            audio: vec![audio(1000, 0.5, 4), audio(600, 0.1, 4)],
+            ref_text: None,
+        }])
+        .expect("request");
+        assert_eq!(request.input_metrics.audio_samples, Some(1600));
+        assert!((request.input_metrics.audio_seconds.unwrap_or_default() - 0.6).abs() < 1e-12);
+        assert_eq!(request.input_metrics.audio_bytes, Some(8));
     }
 }
 

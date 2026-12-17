@@ -362,3 +362,60 @@ async fn users_profile_single_turn_data() {
     assert_eq!(bench.requests.successful.len(), 4);
     assert!(bench.requests.errored.is_empty());
 }
+
+/// A synchronous audio transcription run records input audio metrics and files.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audio_transcription_records_input_audio_metrics() {
+    let base = spawn_server(fast_config(None)).await;
+    let scenario = build_run_scenario(&RunSpec {
+        backend: Some(format!(
+            "kind=openai_http,target={base},model=mock,validate_backend=false,\
+             request_format=/v1/audio/transcriptions,stream=false"
+        )),
+        profile: Some("kind=synchronous".into()),
+        data: vec![
+            r#"{"kind":"synthetic_audio","duration_seconds":1.0,"sample_rate":16000,"format":"wav"}"#
+                .into(),
+        ],
+        constraints: vec!["kind=max_requests,count=1".into()],
+        outputs: vec!["kind=console".into()],
+        ..Default::default()
+    })
+    .unwrap();
+
+    let BackendArgs::OpenaiHttp(args) = scenario.spec.backend.known.clone();
+    let mut backend = OpenaiHttpBackend::new(args);
+    backend.process_startup().await.unwrap();
+    let report = benchmark_with_deps(
+        scenario,
+        BenchmarkDeps {
+            backend: Arc::new(backend),
+            tokenizer: Arc::new(WordTokenizer),
+            install_ctrl_c: false,
+            console: ConsoleOptions {
+                interactive: false,
+                print_tables: false,
+            },
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.benchmarks.len(), 1);
+    let bench = &report.benchmarks[0];
+    assert_eq!(bench.requests.successful.len(), 1);
+    assert!(bench.requests.errored.is_empty());
+    let sample = &bench.requests.successful[0];
+    assert_eq!(sample.output.as_deref(), Some("mock"));
+    assert_eq!(sample.input_metrics.measured.audio_samples, Some(16000));
+    assert!(sample.input_metrics.measured.audio_bytes.unwrap_or(0) > 0);
+
+    let args: serde_json::Value =
+        serde_json::from_str(sample.request_args.as_deref().expect("args")).expect("json");
+    assert!(args["files"]["file"].is_array());
+    assert_eq!(args["files"]["file"][2], "audio/wav");
+    assert_eq!(args["body"]["model"], "mock");
+}

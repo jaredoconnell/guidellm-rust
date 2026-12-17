@@ -142,6 +142,19 @@ impl UsageMetrics {
         self.unclassified_total_tokens.or(self.total_tokens)
     }
 
+    /// Accumulate input audio samples/duration/bytes from one audio input.
+    pub fn add_audio_metrics(&mut self, audio: &crate::AudioInput) {
+        if let Some(samples) = audio.audio_samples {
+            self.audio_samples = Some(self.audio_samples.unwrap_or(0).saturating_add(samples));
+        }
+        if let Some(seconds) = audio.audio_seconds {
+            self.audio_seconds = Some(self.audio_seconds.unwrap_or(0.0) + seconds);
+        }
+        if let Some(bytes) = audio.audio_bytes {
+            self.audio_bytes = Some(self.audio_bytes.unwrap_or(0).saturating_add(bytes));
+        }
+    }
+
     /// Overlay fields set on `other` onto `self` (`other` wins when present).
     /// Used to merge a backend-reported usage onto an estimated one.
     pub fn merge_prefer_other(&mut self, other: &UsageMetrics) {

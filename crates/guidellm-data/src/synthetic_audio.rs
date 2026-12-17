@@ -54,6 +54,7 @@ impl SyntheticAudioGenerator {
         let mut request = GenerationRequest::new("", 0, None);
         request.text = None;
         request.input_metrics = UsageMetrics::default();
+        request.input_metrics.add_audio_metrics(&input);
         request.output_metrics = UsageMetrics::default();
         request.audio = vec![input];
 

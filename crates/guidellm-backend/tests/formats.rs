@@ -3,7 +3,7 @@
 use guidellm_backend::{Backend, OpenaiHttpBackend};
 use guidellm_config::{OpenaiHttpBackendArgs, RequestFormat};
 use guidellm_mock_server::{serve_listener, MockServerConfig};
-use guidellm_schemas::{GenerationRequest, RequestInfo, RequestStatus};
+use guidellm_schemas::{AudioInput, GenerationRequest, RequestInfo, RequestStatus};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -119,4 +119,43 @@ async fn ttft_includes_mock_server_pacing() {
         first - start
     );
     assert!(start >= outcome.info.timings.resolve_start.unwrap());
+}
+
+/// Audio transcription and translation uploads round trip through the mock.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn mock_round_trip_audio_transcription_and_translation() {
+    let base = spawn().await;
+    for format in [
+        RequestFormat::AudioTranscriptions,
+        RequestFormat::AudioTranslations,
+    ] {
+        let mut backend = backend(base.clone(), format, false);
+        let mut request = GenerationRequest::new("", 0, None);
+        request.text = None;
+        request.audio = vec![AudioInput {
+            data: bytes::Bytes::from_static(b"RIFF...."),
+            format: "wav".into(),
+            file_name: Some("clip.wav".into()),
+            mimetype: Some("audio/wav".into()),
+            audio_seconds: Some(1.0),
+            audio_bytes: Some(8),
+            ..Default::default()
+        }];
+        let outcome = resolve(&mut backend, &request).await;
+        assert_eq!(outcome.info.status, RequestStatus::Completed);
+        assert_eq!(outcome.response.text.as_deref(), Some("mock"));
+        assert_eq!(
+            outcome.response.input_metrics.unclassified_total_tokens,
+            Some(1)
+        );
+        assert_eq!(outcome.response.output_metrics.text_tokens, Some(1));
+
+        let args: serde_json::Value =
+            serde_json::from_str(outcome.request_args.as_deref().expect("args")).expect("json");
+        assert_eq!(args["body"]["model"], "mock");
+        assert_eq!(args["files"]["file"][0], "clip.wav");
+        assert_eq!(args["files"]["file"][2], "audio/wav");
+    }
 }

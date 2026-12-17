@@ -1,9 +1,11 @@
 //! Per-endpoint request bodies and response decoding.
 
+mod audio;
 mod embeddings;
 mod pooling;
 mod responses;
 
+pub(crate) use audio::{build_audio_transcription_body, decode_audio, AudioUpload};
 pub(crate) use embeddings::build_embeddings_body;
 pub(crate) use pooling::build_pooling_body;
 pub(crate) use responses::build_responses_body;
@@ -20,6 +22,8 @@ pub(crate) enum UsageStyle {
     Responses,
     /// `prompt_tokens` only. Output metrics stay unset.
     Embeddings,
+    /// Audio transcription/translation usage, aligned to chat keys first.
+    Transcription,
 }
 
 /// Fields pulled out of one HTTP response body.
