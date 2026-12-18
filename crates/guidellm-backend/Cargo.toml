@@ -2,6 +2,7 @@
 name = "guidellm-backend"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "OpenAI HTTP backend with streaming and cancel-safe usage accounting"
 

@@ -2,6 +2,7 @@
 name = "guidellm-tokenizer"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Hugging Face tokenizer loading for GuideLLM Rust"
 

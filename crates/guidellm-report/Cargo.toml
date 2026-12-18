@@ -2,6 +2,7 @@
 name = "guidellm-report"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "JSON/YAML benchmark report load/save shared by run and export"
 

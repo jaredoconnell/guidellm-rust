@@ -112,6 +112,9 @@ impl MaxRequestsConstraint {
 }
 
 impl Constraint for MaxRequestsConstraint {
+    // `fetch_update` was renamed to `try_update` in Rust 1.100; the new name is
+    // unavailable on our MSRV (1.87), so keep the deprecated spelling.
+    #[allow(deprecated)]
     fn on_created(&self, _ctx: &ConstraintStartCtx) -> ConstraintUpdate {
         // Reserve one slot against the shared budget. Only the first `limit`
         // callers are admitted, even when many graph tasks arrive at once; the

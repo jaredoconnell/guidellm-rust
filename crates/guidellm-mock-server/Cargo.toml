@@ -2,6 +2,7 @@
 name = "guidellm-mock-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "High-throughput OpenAI-compatible mock server for GuideLLM"
 

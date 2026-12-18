@@ -2,6 +2,7 @@
 name = "guidellm-config"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "CLI ArgString parsing, scenarios, and benchmark configuration"
 

@@ -225,6 +225,9 @@ fn bind(addr: SocketAddr, reuseport: bool) -> Result<TcpListener, MockError> {
         .map_err(|err| MockError::Bind(err.to_string()))
 }
 
+// Handlers return `Response` as their error type so a failure can go straight
+// back to the client; boxing each error would only complicate every call site.
+#[allow(clippy::result_large_err)]
 impl State {
     /// Top-level request router: CORS preflight, fail-after/concurrency gates,
     /// then dispatch by method+path to the matching endpoint handler.

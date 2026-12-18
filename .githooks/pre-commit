@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Pre-commit gate: runs the same formatting and lint gates as CI, using the
+# toolchain pinned in rust-toolchain.toml.
+#
+# Enable once per clone with:
+#   git config core.hooksPath .githooks
+#
+# Skip for an urgent commit with:
+#   git commit --no-verify
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+# Prefer the rustup-managed toolchain, which honors rust-toolchain.toml, even
+# when this hook runs from an IDE or a non-login shell whose PATH lacks it.
+if [ -d "$HOME/.cargo/bin" ]; then
+    PATH="$HOME/.cargo/bin:$PATH"
+    export PATH
+fi
+
+# Git stops consulting .git/hooks once core.hooksPath is set. Chain to whatever
+# is installed there (e.g. the machine-managed rh-multi-pre-commit scanner) so
+# those checks keep running.
+if [ -x "$repo_root/.git/hooks/pre-commit" ]; then
+    "$repo_root/.git/hooks/pre-commit" "$@"
+fi
+
+pinned="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' rust-toolchain.toml)"
+if [ -z "$pinned" ]; then
+    echo "pre-commit: could not read channel from rust-toolchain.toml" >&2
+    exit 1
+fi
+
+active="$(rustc --version 2>/dev/null | awk '{print $2}')"
+if [ "$active" != "$pinned" ]; then
+    cat >&2 <<EOF
+pre-commit: active rustc is ${active:-not installed}, but rust-toolchain.toml pins ${pinned}.
+pre-commit: install rustup (https://rustup.rs) and make sure ~/.cargo/bin precedes
+pre-commit: any other Rust installation in PATH, then retry the commit.
+pre-commit: to commit without these checks, run 'git commit --no-verify'.
+EOF
+    exit 1
+fi
+
+echo "pre-commit: cargo fmt --all -- --check"
+cargo fmt --all -- --check
+
+echo "pre-commit: cargo clippy --workspace --all-targets -- -D warnings"
+cargo clippy --workspace --all-targets -- -D warnings

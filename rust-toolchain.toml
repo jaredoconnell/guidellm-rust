@@ -1,0 +1,10 @@
+# Single source of truth for the Rust toolchain used to build and lint this
+# workspace. rustup installs this exact channel for local builds, and CI reads
+# it so both run the same rustc/clippy/rustfmt.
+#
+# The `msrv` job in .github/workflows/ci.yml deliberately overrides this pin
+# with RUSTUP_TOOLCHAIN=1.87.0 to keep checking the declared minimum version.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

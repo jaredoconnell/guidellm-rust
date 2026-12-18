@@ -2480,15 +2480,15 @@ impl BenchmarkArgs {
                     }
                 }
             }
-            Some(DataColumnMapperArgs::Generative { .. }) => {
-                if self.data.iter().all(|d| !d.is_columnar()) {
-                    return Err(
-                        "field mapping applies only to columnar datasets (csv, json, parquet, arrow, text, sqlite, or huggingface)"
-                            .into(),
-                    );
-                }
+            Some(DataColumnMapperArgs::Generative { .. })
+                if self.data.iter().all(|d| !d.is_columnar()) =>
+            {
+                return Err(
+                    "field mapping applies only to columnar datasets (csv, json, parquet, arrow, text, sqlite, or huggingface)"
+                        .into(),
+                );
             }
-            None => {}
+            _ => {}
         }
         if self.data.is_empty() {
             return Err("at least one --data source is required".into());
