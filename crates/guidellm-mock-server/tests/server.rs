@@ -72,6 +72,82 @@ async fn nonstreaming_completions_cap_at_max_tokens() {
     assert_eq!(parsed["usage"]["prompt_tokens"], 3);
 }
 
+/// Fixed-output chat requests emit exactly the requested token budget.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn fixed_output_chat_honors_requested_tokens() {
+    let mut config = fast_config();
+    config.output_tokens = 2;
+    let base = spawn_server(config).await;
+    let client = reqwest::Client::new();
+    let body = r#"{"stream":false,"ignore_eos":true,"max_completion_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#;
+    let text = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["choices"][0]["message"]["content"], "xxxxx");
+    assert_eq!(parsed["usage"]["completion_tokens"], 5);
+}
+
+/// Fixed-output streams emit one frame per requested token, not per configured
+/// default token.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn fixed_output_stream_honors_requested_tokens() {
+    let mut config = fast_config();
+    config.output_tokens = 2;
+    let base = spawn_server(config).await;
+    let client = reqwest::Client::new();
+    let body = r#"{"stream":true,"ignore_eos":true,"max_completion_tokens":5,"messages":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":true}}"#;
+    let text = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(text.matches("\"content\":\"x\"").count(), 5);
+    assert!(text.contains("\"completion_tokens\":5"));
+}
+
+/// Requests without `ignore_eos` still cap at the configured output length.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test]
+async fn non_fixed_chat_caps_at_config_output_tokens() {
+    let mut config = fast_config();
+    config.output_tokens = 2;
+    let base = spawn_server(config).await;
+    let client = reqwest::Client::new();
+    let body =
+        r#"{"stream":false,"max_completion_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#;
+    let text = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["choices"][0]["message"]["content"], "xx");
+    assert_eq!(parsed["usage"]["completion_tokens"], 2);
+}
+
 /// Generation requests after the configured limit return HTTP 500.
 ///
 /// ## WRITTEN BY AI ##

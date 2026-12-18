@@ -122,6 +122,13 @@ cargo run --release --bin guidellm -- run \
 
 Notes:
 
+- Requests that set `ignore_eos` (as GuideLLM's synthetic profiles do) are
+  emitted at exactly the requested token length. Without it, the mock caps at
+  `--output-tokens`.
+- Without `--processor`, prompt-token usage uses the mock word/space counter and
+  will not match a model tokenizer. Pass `--processor <model>` (for example
+  `--processor Qwen/Qwen3-0.6B`) for prompt-token counts from the model
+  tokenizer; the server warns at startup when no processor is set.
 - The backend `model` is the name sent to the server. The tokenizer `model` must
   be a real Hugging Face model or local tokenizer path.
 - The first run downloads the tokenizer if it is not cached.

@@ -11,6 +11,8 @@ pub(crate) struct Scan {
     pub max_completion_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub include_usage: bool,
+    /// GuideLLM's synthetic workloads ask for an exact output length.
+    pub ignore_eos: bool,
     pub tool_choice_required: bool,
     /// First function name under `tools`, when the body names one.
     pub tool_name: Option<String>,
@@ -36,6 +38,7 @@ impl Default for Scan {
             max_completion_tokens: None,
             max_output_tokens: None,
             include_usage: false,
+            ignore_eos: false,
             tool_choice_required: false,
             tool_name: None,
             stop_is_null: false,
@@ -65,6 +68,12 @@ impl Scan {
     pub(crate) fn responses_cap(&self) -> Option<u64> {
         self.max_output_tokens
     }
+
+    /// `ignore_eos` asks the server to emit the full token budget instead of
+    /// stopping at EOS, which is how GuideLLM requests synthetic fixed lengths.
+    pub(crate) fn fixed_output(&self) -> bool {
+        self.ignore_eos
+    }
 }
 
 /// JSON object key the one-pass parser cares about; everything else is `Other`.
@@ -78,6 +87,7 @@ enum Key {
     MaxCompletionTokens,
     MaxOutputTokens,
     IncludeUsage,
+    IgnoreEos,
     ToolChoice,
     Tools,
     Name,
@@ -383,6 +393,7 @@ impl<'a> Parser<'a> {
                     b"max_completion_tokens" => Key::MaxCompletionTokens,
                     b"max_output_tokens" => Key::MaxOutputTokens,
                     b"include_usage" => Key::IncludeUsage,
+                    b"ignore_eos" => Key::IgnoreEos,
                     b"tool_choice" => Key::ToolChoice,
                     b"tools" => Key::Tools,
                     b"name" => Key::Name,
@@ -419,6 +430,7 @@ impl<'a> Parser<'a> {
         match key {
             Key::Stream => self.scan.stream = value,
             Key::IncludeUsage if value => self.scan.include_usage = true,
+            Key::IgnoreEos => self.scan.ignore_eos = value,
             _ => {}
         }
         Ok(())
@@ -709,6 +721,17 @@ mod tests {
         assert_eq!(scan.max_tokens, Some(4));
         assert_eq!(scan.chat_cap(), Some(2));
         assert!(scan.include_usage);
+    }
+
+    /// Reads the fixed-output signal (ignore_eos) used by synthetic profiles.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn reads_ignore_eos() {
+        let fixed = scan(br#"{"ignore_eos":true}"#, false).unwrap();
+        assert!(fixed.fixed_output());
+        let capped = scan(br#"{"ignore_eos":false}"#, false).unwrap();
+        assert!(!capped.fixed_output());
     }
 
     /// Escaped surrogate pairs decode to one supplementary code point.

@@ -38,7 +38,7 @@ const MIN_SAMPLE_RATE: u32 = 8_000;
 const MAX_SAMPLE_RATE: u32 = 192_000;
 /// Upper bound on simulated output tokens; protects zero-delay buffers and
 /// paced streams from a huge or saturated `max_tokens` value.
-pub(crate) const MAX_SIMULATED_TOKENS: u64 = 10_000;
+pub(crate) const MAX_SIMULATED_TOKENS: u64 = 100_000;
 
 /// Clamp a requested output-token count to the mock server's hard ceiling.
 fn simulated_tokens(tokens: u64) -> u64 {
@@ -86,6 +86,12 @@ pub async fn serve_listener(
         )),
         None => None,
     };
+    if processor.is_none() {
+        tracing::warn!(
+            "--processor was not specified; prompt token counts use the mock \
+             word/space counter and will not match the model tokenizer"
+        );
+    }
     let state = Arc::new(State {
         delay: DelayMode::from_config(&config),
         templates: Templates::build(&config.model),
@@ -374,16 +380,19 @@ impl State {
             Err(response) => return response,
         };
         let usage = usage_stats(&scan, text_tokens, &self.config);
+        let cap = match frames {
+            FrameSet::Chat => scan.chat_cap(),
+            FrameSet::Completions => scan.max_tokens,
+            FrameSet::Responses => scan.responses_cap(),
+        };
         let tokens = if scan.tool_choice_required {
             1
+        } else if scan.fixed_output() {
+            // Synthetic workloads set `ignore_eos` to request an exact length.
+            cap.unwrap_or_else(|| completion_tokens(&self.config, None))
         } else if matches!(frames, FrameSet::Completions) && scan.stop_is_null {
-            scan.max_tokens.unwrap_or(0)
+            cap.unwrap_or(0)
         } else {
-            let cap = match frames {
-                FrameSet::Chat => scan.chat_cap(),
-                FrameSet::Completions => scan.max_tokens,
-                FrameSet::Responses => scan.responses_cap(),
-            };
             completion_tokens(&self.config, cap)
         };
         let tokens = simulated_tokens(tokens);

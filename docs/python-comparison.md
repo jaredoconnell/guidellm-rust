@@ -304,6 +304,16 @@ The command-line flags and defaults are aligned:
 
 Both also support `GUIDELLM_MOCK_SERVER_*` environment variables.
 
+Behavior differences:
+
+- Rust emits exactly the requested token length when the request sets
+  `ignore_eos` (GuideLLM's synthetic profiles); Python always takes
+  `min(--output-tokens, max_tokens)`. Rust's simulation ceiling is 100,000
+  output tokens.
+- Neither implementation uses a real tokenizer by default. Pass `--processor`
+  for prompt-token counts from the model tokenizer; Rust warns at startup when
+  it is unset.
+
 Route differences:
 
 | Route | Python | Rust |
