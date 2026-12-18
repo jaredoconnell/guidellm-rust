@@ -252,6 +252,85 @@ fn console_shows_cache_and_slo_tables() {
     assert!(text.contains("ms/token"));
 }
 
+/// Knee conclusions print Python's status block after the tables.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn console_prints_knee_conclusion() {
+    let mut report = sample_report();
+    report.conclusions.push(serde_json::json!({
+        "kind": "knee_detection",
+        "final": {
+            "throughput": {
+                "status": "ok",
+                "knee": 1268.6819,
+                "saturation_concurrency": 3000.0,
+            }
+        },
+        "adaptive_plan": {
+            "status": "ready",
+            "concurrencies": [1116, 1119, 1122],
+        }
+    }));
+    let mut buf = Vec::new();
+    print_console_report_to(&mut buf, &report).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(
+        text.contains("✔ Throughput knee: 1268.68 concurrent streams"),
+        "missing knee title in {text}"
+    );
+    assert!(
+        text.contains("  First measured point at/above knee: 3000 concurrent streams"),
+        "missing saturation detail in {text}"
+    );
+    assert!(
+        text.contains("  Adaptive points selected: 1116, 1119, 1122"),
+        "missing adaptive plan in {text}"
+    );
+    let throughput = text
+        .find("Server Throughput Statistics (All Requests)")
+        .expect("throughput table");
+    let knee = text.find("Throughput knee:").expect("knee block");
+    assert!(throughput < knee, "knee block must follow the tables");
+}
+
+/// A missing knee and skipped refinement render Python's info block.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn console_prints_missing_knee_conclusion() {
+    let mut report = sample_report();
+    report.conclusions.push(serde_json::json!({
+        "kind": "knee_detection",
+        "final": {
+            "throughput": {
+                "status": "no_knee",
+                "reason": "The throughput curve is approximately linear",
+            }
+        },
+        "adaptive_plan": {
+            "status": "skipped",
+            "reason": "Adaptive refinement is disabled",
+            "concurrencies": [],
+        }
+    }));
+    let mut buf = Vec::new();
+    print_console_report_to(&mut buf, &report).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(
+        text.contains("ℹ Throughput knee: not detected"),
+        "missing info title in {text}"
+    );
+    assert!(
+        text.contains("  Reason: The throughput curve is approximately linear"),
+        "missing reason detail in {text}"
+    );
+    assert!(
+        text.contains("  Adaptive refinement skipped: Adaptive refinement is disabled"),
+        "missing skipped plan in {text}"
+    );
+}
+
 /// Warnings print after the tables, grouped by strategy, with the note beneath.
 ///
 /// ## WRITTEN BY AI ##

@@ -448,6 +448,29 @@ async fn sample_size_zero_clears_payloads_but_keeps_counts() {
     assert_eq!(bench.metrics.request_totals.successful, 4);
 }
 
+/// Knee profile runs one concurrent strategy per explicit initial point.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn knee_profile_runs_initial_streams() {
+    let base = spawn_server(fast_config(None)).await;
+    let report = run(
+        &base,
+        r#"{"kind":"knee","initial_streams":[1,2,3,4,5]}"#,
+        vec!["kind=max_requests,count=2".into()],
+        Vec::new(),
+    )
+    .await;
+
+    assert_eq!(report.benchmarks.len(), 5);
+    for bench in &report.benchmarks {
+        assert_eq!(bench.requests.successful.len(), 2);
+    }
+    assert_eq!(report.conclusions.len(), 1);
+    assert_eq!(report.conclusions[0]["kind"], "knee_detection");
+    assert_eq!(report.conclusions[0]["adaptive_plan"]["status"], "skipped");
+}
+
 /// Positive `metrics.sample_size` reservoir-samples the report array while
 /// aggregate metrics still see every record.
 ///

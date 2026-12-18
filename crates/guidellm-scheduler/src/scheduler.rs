@@ -370,8 +370,26 @@ impl StrategyConfig {
                 None,
                 RampScope::Requests,
             ),
-            ProfileArgs::Concurrent { streams, .. } | ProfileArgs::Knee { streams, .. } => {
-                let n = streams[index.min(streams.len() - 1)];
+            ProfileArgs::Concurrent { streams, .. } => {
+                let n = streams[index.min(streams.len().saturating_sub(1))];
+                (
+                    "concurrent".to_string(),
+                    n,
+                    ArrivalPlan::ClosedLoop {
+                        permits: Some(n),
+                        rampup_duration: rampup,
+                    },
+                    None,
+                    RampScope::Requests,
+                )
+            }
+            ProfileArgs::Knee(args) => {
+                let streams = args.resolved_initial_streams();
+                let n = streams
+                    .get(index)
+                    .or_else(|| streams.last())
+                    .copied()
+                    .unwrap_or(1);
                 (
                     "concurrent".to_string(),
                     n,

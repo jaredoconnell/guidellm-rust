@@ -707,43 +707,8 @@ pub enum ProfileArgs {
         )]
         min_prefetch: MinPrefetch,
     },
-    /// Throughput-knee search. Not yet on Python main; matches PR 1199.
-    Knee {
-        #[serde(deserialize_with = "deserialize_streams")]
-        streams: Vec<u64>,
-        #[serde(default)]
-        adaptive: bool,
-        #[serde(default = "default_points_each_side")]
-        points_each_side: u32,
-        #[serde(default = "default_max_step")]
-        max_step: u32,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_phase",
-            serialize_with = "serialize_phase"
-        )]
-        warmup: TransientPhaseConfig,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_phase",
-            serialize_with = "serialize_phase"
-        )]
-        cooldown: TransientPhaseConfig,
-        #[serde(
-            default,
-            serialize_with = "serialize_rampup",
-            deserialize_with = "deserialize_rampup"
-        )]
-        rampup_duration: Option<f64>,
-        #[serde(
-            default,
-            rename = "prefetch",
-            skip_serializing_if = "is_auto_prefetch",
-            deserialize_with = "deserialize_min_prefetch",
-            serialize_with = "serialize_min_prefetch"
-        )]
-        min_prefetch: MinPrefetch,
-    },
+    /// Throughput-knee search over explicit or generated concurrency points.
+    Knee(KneeProfileArgs),
     /// N simulated users, each holding one conversation session at a time
     /// with a profile-defined think time between turns.
     Users(UsersProfileArgs),
@@ -818,6 +783,100 @@ pub struct UsersProfileArgs {
         serialize_with = "serialize_min_prefetch"
     )]
     pub min_prefetch: MinPrefetch,
+}
+
+/// Fields of the `knee` profile: an initial concurrent sweep followed, when
+/// `adaptive` is set, by one refinement pass around the detected knee.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KneeProfileArgs {
+    /// Explicit initial concurrency points; at least five, strictly increasing.
+    #[serde(default, deserialize_with = "deserialize_knee_initial_streams")]
+    pub initial_streams: Option<Vec<u64>>,
+    /// Lowest generated point when `initial_streams` is omitted.
+    #[serde(default, deserialize_with = "deserialize_optional_lax_u64")]
+    pub min_streams: Option<u64>,
+    /// Highest generated point when `initial_streams` is omitted.
+    #[serde(default, deserialize_with = "deserialize_optional_lax_u64")]
+    pub max_streams: Option<u64>,
+    /// Number of evenly spaced generated points when `initial_streams` is omitted.
+    #[serde(default, deserialize_with = "deserialize_optional_lax_u64")]
+    pub count: Option<u64>,
+    /// Run one refinement grid around the detected knee.
+    #[serde(default)]
+    pub adaptive: bool,
+    #[serde(
+        default = "default_points_each_side",
+        deserialize_with = "deserialize_lax_u32"
+    )]
+    pub points_each_side: u32,
+    #[serde(default = "default_max_step", deserialize_with = "deserialize_lax_u32")]
+    pub max_step: u32,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_phase",
+        serialize_with = "serialize_phase"
+    )]
+    pub warmup: TransientPhaseConfig,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_phase",
+        serialize_with = "serialize_phase"
+    )]
+    pub cooldown: TransientPhaseConfig,
+    #[serde(
+        default,
+        serialize_with = "serialize_rampup",
+        deserialize_with = "deserialize_rampup"
+    )]
+    pub rampup_duration: Option<f64>,
+    #[serde(
+        default,
+        rename = "prefetch",
+        skip_serializing_if = "is_auto_prefetch",
+        deserialize_with = "deserialize_min_prefetch",
+        serialize_with = "serialize_min_prefetch"
+    )]
+    pub min_prefetch: MinPrefetch,
+}
+
+impl KneeProfileArgs {
+    /// Explicit initial points, or the evenly spaced points generated from
+    /// `min_streams`/`max_streams`/`count` (Python's rounding formula). Empty
+    /// when the configuration is incomplete; `ProfileArgs::validate` rejects
+    /// that before a run starts.
+    pub fn resolved_initial_streams(&self) -> Vec<u64> {
+        if let Some(streams) = &self.initial_streams {
+            return streams.clone();
+        }
+        let (Some(min), Some(max), Some(count)) = (self.min_streams, self.max_streams, self.count)
+        else {
+            return Vec::new();
+        };
+        let Some(steps) = count.checked_sub(1) else {
+            return Vec::new();
+        };
+        if steps == 0 || min >= max {
+            return Vec::new();
+        }
+        let span = max - min;
+        (0..count)
+            .map(|index| {
+                let numerator = index as u128 * span as u128 + (steps as u128) / 2;
+                min + (numerator / steps as u128) as u64
+            })
+            .collect()
+    }
+
+    /// Strategy rows: every initial point plus the largest refinement grid the
+    /// adaptive pass could run.
+    pub fn planned_strategy_count(&self) -> usize {
+        let extra = if self.adaptive {
+            2 * (self.points_each_side as usize) + 1
+        } else {
+            0
+        };
+        self.resolved_initial_streams().len() + extra
+    }
 }
 
 /// Async leg of a sweep.
@@ -969,6 +1028,78 @@ where
     coerce_count_list(value, "users").map_err(serde::de::Error::custom)
 }
 
+/// Knee `initial_streams`: `null` or a list of positive integers. Pydantic
+/// accepts integer-valued floats and numeric strings as elements but rejects
+/// fractional floats, bare numbers, and JSON-encoded strings for the field
+/// itself, so match that strictness instead of `coerce_count_list`.
+fn deserialize_knee_initial_streams<'de, D>(deserializer: D) -> Result<Option<Vec<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Null => Ok(None),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match lax_u64(item) {
+                Some(value) if value > 0 => Ok(value),
+                _ => Err("initial_streams must contain only positive integers".to_string()),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom(
+            "initial_streams must be a list of positive integers",
+        )),
+    }
+}
+
+fn deserialize_optional_lax_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Null => Ok(None),
+        other => lax_u64(&other)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("expected a non-negative integer")),
+    }
+}
+
+fn deserialize_lax_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    lax_u64(&value)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| serde::de::Error::custom("expected a non-negative integer"))
+}
+
+/// Pydantic-style lax integer: JSON integers, integral floats, and numeric
+/// strings. Fractional floats are rejected rather than truncated.
+fn lax_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64().or_else(|| integral_f64(number.as_f64())),
+        Value::String(encoded) => {
+            let encoded = encoded.trim();
+            encoded
+                .parse::<u64>()
+                .ok()
+                .or_else(|| integral_f64(encoded.parse::<f64>().ok()))
+        }
+        _ => None,
+    }
+}
+
+fn integral_f64(value: Option<f64>) -> Option<u64> {
+    value
+        .filter(|value| value.is_finite() && *value >= 0.0 && value.fract() == 0.0)
+        .filter(|value| *value <= u64::MAX as f64)
+        .map(|value| value as u64)
+}
+
 /// Coerce a count-style profile field (`streams`, `users`) that arrives as a
 /// number, list, or JSON-encoded string.
 fn coerce_count_list(value: Value, field: &str) -> Result<Vec<u64>, String> {
@@ -1049,19 +1180,7 @@ impl ProfileArgs {
             Self::Goodput { max_probes, .. } => {
                 vec!["concurrent".into(); (*max_probes).max(1) as usize]
             }
-            Self::Knee {
-                streams,
-                adaptive,
-                points_each_side,
-                ..
-            } => {
-                let extra = if *adaptive {
-                    2 * (*points_each_side as usize) + 1
-                } else {
-                    0
-                };
-                vec!["concurrent".into(); streams.len() + extra]
-            }
+            Self::Knee(args) => vec!["concurrent".into(); args.planned_strategy_count()],
             Self::Replay { .. } => vec!["replay".into()],
             Self::Users(args) => vec!["users".into(); args.users.len().max(1)],
         }
@@ -1075,26 +1194,15 @@ impl ProfileArgs {
             Self::Constant(args) | Self::Poisson(args) => args.rate.len().max(1),
             Self::Sweep { sweep_size, .. } => (*sweep_size).max(2) as usize,
             Self::Goodput { max_probes, .. } => (*max_probes).max(1) as usize,
-            Self::Knee {
-                streams,
-                adaptive,
-                points_each_side,
-                ..
-            } => {
-                let extra = if *adaptive {
-                    2 * (*points_each_side as usize) + 1
-                } else {
-                    0
-                };
-                streams.len() + extra
-            }
+            Self::Knee(args) => args.planned_strategy_count(),
             Self::Users(args) => args.users.len().max(1),
         }
     }
 
     pub fn streams_list(&self) -> Vec<u64> {
         match self {
-            Self::Concurrent { streams, .. } | Self::Knee { streams, .. } => streams.clone(),
+            Self::Concurrent { streams, .. } => streams.clone(),
+            Self::Knee(args) => args.resolved_initial_streams(),
             Self::Users(args) => args.users.clone(),
             _ => vec![1; self.planned_strategy_count()],
         }
@@ -1106,8 +1214,8 @@ impl ProfileArgs {
             | Self::Concurrent { warmup, .. }
             | Self::Throughput { warmup, .. }
             | Self::Sweep { warmup, .. }
-            | Self::Goodput { warmup, .. }
-            | Self::Knee { warmup, .. } => warmup.clone(),
+            | Self::Goodput { warmup, .. } => warmup.clone(),
+            Self::Knee(args) => args.warmup.clone(),
             Self::Users(args) => args.warmup.clone(),
             Self::Constant(args) | Self::Poisson(args) => args.warmup.clone(),
             Self::Replay { .. } => TransientPhaseConfig::default(),
@@ -1120,8 +1228,8 @@ impl ProfileArgs {
             | Self::Concurrent { cooldown, .. }
             | Self::Throughput { cooldown, .. }
             | Self::Sweep { cooldown, .. }
-            | Self::Goodput { cooldown, .. }
-            | Self::Knee { cooldown, .. } => cooldown.clone(),
+            | Self::Goodput { cooldown, .. } => cooldown.clone(),
+            Self::Knee(args) => args.cooldown.clone(),
             Self::Users(args) => args.cooldown.clone(),
             Self::Constant(args) | Self::Poisson(args) => args.cooldown.clone(),
             Self::Replay { .. } => TransientPhaseConfig::default(),
@@ -1144,10 +1252,8 @@ impl ProfileArgs {
             }
             | Self::Goodput {
                 rampup_duration, ..
-            }
-            | Self::Knee {
-                rampup_duration, ..
             } => rampup_duration.unwrap_or(0.0),
+            Self::Knee(args) => args.rampup_duration.unwrap_or(0.0),
             Self::Users(args) => args.rampup_duration.unwrap_or(0.0),
             Self::Constant(args) | Self::Poisson(args) => args.rampup_duration.unwrap_or(0.0),
             Self::Replay { .. } => 0.0,
@@ -1162,8 +1268,8 @@ impl ProfileArgs {
             | Self::Replay { min_prefetch, .. }
             | Self::Throughput { min_prefetch, .. }
             | Self::Sweep { min_prefetch, .. }
-            | Self::Goodput { min_prefetch, .. }
-            | Self::Knee { min_prefetch, .. } => *min_prefetch,
+            | Self::Goodput { min_prefetch, .. } => *min_prefetch,
+            Self::Knee(args) => args.min_prefetch,
             Self::Users(args) => args.min_prefetch,
             Self::Constant(args) | Self::Poisson(args) => args.min_prefetch,
         }
@@ -2508,25 +2614,67 @@ impl BenchmarkArgs {
                     return Err("goodput confidence must be in [0.5, 0.999]".into());
                 }
             }
-            ProfileArgs::Knee {
-                streams,
-                points_each_side,
-                max_step,
-                ..
-            } => {
-                if streams.is_empty() || streams.contains(&0) {
-                    return Err("knee streams must be positive integers".into());
-                }
-                if streams.len()
-                    != streams
-                        .iter()
-                        .collect::<std::collections::HashSet<_>>()
-                        .len()
-                {
-                    return Err("knee detection requires distinct concurrency points".into());
-                }
-                if *points_each_side == 0 || *max_step == 0 {
+            ProfileArgs::Knee(args) => {
+                if args.points_each_side == 0 || args.max_step == 0 {
                     return Err("knee points_each_side and max_step must be > 0".into());
+                }
+                if let Some(streams) = &args.initial_streams {
+                    if args.min_streams.is_some()
+                        || args.max_streams.is_some()
+                        || args.count.is_some()
+                    {
+                        return Err(
+                            "Choose either initial_streams or min_streams, max_streams, \
+                             and count"
+                                .into(),
+                        );
+                    }
+                    if streams.len() < 5 {
+                        return Err(format!(
+                            "knee initial_streams requires at least 5 points, got {}",
+                            streams.len()
+                        ));
+                    }
+                    if streams.contains(&0) {
+                        return Err(
+                            "knee initial_streams must contain only positive integers".into()
+                        );
+                    }
+                    if streams.len()
+                        != streams
+                            .iter()
+                            .collect::<std::collections::HashSet<_>>()
+                            .len()
+                    {
+                        return Err("Knee detection requires distinct concurrency points".into());
+                    }
+                    if streams.windows(2).any(|pair| pair[0] > pair[1]) {
+                        return Err("Knee detection requires increasing concurrency points".into());
+                    }
+                } else {
+                    let (Some(min), Some(max), Some(count)) =
+                        (args.min_streams, args.max_streams, args.count)
+                    else {
+                        return Err(
+                            "Provide initial_streams or all of min_streams, max_streams, \
+                             and count"
+                                .into(),
+                        );
+                    };
+                    if min == 0 || max == 0 {
+                        return Err("knee min_streams and max_streams must be > 0".into());
+                    }
+                    if min >= max {
+                        return Err("max_streams must be greater than min_streams".into());
+                    }
+                    if count < 5 {
+                        return Err("knee count must be >= 5".into());
+                    }
+                    if max - min < count - 1 {
+                        return Err("The min_streams to max_streams range cannot provide count \
+                             distinct integer concurrency points"
+                            .into());
+                    }
                 }
             }
             ProfileArgs::Users(args) => {
@@ -2684,6 +2832,165 @@ mod tests {
                 "poisson".to_string(),
             ]
         );
+    }
+
+    fn knee_profile(value: Value) -> ProfileArgs {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn knee_benchmark(value: Value) -> BenchmarkArgs {
+        let mut args = minimal_benchmark();
+        args.profile = Lenient::known(knee_profile(value));
+        args
+    }
+
+    /// Explicit and generated knee points match Python's `KneeProfileArgs`.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn knee_profile_resolves_python_initial_streams() {
+        let explicit = knee_benchmark(serde_json::json!({
+            "kind": "knee",
+            "initial_streams": [1, 5, 10, 20, 40, 80, 160],
+        }));
+        assert!(explicit.validate().is_ok());
+        let profile = &explicit.profile.known;
+        let ProfileArgs::Knee(args) = profile else {
+            panic!("expected knee");
+        };
+        assert_eq!(
+            args.resolved_initial_streams(),
+            vec![1, 5, 10, 20, 40, 80, 160]
+        );
+        assert_eq!(profile.planned_strategy_count(), 7);
+        assert_eq!(profile.strategy_types(), vec!["concurrent".to_string(); 7]);
+        assert_eq!(profile.streams_list(), vec![1, 5, 10, 20, 40, 80, 160]);
+
+        let generated = knee_benchmark(serde_json::json!({
+            "kind": "knee",
+            "min_streams": 1,
+            "max_streams": 9,
+            "count": 5,
+        }));
+        assert!(generated.validate().is_ok());
+        let ProfileArgs::Knee(args) = &generated.profile.known else {
+            panic!("expected knee");
+        };
+        assert_eq!(args.resolved_initial_streams(), vec![1, 3, 5, 7, 9]);
+
+        let narrow = knee_benchmark(serde_json::json!({
+            "kind": "knee",
+            "min_streams": 1,
+            "max_streams": 10,
+            "count": 7,
+        }));
+        assert!(narrow.validate().is_ok());
+        let ProfileArgs::Knee(args) = &narrow.profile.known else {
+            panic!("expected knee");
+        };
+        assert_eq!(args.resolved_initial_streams(), vec![1, 3, 4, 6, 7, 9, 10]);
+    }
+
+    /// Pydantic-style numeric strings and integral floats are accepted.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn knee_profile_accepts_lax_integer_inputs() {
+        let profile = knee_benchmark(serde_json::json!({
+            "kind": "knee",
+            "initial_streams": ["1", "2", "5", "25", "50"],
+        }));
+        assert!(profile.validate().is_ok());
+        let ProfileArgs::Knee(args) = &profile.profile.known else {
+            panic!("expected knee");
+        };
+        assert_eq!(args.resolved_initial_streams(), vec![1, 2, 5, 25, 50]);
+
+        let profile = knee_benchmark(serde_json::json!({
+            "kind": "knee",
+            "min_streams": "1",
+            "max_streams": 9.0,
+            "count": "5",
+            "points_each_side": "3",
+            "max_step": 2.0,
+        }));
+        assert!(profile.validate().is_ok());
+        let ProfileArgs::Knee(args) = &profile.profile.known else {
+            panic!("expected knee");
+        };
+        assert_eq!(args.resolved_initial_streams(), vec![1, 3, 5, 7, 9]);
+        assert_eq!(args.points_each_side, 3);
+        assert_eq!(args.max_step, 2);
+    }
+
+    /// Invalid knee concurrency configurations are rejected like Python.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn knee_profile_rejects_invalid_initial_points() {
+        let invalid = [
+            serde_json::json!({"kind": "knee"}),
+            serde_json::json!({"kind": "knee", "initial_streams": []}),
+            serde_json::json!({"kind": "knee", "initial_streams": [1, 2, 5, 25]}),
+            serde_json::json!({"kind": "knee", "initial_streams": [1, 2, 5, 5, 25]}),
+            serde_json::json!({"kind": "knee", "initial_streams": [1, 5, 2, 25, 50]}),
+            serde_json::json!({"kind": "knee", "initial_streams": [0, 1, 2, 5, 25]}),
+            serde_json::json!({"kind": "knee", "initial_streams": [-1, 1, 2, 5, 25]}),
+            serde_json::json!({"kind": "knee", "initial_streams": [1.5, 1, 2, 5, 25]}),
+            serde_json::json!({"kind": "knee", "initial_streams": "[1,2,5,25,50]"}),
+            serde_json::json!({"kind": "knee", "min_streams": 1, "max_streams": 9}),
+            serde_json::json!({
+                "kind": "knee", "min_streams": 9, "max_streams": 1, "count": 5,
+            }),
+            serde_json::json!({
+                "kind": "knee", "min_streams": 1, "max_streams": 4, "count": 5,
+            }),
+            serde_json::json!({
+                "kind": "knee", "min_streams": 1, "max_streams": 9, "count": 4,
+            }),
+            serde_json::json!({
+                "kind": "knee",
+                "initial_streams": [1, 2, 5, 25, 50],
+                "min_streams": 1,
+                "max_streams": 9,
+                "count": 5,
+            }),
+        ];
+        for value in invalid {
+            let rejected = match serde_json::from_value::<ProfileArgs>(value.clone()) {
+                Ok(profile) => {
+                    let mut args = minimal_benchmark();
+                    args.profile = Lenient::known(profile);
+                    args.validate().is_err()
+                }
+                Err(_) => true,
+            };
+            assert!(rejected, "expected rejection for {value}");
+        }
+    }
+
+    /// Knee reports use Python's field names and count adaptive rows.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn knee_profile_serializes_python_shape() {
+        let profile = knee_profile(serde_json::json!({
+            "kind": "knee",
+            "initial_streams": [1, 2, 5, 25, 50],
+            "adaptive": true,
+            "points_each_side": 3,
+            "max_step": 2,
+        }));
+        let serialized = serde_json::to_value(&profile).unwrap();
+        assert_eq!(
+            serialized["initial_streams"],
+            serde_json::json!([1, 2, 5, 25, 50])
+        );
+        assert!(serialized.get("streams").is_none());
+        assert_eq!(serialized["adaptive"], true);
+        // Five initial points plus the largest 2 * 3 + 1 refinement grid.
+        assert_eq!(profile.planned_strategy_count(), 12);
+        assert_eq!(profile.strategy_types().len(), 12);
     }
 
     /// Corpus filler requires a path, and a path is rejected for other kinds.

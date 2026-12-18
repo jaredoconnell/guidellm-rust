@@ -145,6 +145,7 @@ fn render_console_from_json(out: &mut impl Write, root: &Value, color: bool) -> 
     if benches.iter().all(is_rust_shaped_benchmark) {
         let flat = flat_benches(&benches);
         render_flat_console(out, &flat, color)?;
+        print_python_knee_results(out, root, color)?;
         return print_python_warnings(out, &benches, color);
     }
 
@@ -223,6 +224,7 @@ fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io:
         writeln!(out)?;
         print_python_slo_attainment(out, benches, color)?;
     }
+    print_python_knee_results(out, root, color)?;
     print_python_warnings(out, benches, color)
 }
 
@@ -1506,6 +1508,92 @@ fn print_python_slo_attainment(
         return Ok(());
     }
     print_table(out, "Per-Objective SLO Attainment", &headers, &rows, color)
+}
+
+/// Knee conclusion block emitted after the SLO table, matching Python's
+/// `GenerativeBenchmarkerConsole.print_knee_profile_results`.
+fn print_python_knee_results(out: &mut impl Write, root: &Value, color: bool) -> io::Result<()> {
+    let Some(conclusions) = root.get("conclusions").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for conclusion in conclusions {
+        if conclusion.get("kind").and_then(Value::as_str) != Some("knee_detection") {
+            continue;
+        }
+        let throughput = conclusion.pointer("/final/throughput");
+        let status = throughput
+            .and_then(|value| value.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let knee = throughput
+            .and_then(|value| value.get("knee"))
+            .and_then(Value::as_f64);
+        let mut details = Vec::new();
+        let (icon, title, style) = if status == "ok" && knee.is_some() {
+            if let Some(saturation) = throughput
+                .and_then(|value| value.get("saturation_concurrency"))
+                .and_then(Value::as_f64)
+            {
+                details.push(format!(
+                    "First measured point at/above knee: {} concurrent streams",
+                    fmt_num(Some(saturation), 0)
+                ));
+            }
+            (
+                "✔",
+                format!("Throughput knee: {} concurrent streams", fmt_num(knee, 2)),
+                SUCCESS,
+            )
+        } else {
+            let reason = throughput
+                .and_then(|value| value.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            details.push(format!("Reason: {reason}"));
+            ("ℹ", "Throughput knee: not detected".to_string(), INFO_TITLE)
+        };
+
+        let plan = conclusion.get("adaptive_plan");
+        if plan
+            .and_then(|value| value.get("status"))
+            .and_then(Value::as_str)
+            == Some("ready")
+        {
+            let concurrencies = plan
+                .and_then(|value| value.get("concurrencies"))
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|item| {
+                            item.as_u64()
+                                .map(|number| number.to_string())
+                                .unwrap_or_else(|| item.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            details.push(format!("Adaptive points selected: {concurrencies}"));
+        } else {
+            let reason = plan
+                .and_then(|value| value.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            details.push(format!("Adaptive refinement skipped: {reason}"));
+        }
+
+        writeln!(out)?;
+        write_status_line(out, icon, &title, style, color)?;
+        for detail in details {
+            if color {
+                writeln!(out, "  {DIM}{detail}{RESET}")?;
+            } else {
+                writeln!(out, "  {detail}")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

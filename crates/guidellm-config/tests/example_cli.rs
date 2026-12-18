@@ -166,6 +166,32 @@ fn parse_concurrent_override_example() {
     let _ = Value::Null;
 }
 
+/// Reported parity command: knee profile with explicit `initial_streams`.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn parse_knee_initial_streams_example() {
+    let scenario = build_run_scenario(&RunSpec {
+        backend: Some("kind=openai_http,target=http://localhost:8000".into()),
+        profile: Some(r#"{"kind":"knee","initial_streams":[1,5,10,20,40,80,160]}"#.into()),
+        data: vec!["kind=synthetic_text,prompt_tokens=1000,output_tokens=1000".into()],
+        constraints: vec!["kind=max_duration,seconds=60".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    scenario.spec.validate().unwrap();
+    match &*scenario.spec.profile {
+        ProfileArgs::Knee(args) => {
+            assert_eq!(
+                args.resolved_initial_streams(),
+                vec![1, 5, 10, 20, 40, 80, 160]
+            );
+        }
+        _ => panic!("expected knee"),
+    }
+    assert_eq!(scenario.spec.profile.planned_strategy_count(), 7);
+}
+
 /// Bare max_duration without seconds/override must fail validation.
 ///
 /// ## WRITTEN BY AI ##

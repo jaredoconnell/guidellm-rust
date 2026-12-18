@@ -159,7 +159,7 @@ pub fn resolve_to_single_benchmark(
             (ProfileArgs::Throughput { .. }, ProfileArgs::Throughput { .. }) => {}
             (ProfileArgs::Sweep { .. }, ProfileArgs::Sweep { .. }) => {}
             (ProfileArgs::Goodput { .. }, ProfileArgs::Goodput { .. }) => {}
-            (ProfileArgs::Knee { .. }, ProfileArgs::Knee { .. }) => {}
+            (ProfileArgs::Knee(_), ProfileArgs::Knee(_)) => {}
             (ProfileArgs::Constant(a), ProfileArgs::Constant(b))
             | (ProfileArgs::Poisson(a), ProfileArgs::Poisson(b)) => {
                 if a.warmup != b.warmup

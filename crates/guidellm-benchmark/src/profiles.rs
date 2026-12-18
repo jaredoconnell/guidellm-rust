@@ -55,9 +55,9 @@ struct GoodputState {
     done: u32,
 }
 
-/// Runs the configured `streams` list first, analyzes for a throughput knee,
-/// then (if adaptive) appends extra probe points from [`knee::adaptive_plan`]
-/// onto `queue` before continuing.
+/// Runs the resolved initial concurrency points first, analyzes for a
+/// throughput knee, then (if adaptive) appends extra probe points from
+/// [`knee::adaptive_plan`] onto `queue` before continuing.
 struct KneeState {
     queue: Vec<u64>,
     initial_len: usize,
@@ -87,15 +87,18 @@ impl ProfileDriver {
                 stop_reason: None,
                 done: 0,
             }),
-            ProfileArgs::Knee { streams, .. } => State::Knee(KneeState {
-                queue: streams.clone(),
-                initial_len: streams.len(),
-                ran: 0,
-                samples: Vec::new(),
-                initial: None,
-                plan: None,
-                finished: false,
-            }),
+            ProfileArgs::Knee(args) => {
+                let streams = args.resolved_initial_streams();
+                State::Knee(KneeState {
+                    initial_len: streams.len(),
+                    queue: streams,
+                    ran: 0,
+                    samples: Vec::new(),
+                    initial: None,
+                    plan: None,
+                    finished: false,
+                })
+            }
             _ => State::Static {
                 next: 0,
                 stopped: false,
@@ -475,13 +478,7 @@ fn knee_observe(
     saturation: Option<Value>,
     aborted: bool,
 ) {
-    let ProfileArgs::Knee {
-        adaptive,
-        points_each_side,
-        max_step,
-        ..
-    } = profile
-    else {
+    let ProfileArgs::Knee(args) = profile else {
         return;
     };
     knee.samples.push(KneeSample {
@@ -504,14 +501,14 @@ fn knee_observe(
                 "reason": "An initial benchmark triggered a stopping_scope='all' constraint",
                 "concurrencies": [],
             })
-        } else if !adaptive {
+        } else if !args.adaptive {
             json!({
                 "status": "skipped",
                 "reason": "Adaptive refinement is disabled",
                 "concurrencies": [],
             })
         } else {
-            knee::adaptive_plan(&analysis, &measured, *points_each_side, *max_step)
+            knee::adaptive_plan(&analysis, &measured, args.points_each_side, args.max_step)
         };
         if let Some(extra) = plan.get("concurrencies").and_then(|v| v.as_array()) {
             for value in extra {
@@ -595,6 +592,41 @@ mod tests {
         assert_eq!(next, Some(12));
         next = advance_goodput(Some(8), Some(9), 1024, 0.1);
         assert!(next.is_none());
+    }
+
+    /// Knee runs one concurrent strategy per resolved initial point.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn knee_sweep_yields_resolved_initial_streams() {
+        let profile: ProfileArgs =
+            serde_json::from_str(r#"{"kind":"knee","initial_streams":[1,5,10,20,40]}"#).unwrap();
+        let metrics = GenerativeMetrics::default();
+        let mut driver = ProfileDriver::new(&profile, 42);
+        let mut labels = Vec::new();
+        while let Some(strategy) = driver.next_strategy(labels.len()) {
+            labels.push(strategy.label());
+            driver
+                .observe(
+                    StrategyStopReason::Completed,
+                    &metrics,
+                    None,
+                    strategy.streams,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            labels,
+            vec![
+                "concurrent@1",
+                "concurrent@5",
+                "concurrent@10",
+                "concurrent@20",
+                "concurrent@40",
+            ]
+        );
+        let conclusion = driver.conclusion().expect("knee conclusion");
+        assert_eq!(conclusion["kind"], "knee_detection");
     }
 
     /// The users profile fans out one users@N strategy per configured count.
