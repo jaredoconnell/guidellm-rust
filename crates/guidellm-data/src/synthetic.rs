@@ -86,8 +86,9 @@ impl SyntheticTextGenerator {
         // Python seeds the graph faker before incrementing `iteration_count`.
         self.filler.reseed(self.seed + self.iteration - 1);
         let graph_data = self.create_conversation_graph_data(self.iteration)?;
-        let turns = finalize_turns(&graph_data)?;
-        ConversationGraph::from_turns(graph_data.graph_id.clone(), turns).map_err(Into::into)
+        let ConversationGraphData { graph_id, turns } = graph_data;
+        let turns = finalize_turns(turns)?;
+        ConversationGraph::from_turns(graph_id, turns).map_err(Into::into)
     }
 
     /// Build one conversation's interchange-level turn data (not yet a
@@ -517,11 +518,14 @@ fn first_column_u64(columns: &Map<String, Value>, key: &str) -> Option<u64> {
 
 /// Convert interchange-level turn data (columns) into finalized
 /// `(ConversationTurnData, GenerationRequest)` pairs ready for graph construction.
+///
+/// Consumes the generated turns so each one moves into the graph instead of
+/// being cloned; output is preallocated to the turn count.
 fn finalize_turns(
-    graph_data: &ConversationGraphData,
+    turns: Vec<ConversationTurnData>,
 ) -> Result<Vec<(ConversationTurnData, GenerationRequest)>, DataError> {
-    let mut out = Vec::new();
-    for turn in &graph_data.turns {
+    let mut out = Vec::with_capacity(turns.len());
+    for turn in turns {
         let turn_type = match first_column_str(&turn.columns, "turn_type_column").as_deref() {
             Some("client_tool_call") => TurnType::ClientToolCall,
             Some("tool_response_injection") => TurnType::ToolResponseInjection,
@@ -558,7 +562,7 @@ fn finalize_turns(
         if let Some(responses) = turn.columns.get("tool_response_column") {
             request.tool_responses = string_list(responses);
         }
-        out.push((turn.clone(), request));
+        out.push((turn, request));
     }
     Ok(out)
 }

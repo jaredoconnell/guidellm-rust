@@ -20,7 +20,8 @@ pub enum BlockTail {
 }
 
 struct BlockEntry {
-    ids: Vec<u32>,
+    /// Immutable token ids shared between the block cache and sibling checks.
+    ids: Arc<[u32]>,
     text: Arc<str>,
 }
 
@@ -28,7 +29,7 @@ pub struct HashPromptBuilder {
     block_size: u64,
     tail: BlockTail,
     /// previous hash -> blocks already issued to siblings
-    siblings: HashMap<Option<i64>, Vec<Vec<u32>>>,
+    siblings: HashMap<Option<i64>, Vec<Arc<[u32]>>>,
     /// `(hash id, block size)` -> token block and its decoded text.
     ///
     /// Size is part of the key because the same hash id can appear as a full
@@ -120,18 +121,17 @@ impl HashPromptBuilder {
         let mut prev: Option<i64> = None;
         let full = input_tokens / self.block_size;
         let rem = input_tokens % self.block_size;
-        let mut used = hash_ids.to_vec();
+        // Borrow the required prefix of the hash-id slice instead of copying it.
+        let mut limit = hash_ids.len();
         if self.tail == BlockTail::DropPartial {
-            let expected = full + u64::from(rem > 0);
-            if used.len() as u64 > expected {
-                used.truncate(expected as usize);
-            }
-            if used.len() as u64 == expected && rem > 0 {
-                used.pop();
+            let expected = (full + u64::from(rem > 0)) as usize;
+            limit = limit.min(expected);
+            if limit == expected && rem > 0 {
+                limit = limit.saturating_sub(1);
             }
         }
-        for (index, hash_id) in used.iter().copied().enumerate() {
-            let is_last = index + 1 == used.len();
+        for (index, hash_id) in hash_ids[..limit].iter().copied().enumerate() {
+            let is_last = index + 1 == limit;
             let size = if self.tail == BlockTail::Remainder && is_last && rem > 0 {
                 rem
             } else {
@@ -182,7 +182,7 @@ impl HashPromptBuilder {
     ) -> Result<BlockEntry, DataError> {
         if let Some(existing) = self.blocks.get(&(hash_id, size)) {
             return Ok(BlockEntry {
-                ids: existing.ids.clone(),
+                ids: Arc::clone(&existing.ids),
                 text: Arc::clone(&existing.text),
             });
         }
@@ -190,11 +190,11 @@ impl HashPromptBuilder {
         self.siblings
             .entry(prev)
             .or_default()
-            .push(fresh.ids.clone());
+            .push(Arc::clone(&fresh.ids));
         self.blocks.insert(
             (hash_id, size),
             BlockEntry {
-                ids: fresh.ids.clone(),
+                ids: Arc::clone(&fresh.ids),
                 text: Arc::clone(&fresh.text),
             },
         );
@@ -225,13 +225,13 @@ impl HashPromptBuilder {
                 .get(&prev)
                 .into_iter()
                 .flatten()
-                .any(|s| s == &block);
+                .any(|s| s.as_ref() == block.as_slice());
             if is_duplicate {
                 continue;
             }
             let text: String = tokenizer.decode(&block).map_err(DataError::from)?;
             return Ok(BlockEntry {
-                ids: block,
+                ids: Arc::from(block),
                 text: Arc::from(text),
             });
         }

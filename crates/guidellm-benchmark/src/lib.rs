@@ -474,7 +474,7 @@ pub async fn benchmark_with_deps(
             }
         };
         let generation_delay = guidellm_schemas::PyDistribution::from_samples(
-            &scheduler.generation_delays(),
+            &scheduler.take_generation_delays(),
             scenario.spec.metrics.confidence,
         );
 
@@ -535,10 +535,23 @@ pub async fn benchmark_with_deps(
                 slo: scenario.spec.metrics.slo.as_ref(),
                 defines_arrival_schedule: strategy.arrival.defines_arrival_schedule(),
                 root_dispatch_delay: metrics.root_dispatch_delay.clone(),
-                turns: metrics.turns.clone(),
                 schedule,
             });
         let end_time = strategy_metrics.end_time.unwrap_or(window.request_end);
+        // worker_loop_lag and runtime_scheduling_lag read the same samples, so
+        // measure the distribution once and drain each buffer once.
+        let scheduling_lag = guidellm_schemas::PyDistribution::from_samples(
+            &scheduler.take_runtime_scheduling_lags(),
+            scenario.spec.metrics.confidence,
+        );
+        let worker_busy_ratio = guidellm_schemas::PyDistribution::from_samples(
+            &scheduler.take_runtime_worker_busy_ratios(),
+            scenario.spec.metrics.confidence,
+        );
+        let global_queue_depth = guidellm_schemas::PyDistribution::from_samples(
+            &scheduler.take_runtime_global_queue_depths(),
+            scenario.spec.metrics.confidence,
+        );
         let scheduler_metrics = guidellm_report::SchedulerMetrics {
             start_time: window.request_start,
             schedule_start_time: window.request_start,
@@ -550,22 +563,10 @@ pub async fn benchmark_with_deps(
             end_time,
             requests_made: metrics.request_totals.clone(),
             generation_delay,
-            runtime_scheduling_lag: guidellm_schemas::PyDistribution::from_samples(
-                &scheduler.runtime_scheduling_lags(),
-                scenario.spec.metrics.confidence,
-            ),
-            worker_loop_lag: guidellm_schemas::PyDistribution::from_samples(
-                &scheduler.runtime_scheduling_lags(),
-                scenario.spec.metrics.confidence,
-            ),
-            runtime_worker_busy_ratio: guidellm_schemas::PyDistribution::from_samples(
-                &scheduler.runtime_worker_busy_ratios(),
-                scenario.spec.metrics.confidence,
-            ),
-            runtime_global_queue_depth: guidellm_schemas::PyDistribution::from_samples(
-                &scheduler.runtime_global_queue_depths(),
-                scenario.spec.metrics.confidence,
-            ),
+            runtime_scheduling_lag: scheduling_lag.clone(),
+            worker_loop_lag: scheduling_lag,
+            runtime_worker_busy_ratio: worker_busy_ratio,
+            runtime_global_queue_depth: global_queue_depth,
             dataset_incomplete: !dataset_exhausted.load(Ordering::SeqCst),
             strategy_type: report_strategy_type(&strategy.kind),
             ..guidellm_report::SchedulerMetrics::default()

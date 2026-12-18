@@ -156,14 +156,12 @@ pub fn build_report_view(report: &Value) -> Value {
     let mut turn_peak_note = Value::Null;
     if let Some(source) = benchmarks.get(peak_index) {
         if let Some(bundle) = build_metrics_by_turn(source) {
-            by_turn = bundle["rows"].clone();
-            turn_agents = bundle["turn_agents"].clone();
-            turn_samples = bundle["turn_samples"].clone();
+            by_turn = json!(bundle.rows);
+            turn_agents = json!(bundle.turn_agents);
+            turn_samples = json!(bundle.turn_samples);
             let mut note_parts: Vec<String> = Vec::new();
-            if bundle["has_subagents"].as_bool() == Some(true) {
-                if let Some(note) = bundle["default_note"].as_str() {
-                    note_parts.push(note.to_string());
-                }
+            if bundle.has_subagents {
+                note_parts.push(bundle.default_note);
             }
             if benchmarks.len() > 1 {
                 let label = peak_run
@@ -910,10 +908,19 @@ fn distribution_side(dist: Option<&Value>) -> Option<Value> {
     Some(json!({"mean": mean_val, "p95": p95_val, "count": count}))
 }
 
+/// Aggregated multi-turn view for one benchmark.
+struct TurnMetricsBundle {
+    rows: Vec<Value>,
+    turn_agents: Vec<Value>,
+    turn_samples: Vec<Value>,
+    has_subagents: bool,
+    default_note: String,
+}
+
 /// Aggregate request stats by conversation turn number (for multi-turn DAG
 /// benchmarks), so the report can chart how latency/tokens evolve over a
 /// conversation. Returns `None` for single-turn benchmarks.
-fn build_metrics_by_turn(benchmark: &Value) -> Option<Value> {
+fn build_metrics_by_turn(benchmark: &Value) -> Option<TurnMetricsBundle> {
     let successful = benchmark
         .pointer("/requests/successful")
         .and_then(Value::as_array)?;
@@ -921,11 +928,11 @@ fn build_metrics_by_turn(benchmark: &Value) -> Option<Value> {
         return None;
     }
     let turn_samples: Vec<Value> = successful.iter().map(turn_sample_from_request).collect();
-    // Only the count of distinct turn indexes is needed, so collect directly
-    // into a set instead of sorting + deduping a `Vec`.
+    // Missing turn indexes default to 0 here and in `turn_sample_from_request`,
+    // so detection and grouping agree.
     let distinct_turn_indexes = turn_samples
         .iter()
-        .filter_map(|s| s.get("turn_index").and_then(Value::as_i64))
+        .map(|s| s.get("turn_index").and_then(Value::as_i64).unwrap_or(0))
         .collect::<std::collections::HashSet<_>>();
     if distinct_turn_indexes.len() <= 1 {
         return None;
@@ -949,26 +956,21 @@ fn build_metrics_by_turn(benchmark: &Value) -> Option<Value> {
     let has_subagents = turn_agents.iter().any(|a| a.3);
     let has_parents = turn_agents.iter().any(|a| !a.3);
     let total_successful = successful.len();
-    // Compute `rows` directly in each branch instead of unifying into a
-    // `default_samples` binding, so the all-requests case can aggregate from
-    // `&turn_samples` without cloning it (it's still needed below).
+    // Filter by borrowed samples so the parent-only branch does not clone the
+    // request views it still needs for the bundle below.
     let (rows, default_note) = if has_subagents && has_parents {
-        let samples: Vec<Value> = turn_samples
-            .iter()
-            .filter(|s| !is_subagent(s.get("agent_id").unwrap_or(&Value::Null)))
-            .cloned()
-            .collect();
-        let note = format!(
-            "Turn curves use parent agents only ({}/{} requests).",
-            samples.len(),
-            total_successful
-        );
-        (aggregate_turn_rows(&samples), note)
+        let is_parent =
+            |sample: &&Value| !is_subagent(sample.get("agent_id").unwrap_or(&Value::Null));
+        let rows = aggregate_turn_rows(turn_samples.iter().filter(is_parent));
+        let parents = turn_samples.iter().filter(is_parent).count();
+        let note =
+            format!("Turn curves use parent agents only ({parents}/{total_successful} requests).");
+        (rows, note)
     } else {
         let note = format!(
             "Turn curves use all requests ({total_successful}/{total_successful} requests)."
         );
-        (aggregate_turn_rows(&turn_samples), note)
+        (aggregate_turn_rows(turn_samples.iter()), note)
     };
     let agents: Vec<Value> = turn_agents
         .into_iter()
@@ -981,13 +983,13 @@ fn build_metrics_by_turn(benchmark: &Value) -> Option<Value> {
             })
         })
         .collect();
-    Some(json!({
-        "rows": rows,
-        "turn_agents": agents,
-        "turn_samples": turn_samples,
-        "has_subagents": has_subagents,
-        "default_note": default_note,
-    }))
+    Some(TurnMetricsBundle {
+        rows,
+        turn_agents: agents,
+        turn_samples,
+        has_subagents,
+        default_note,
+    })
 }
 
 fn turn_sample_from_request(req: &Value) -> Value {
@@ -1004,7 +1006,7 @@ fn turn_sample_from_request(req: &Value) -> Value {
 
 /// Group per-request turn samples by turn index and compute median/percentile
 /// stats within each group for [`build_metrics_by_turn`].
-fn aggregate_turn_rows(samples: &[Value]) -> Vec<Value> {
+fn aggregate_turn_rows<'a>(samples: impl Iterator<Item = &'a Value>) -> Vec<Value> {
     let mut buckets: BTreeMap<i64, Vec<&Value>> = BTreeMap::new();
     for sample in samples {
         let index = sample
@@ -1016,23 +1018,34 @@ fn aggregate_turn_rows(samples: &[Value]) -> Vec<Value> {
     buckets
         .into_iter()
         .map(|(turn_index, group)| {
-            let latencies = nums(&group, "latency_ms");
-            let ttfts = nums(&group, "ttft_ms");
-            let itls = nums(&group, "itl_ms");
-            let prompt_tokens = nums(&group, "prompt_tokens");
-            let history = nums(&group, "history_len");
+            // Sort each metric once, then reuse the ordering for every median
+            // and empirical percentile in this turn group.
+            let mut latencies = nums(&group, "latency_ms");
+            let mut ttfts = nums(&group, "ttft_ms");
+            let mut itls = nums(&group, "itl_ms");
+            let mut prompt_tokens = nums(&group, "prompt_tokens");
+            let mut history = nums(&group, "history_len");
+            for values in [
+                &mut latencies,
+                &mut ttfts,
+                &mut itls,
+                &mut prompt_tokens,
+                &mut history,
+            ] {
+                values.sort_by(f64::total_cmp);
+            }
             json!({
                 "turn_index": turn_index,
                 "count": group.len(),
-                "history_len_median": safe_median(&history),
-                "prompt_tokens_median": safe_median(&prompt_tokens),
-                "prompt_tokens_p95": empirical_percentile(&prompt_tokens, 0.95),
-                "request_latency_p95_ms": empirical_percentile(&latencies, 0.95),
-                "request_latency_p99_ms": empirical_percentile(&latencies, 0.99),
-                "ttft_p95_ms": empirical_percentile(&ttfts, 0.95),
-                "ttft_p99_ms": empirical_percentile(&ttfts, 0.99),
-                "itl_p95_ms": empirical_percentile(&itls, 0.95),
-                "itl_p99_ms": empirical_percentile(&itls, 0.99),
+                "history_len_median": median_sorted(&history),
+                "prompt_tokens_median": median_sorted(&prompt_tokens),
+                "prompt_tokens_p95": empirical_percentile_sorted(&prompt_tokens, 0.95),
+                "request_latency_p95_ms": empirical_percentile_sorted(&latencies, 0.95),
+                "request_latency_p99_ms": empirical_percentile_sorted(&latencies, 0.99),
+                "ttft_p95_ms": empirical_percentile_sorted(&ttfts, 0.95),
+                "ttft_p99_ms": empirical_percentile_sorted(&ttfts, 0.99),
+                "itl_p95_ms": empirical_percentile_sorted(&itls, 0.95),
+                "itl_p99_ms": empirical_percentile_sorted(&itls, 0.99),
             })
         })
         .collect()
@@ -1046,27 +1059,16 @@ fn nums(group: &[&Value], key: &str) -> Vec<f64> {
         .collect()
 }
 
-/// Empirical CDF percentile, matching Python `Percentiles.from_pdf` (`searchsorted` left).
-fn empirical_percentile(values: &[f64], quantile: f64) -> Value {
-    if values.is_empty() {
+/// Empirical CDF percentile over an already-sorted slice, matching Python
+/// `Percentiles.from_pdf` (`searchsorted` left).
+fn empirical_percentile_sorted(sorted: &[f64], quantile: f64) -> Value {
+    if sorted.is_empty() {
         return Value::Null;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
     let n = sorted.len() as f64;
-    let mut unique: Vec<(f64, f64)> = Vec::new();
-    for value in sorted {
-        if let Some(last) = unique.last_mut() {
-            if last.0 == value {
-                last.1 += 1.0;
-                continue;
-            }
-        }
-        unique.push((value, 1.0));
-    }
     let mut cdf = 0.0;
-    for (value, weight) in unique {
-        cdf += weight / n;
+    for value in sorted {
+        cdf += 1.0 / n;
         if cdf + f64::EPSILON >= quantile {
             return json!(value);
         }
@@ -1074,12 +1076,11 @@ fn empirical_percentile(values: &[f64], quantile: f64) -> Value {
     Value::Null
 }
 
-fn safe_median(values: &[f64]) -> Value {
-    if values.is_empty() {
+/// Median of an already-sorted slice.
+fn median_sorted(sorted: &[f64]) -> Value {
+    if sorted.is_empty() {
         return Value::Null;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
     let mid = sorted.len() / 2;
     let median = if sorted.len().is_multiple_of(2) {
         (sorted[mid - 1] + sorted[mid]) / 2.0

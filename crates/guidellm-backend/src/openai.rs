@@ -1325,13 +1325,16 @@ impl StreamState {
         audio: &AudioRequestContext,
         policy: OutputMetricPolicy,
     ) -> (GenerationResponse, Option<String>) {
+        // Capture events before compiling so a compilation failure still keeps
+        // the audio alongside the partial response.
+        let audio_requested = self.audio_requested;
+        let events = std::mem::take(&mut self.audio_events);
         let (mut response, error) = match self.compile(request, history, usage_style) {
             Ok(response) => (response, None),
             Err(message) => (GenerationResponse::default(), Some(message)),
         };
         response.output_policy = policy;
-        if !self.audio_events.is_empty() || self.audio_requested {
-            let events = std::mem::take(&mut self.audio_events);
+        if !events.is_empty() || audio_requested {
             response.audio_capture = Some(audio.capture(CaptureMode::Sse { events }, true));
         }
         (response, error)
@@ -1719,9 +1722,10 @@ impl StreamState {
     }
 
     /// Build the final (possibly partial, if cancelled) [`GenerationResponse`]
-    /// from accumulated stream state.
+    /// from accumulated stream state. Consumes the accumulator so text, tool
+    /// calls, usage, and metrics move into the response instead of cloning.
     fn compile(
-        &self,
+        self,
         request: &GenerationRequest,
         history: &[HistoryMessage],
         usage_style: UsageStyle,
@@ -1729,29 +1733,29 @@ impl StreamState {
         let text = if self.text.is_empty() && !self.text_seen {
             None
         } else {
-            Some(self.text.clone())
+            Some(self.text)
         };
         let tool_calls = if self.tool_calls.is_empty() {
             None
         } else {
-            Some(self.tool_calls.clone())
+            Some(self.tool_calls)
         };
         let reasoning = if self.reasoning.is_empty() {
             None
         } else {
-            Some(self.reasoning.clone())
+            Some(self.reasoning)
         };
         let decoded = crate::formats::Decoded {
             text,
             reasoning,
             tool_calls,
-            response_id: self.response_id.clone(),
-            usage: self.usage.clone(),
-            response_metrics: self.response_metrics.clone(),
+            response_id: self.response_id,
+            usage: self.usage,
+            response_metrics: self.response_metrics,
             usage_style,
-            audio_events: self.audio_events.clone(),
+            audio_events: Vec::new(),
         };
-        finish_response(request, history, &decoded)
+        finish_response(request, history, decoded)
     }
 }
 
@@ -2064,19 +2068,29 @@ fn parse_tool_calls(value: Option<&Value>) -> Option<Vec<ToolCall>> {
 
 /// Assemble a [`GenerationResponse`] from a decoded completion, classifying
 /// output tokens as tool-only vs. mixed-content-with-tools when tool calls are present.
+///
+/// Takes ownership of `decoded` so text, tool calls, usage, and response
+/// metrics move into the response. Audio events are not part of the response
+/// body and are captured by the caller.
 fn finish_response(
     request: &GenerationRequest,
     history: &[HistoryMessage],
-    decoded: &crate::formats::Decoded,
+    decoded: crate::formats::Decoded,
 ) -> Result<GenerationResponse, String> {
-    let (input, mut output) = extract_metrics(
-        decoded.usage.as_ref(),
-        decoded.text.as_deref(),
-        decoded.usage_style,
-    )?;
-    if let Some(calls) = &decoded.tool_calls {
+    let crate::formats::Decoded {
+        text,
+        reasoning,
+        tool_calls,
+        response_id,
+        usage,
+        response_metrics,
+        usage_style,
+        ..
+    } = decoded;
+    let (input, mut output) = extract_metrics(usage.as_ref(), text.as_deref(), usage_style)?;
+    if let Some(calls) = &tool_calls {
         output.tool_call_count = Some(calls.len() as u64);
-        if decoded.text.is_none() {
+        if text.is_none() {
             output.tool_call_tokens = output.text_tokens;
         } else {
             output.mixed_content_tool_tokens = output.text_tokens;
@@ -2084,16 +2098,27 @@ fn finish_response(
     }
     Ok(GenerationResponse {
         request_id: Some(request.request_id.clone()),
-        response_id: decoded.response_id.clone(),
-        text: decoded.text.clone(),
-        reasoning_text: decoded.reasoning.clone(),
+        response_id,
+        text,
+        reasoning_text: reasoning,
         input_metrics: input,
         output_metrics: output,
-        response_metrics: decoded.response_metrics.clone(),
-        tool_calls: decoded.tool_calls.clone(),
+        response_metrics,
+        tool_calls,
         injected_tool_messages: injection_tool_messages(request, history),
         ..Default::default()
     })
+}
+
+/// A default response that keeps audio capture from `response`.
+///
+/// Compilation and validation failures discard text/usage, but captured audio
+/// remains available for measurement and retention.
+fn default_keeping_audio(mut response: GenerationResponse) -> GenerationResponse {
+    GenerationResponse {
+        audio_capture: response.audio_capture.take(),
+        ..Default::default()
+    }
 }
 
 /// Apply `tool_call_missing_behavior` when a client tool-call turn's response
@@ -2711,37 +2736,43 @@ impl Backend for OpenaiHttpBackend {
                     ));
                 }
             };
-            let mut response = match finish_response(request, history, &decoded) {
-                Ok(response) => response,
-                Err(message) => {
-                    info.status = RequestStatus::Errored;
-                    info.error = Some(message);
-                    return Ok(ResolveOutcome {
-                        response: GenerationResponse::default(),
-                        info,
-                        request_args,
-                    });
-                }
+            // Audio capture is independent of response compilation and media
+            // retention, so take it before consuming the decoded payload and
+            // attach it even when compilation or validation fails.
+            let mut decoded = decoded;
+            let audio_events = std::mem::take(&mut decoded.audio_events);
+            let (mut response, compile_error) = match finish_response(request, history, decoded) {
+                Ok(response) => (response, None),
+                Err(message) => (GenerationResponse::default(), Some(message)),
             };
+            if !audio_events.is_empty() || prepared.audio.audio_requested {
+                response.audio_capture = Some(prepared.audio.capture(
+                    CaptureMode::Sse {
+                        events: audio_events,
+                    },
+                    false,
+                ));
+            }
+            if let Some(message) = compile_error {
+                info.status = RequestStatus::Errored;
+                info.error = Some(message);
+                return Ok(ResolveOutcome {
+                    response,
+                    info,
+                    request_args,
+                });
+            }
             response.output_policy = prepared.output_policy;
             if let Err(message) = validate_transcription_response(format, &response) {
                 info.status = RequestStatus::Errored;
                 info.error = Some(message);
                 return Ok(ResolveOutcome {
-                    response: GenerationResponse::default(),
+                    response,
                     info,
                     request_args,
                 });
             }
             info.status = RequestStatus::Completed;
-            if !decoded.audio_events.is_empty() || prepared.audio.audio_requested {
-                response.audio_capture = Some(prepared.audio.capture(
-                    CaptureMode::Sse {
-                        events: decoded.audio_events,
-                    },
-                    false,
-                ));
-            }
             apply_missing_tool_call(
                 &mut info,
                 request,
@@ -3268,7 +3299,7 @@ async fn collect_sse_stream(
         (
             RequestStatus::Errored,
             Some(message),
-            GenerationResponse::default(),
+            default_keeping_audio(response),
         )
     } else if !stream_done {
         (
@@ -3280,7 +3311,7 @@ async fn collect_sse_stream(
         (
             RequestStatus::Errored,
             Some(message),
-            GenerationResponse::default(),
+            default_keeping_audio(response),
         )
     } else {
         (RequestStatus::Completed, None, response)
@@ -3623,6 +3654,35 @@ mod limit_tests {
 #[cfg(test)]
 mod parity_tests {
     use super::*;
+
+    /// Audio capture survives a response-compilation failure.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn compile_failure_keeps_captured_audio() {
+        // Conflicting usage fields make transcription compilation fail.
+        let state = StreamState {
+            audio_requested: true,
+            usage: Some(json!({"input_tokens": 5, "prompt_tokens": 7})),
+            ..Default::default()
+        };
+        let audio = AudioRequestContext {
+            audio_requested: true,
+            ..Default::default()
+        };
+        let (response, error) = state.into_response(
+            &GenerationRequest::new("p", 4, None),
+            &[],
+            UsageStyle::Transcription,
+            &audio,
+            OutputMetricPolicy::ServerOnly,
+        );
+        assert!(error.is_some(), "conflicting usage must fail compilation");
+        let capture = response
+            .audio_capture
+            .expect("audio capture survives failure");
+        assert!(capture.audio_requested);
+    }
 
     /// Only a non-empty, index-0, single-choice response is accepted.
     ///

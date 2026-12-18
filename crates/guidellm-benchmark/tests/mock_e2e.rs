@@ -419,3 +419,55 @@ async fn audio_transcription_records_input_audio_metrics() {
     assert_eq!(args["files"]["file"][2], "audio/wav");
     assert_eq!(args["body"]["model"], "mock");
 }
+
+/// `metrics.sample_size=0` exports every completed record without payloads
+/// while aggregate metrics still count them all.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sample_size_zero_clears_payloads_but_keeps_counts() {
+    let base = spawn_server(fast_config(None)).await;
+    let report = run(
+        &base,
+        "kind=synchronous",
+        vec!["kind=max_requests,count=4".into()],
+        vec![("metrics.sample_size".into(), "0".into())],
+    )
+    .await;
+
+    let bench = &report.benchmarks[0];
+    assert_eq!(bench.requests.successful.len(), 4);
+    for sample in &bench.requests.successful {
+        assert!(sample.request_args.is_none());
+        assert!(sample.output.is_none());
+        assert!(sample.reasoning_output.is_none());
+        assert!(sample.tool_calls.is_none());
+        assert!(sample.output_media.is_none());
+        assert!(!sample.request_id.is_empty());
+    }
+    assert_eq!(bench.metrics.request_totals.successful, 4);
+}
+
+/// Positive `metrics.sample_size` reservoir-samples the report array while
+/// aggregate metrics still see every record.
+///
+/// ## WRITTEN BY AI ##
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn positive_sample_size_caps_report_arrays() {
+    let base = spawn_server(fast_config(None)).await;
+    let report = run(
+        &base,
+        "kind=synchronous",
+        vec!["kind=max_requests,count=6".into()],
+        vec![("metrics.sample_size".into(), "2".into())],
+    )
+    .await;
+
+    let bench = &report.benchmarks[0];
+    assert_eq!(bench.requests.successful.len(), 2);
+    // Retained samples keep their payloads.
+    for sample in &bench.requests.successful {
+        assert!(sample.output.is_some() || sample.output_tokens.unwrap_or(0) > 0);
+    }
+    assert_eq!(bench.metrics.request_totals.successful, 6);
+}

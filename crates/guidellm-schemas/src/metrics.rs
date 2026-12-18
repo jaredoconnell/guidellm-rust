@@ -1,6 +1,8 @@
 //! Metric aggregates compatible with GuideLLM console / report nesting.
 
 use indexmap::IndexMap;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -148,50 +150,41 @@ fn normalize_weighted(
     count: Option<u64>,
 ) -> NormalizedPdf {
     let mut raw: Vec<(f64, f64)> = input.into_iter().collect();
+    // The declared count and CI eligibility come from the *original*
+    // observations, before duplicates merge or non-positive weights drop.
     let weight_sum: f64 = raw.iter().map(|(_, weight)| *weight).sum();
     let count = count.unwrap_or_else(|| weight_sum.round().max(0.0) as u64);
     let all_unit = raw.iter().all(|(_, weight)| *weight == 1.0);
-    let ci_values = all_unit.then(|| {
-        let mut values: Vec<f64> = raw.iter().map(|(value, _)| *value).collect();
-        values.sort_by(f64::total_cmp);
-        values
-    });
-
     raw.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut values: Vec<f64> = Vec::with_capacity(raw.len());
-    let mut weights: Vec<f64> = Vec::with_capacity(raw.len());
+    // The sorted input is already the sorted CI sample set; no second sort.
+    let ci_values = all_unit.then(|| raw.iter().map(|(value, _)| *value).collect());
+
+    // Merge equal observations in place, then normalize surviving weights.
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
     for (value, weight) in raw {
-        match values.last_mut() {
-            Some(last) if *last == value => {
-                if let Some(total) = weights.last_mut() {
-                    *total += weight;
-                }
-            }
-            _ => {
-                values.push(value);
-                weights.push(weight);
-            }
+        match merged.last_mut() {
+            Some((last, total)) if *last == value => *total += weight,
+            _ => merged.push((value, weight)),
         }
     }
-
-    let mut keep = Vec::with_capacity(values.len());
-    for (index, weight) in weights.iter().enumerate() {
-        if *weight > 0.0 {
-            keep.push(index);
-        }
-    }
-    values = keep.iter().map(|&index| values[index]).collect();
-    weights = keep.iter().map(|&index| weights[index]).collect();
-
-    let total: f64 = weights.iter().sum();
-    let probabilities = if values.is_empty() {
+    merged.retain(|(_, weight)| *weight > 0.0);
+    let total_weight: f64 = merged.iter().map(|(_, weight)| *weight).sum();
+    let probabilities = if merged.is_empty() {
         Vec::new()
-    } else if total <= 1e-6 {
-        let uniform = 1.0 / values.len() as f64;
-        vec![uniform; values.len()]
+    } else if total_weight <= 1e-6 {
+        let uniform = 1.0 / merged.len() as f64;
+        vec![uniform; merged.len()]
     } else {
-        weights.iter().map(|weight| weight / total).collect()
+        merged
+            .iter_mut()
+            .map(|(_, weight)| {
+                let probability = *weight / total_weight;
+                *weight = probability;
+                probability
+            })
+            .collect()
     };
+    let values = merged.iter().map(|(value, _)| *value).collect();
 
     NormalizedPdf {
         values,
@@ -659,33 +652,24 @@ struct BucketAcc {
     request_count: u64,
     input_tokens: u64,
     output_tokens: u64,
-    input_token_samples: Vec<f64>,
-    output_token_samples: Vec<f64>,
-    total_token_samples: Vec<f64>,
-    latencies_ms: Vec<f64>,
-    ttft_ms: Vec<f64>,
-    ttfo_ms: Vec<f64>,
-    tpot_ms: Vec<f64>,
-    itl_ms: Vec<f64>,
-    input_words: Vec<f64>,
-    output_words: Vec<f64>,
-    input_chars: Vec<f64>,
-    output_chars: Vec<f64>,
     /// Running sums so live progress can show means without sorting samples.
     latency_sum_ms: f64,
     latency_n: u64,
     ttft_sum_ms: f64,
     ttft_n: u64,
-    itl_sum_ms: f64,
-    itl_n: u64,
+    /// ITL is weighted by token intervals (`output_text_tokens - 1`), matching
+    /// Python's live `RunningMetricStats` weighting.
+    itl_weighted_sum_ms: f64,
+    itl_weight: f64,
 }
 
 impl BucketAcc {
-    /// Fold one request's usage/timings into the running token, latency, and
-    /// text-size samples for this status bucket (successful/incomplete/errored).
+    /// Fold one request's counters and running sums for live progress.
     ///
-    /// Missing token counts are omitted from distributions rather than coerced
-    /// to zero; measured zeros remain real samples.
+    /// Per-request samples are intentionally not retained: final distributions
+    /// are compiled from the complete measurement records in
+    /// [`MetricsAccumulator::compile_window`], so keeping a second copy here
+    /// would only duplicate memory during a run.
     fn update(
         &mut self,
         input: &UsageMetrics,
@@ -694,37 +678,15 @@ impl BucketAcc {
         output_text_tokens: Option<u64>,
     ) {
         self.request_count += 1;
-        let in_tokens = input.known_total_tokens();
-        let out_tokens = output.known_total_tokens();
-        if let Some(tokens) = in_tokens {
+        if let Some(tokens) = input.known_total_tokens() {
             self.input_tokens += tokens;
-            self.input_token_samples.push(tokens as f64);
         }
-        if let Some(tokens) = out_tokens {
+        if let Some(tokens) = output.known_total_tokens() {
             self.output_tokens += tokens;
-            self.output_token_samples.push(tokens as f64);
-        }
-        if let (Some(input_tokens), Some(output_tokens)) = (in_tokens, out_tokens) {
-            self.total_token_samples
-                .push((input_tokens + output_tokens) as f64);
-        }
-
-        if let Some(w) = input.text_words {
-            self.input_words.push(w as f64);
-        }
-        if let Some(w) = output.text_words {
-            self.output_words.push(w as f64);
-        }
-        if let Some(c) = input.text_characters {
-            self.input_chars.push(c as f64);
-        }
-        if let Some(c) = output.text_characters {
-            self.output_chars.push(c as f64);
         }
 
         if let (Some(start), Some(end)) = (info.timings.request_start, info.timings.request_end) {
             let ms = (end - start) * 1000.0;
-            self.latencies_ms.push(ms);
             self.latency_sum_ms += ms;
             self.latency_n += 1;
         }
@@ -733,17 +695,10 @@ impl BucketAcc {
             info.timings.first_token_iteration,
         ) {
             let ms = (first - start) * 1000.0;
-            self.ttft_ms.push(ms);
             self.ttft_sum_ms += ms;
             self.ttft_n += 1;
         }
-        if let (Some(start), Some(first)) = (
-            info.timings.request_start,
-            info.timings.first_output_token_iteration,
-        ) {
-            self.ttfo_ms.push((first - start) * 1000.0);
-        }
-        // TPOT/ITL are text-token timings; audio-only output has no text tokens.
+        // ITL is a text-token timing; audio-only output has no text tokens.
         if let (Some(first), Some(last), Some(text_tokens)) = (
             info.timings.first_token_iteration,
             info.timings.last_token_iteration,
@@ -751,42 +706,11 @@ impl BucketAcc {
         ) {
             if text_tokens > 1 {
                 let gen_s = (last - first).max(0.0);
-                let tpot = (gen_s / (text_tokens - 1) as f64) * 1000.0;
-                self.tpot_ms.push(tpot);
-                self.itl_ms.push(tpot);
-                self.itl_sum_ms += tpot;
-                self.itl_n += 1;
+                let itl = (gen_s / (text_tokens - 1) as f64) * 1000.0;
+                let weight = (text_tokens - 1) as f64;
+                self.itl_weighted_sum_ms += itl * weight;
+                self.itl_weight += weight;
             }
-        }
-    }
-
-    /// Finalize accumulated samples into the reportable [`StatusMetrics`] shape.
-    fn into_metrics(self, confidence: Option<f64>) -> StatusMetrics {
-        StatusMetrics {
-            request_count: self.request_count,
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
-            input_tokens_per_request: DistributionStats::from_samples_ci(
-                self.input_token_samples,
-                confidence,
-            ),
-            output_tokens_per_request: DistributionStats::from_samples_ci(
-                self.output_token_samples,
-                confidence,
-            ),
-            total_tokens_per_request: DistributionStats::from_samples_ci(
-                self.total_token_samples,
-                confidence,
-            ),
-            request_latency_ms: DistributionStats::from_samples_ci(self.latencies_ms, confidence),
-            time_to_first_token_ms: DistributionStats::from_samples_ci(self.ttft_ms, confidence),
-            time_to_first_output_token_ms: DistributionStats::from_samples(self.ttfo_ms),
-            time_per_output_token_ms: DistributionStats::from_samples(self.tpot_ms),
-            inter_token_latency_ms: DistributionStats::from_samples(self.itl_ms),
-            input_words_per_request: DistributionStats::from_samples(self.input_words),
-            output_words_per_request: DistributionStats::from_samples(self.output_words),
-            input_characters_per_request: DistributionStats::from_samples(self.input_chars),
-            output_characters_per_request: DistributionStats::from_samples(self.output_chars),
         }
     }
 }
@@ -837,20 +761,99 @@ pub struct CompiledWindow {
 #[derive(Debug, Default)]
 pub struct MetricsAccumulator {
     prefer_response_metrics: bool,
-    /// `None` keeps all requests; `Some(0)` keeps none; otherwise caps each bucket.
+    /// `None` keeps every record with payloads; `Some(0)` keeps every record
+    /// without payloads; `Some(n)` reservoir-samples `n` per status.
     sample_size: Option<usize>,
     defines_arrival_schedule: bool,
     confidence: Option<f64>,
-    /// Every terminal request, in completion order. Compile filters this list.
+    /// Every terminal request, lightweight and in completion order. Compile
+    /// filters this list; it is the only complete metric source.
     terminal: Vec<GenerativeRequestStats>,
     successful: BucketAcc,
     incomplete: BucketAcc,
     errored: BucketAcc,
-    successful_requests: Vec<GenerativeRequestStats>,
-    incomplete_requests: Vec<GenerativeRequestStats>,
-    errored_requests: Vec<GenerativeRequestStats>,
+    successful_requests: RequestReservoir,
+    incomplete_requests: RequestReservoir,
+    errored_requests: RequestReservoir,
     start: Option<f64>,
     end: Option<f64>,
+}
+
+/// Seed for the per-status report reservoirs.
+///
+/// Python draws from the global `random` module; cross-language draws may
+/// differ. A fixed seed keeps Rust runs reproducible while preserving the
+/// uniform-reservoir distribution.
+const RESERVOIR_SEED: u64 = 0x6775_6964_656c_6c6d;
+
+/// One status bucket's report sampling state.
+///
+/// Mirrors Python `GenerativeRequestsAccumulator.update_estimate`: when the
+/// reservoir is full, each new record replaces a uniformly chosen slot with
+/// probability `n / seen`, so every observed record has equal retainment
+/// probability. Replacing a slot drops the evicted record's payload.
+#[derive(Debug)]
+struct RequestReservoir {
+    sample_size: Option<usize>,
+    items: Vec<GenerativeRequestStats>,
+    /// Eligible records offered so far, including rejected ones.
+    seen: u64,
+    rng: StdRng,
+}
+
+impl Default for RequestReservoir {
+    fn default() -> Self {
+        Self {
+            sample_size: None,
+            items: Vec::new(),
+            seen: 0,
+            rng: StdRng::seed_from_u64(RESERVOIR_SEED),
+        }
+    }
+}
+
+/// Where an offered record goes in a [`RequestReservoir`].
+enum ReservoirSlot {
+    Push,
+    Replace(usize),
+    Drop,
+}
+
+impl RequestReservoir {
+    fn plan(&mut self) -> ReservoirSlot {
+        match self.sample_size {
+            // Keep every record: unlimited payloads, or all lightweight records
+            // for `Some(0)`.
+            None | Some(0) => ReservoirSlot::Push,
+            Some(size) => {
+                self.seen += 1;
+                if self.items.len() < size {
+                    ReservoirSlot::Push
+                } else if size as f64 / self.seen as f64 >= self.rng.gen::<f64>() {
+                    ReservoirSlot::Replace(self.rng.gen_range(0..size))
+                } else {
+                    ReservoirSlot::Drop
+                }
+            }
+        }
+    }
+
+    /// Offer one record. `build_full` runs only when the record is retained
+    /// with payloads, so rejected samples never construct heavyweight fields.
+    fn offer(
+        &mut self,
+        lightweight: &GenerativeRequestStats,
+        build_full: impl FnOnce() -> GenerativeRequestStats,
+    ) {
+        match self.plan() {
+            ReservoirSlot::Push if self.sample_size == Some(0) => {
+                self.items.push(lightweight.clone());
+            }
+            ReservoirSlot::Push => self.items.push(build_full()),
+            ReservoirSlot::Replace(index) => self.items[index] = build_full(),
+            ReservoirSlot::Drop => {}
+        }
+    }
 }
 
 impl MetricsAccumulator {
@@ -863,9 +866,12 @@ impl MetricsAccumulator {
     }
 
     /// Cap how many per-request stats are retained per status bucket for the
-    /// final report (`None` = unlimited, `Some(0)` = aggregates only).
+    /// final report (`None` = unlimited, `Some(0)` = lightweight records only).
     pub fn with_sample_size(mut self, sample_size: Option<usize>) -> Self {
         self.sample_size = sample_size;
+        self.successful_requests.sample_size = sample_size;
+        self.incomplete_requests.sample_size = sample_size;
+        self.errored_requests.sample_size = sample_size;
         self
     }
 
@@ -879,23 +885,6 @@ impl MetricsAccumulator {
         self.defines_arrival_schedule = defines_arrival_schedule;
         self.confidence = confidence;
         self
-    }
-
-    /// Push `stats` onto `bucket` while respecting the configured `sample_size` cap.
-    fn maybe_keep(
-        sample_size: Option<usize>,
-        bucket: &mut Vec<GenerativeRequestStats>,
-        stats: GenerativeRequestStats,
-    ) {
-        match sample_size {
-            Some(0) => {}
-            None => bucket.push(stats),
-            Some(n) => {
-                if bucket.len() < n {
-                    bucket.push(stats);
-                }
-            }
-        }
     }
 
     pub fn start_end(&self) -> (Option<f64>, Option<f64>) {
@@ -937,7 +926,8 @@ impl MetricsAccumulator {
             request_latency_s: mean_of(self.successful.latency_sum_ms, self.successful.latency_n)
                 .map(|ms| ms / 1000.0),
             ttft_ms: mean_of(self.successful.ttft_sum_ms, self.successful.ttft_n),
-            itl_ms: mean_of(self.successful.itl_sum_ms, self.successful.itl_n),
+            itl_ms: (self.successful.itl_weight > 0.0)
+                .then(|| self.successful.itl_weighted_sum_ms / self.successful.itl_weight),
             prompt_tokens_mean,
             total_tokens_mean,
         }
@@ -945,8 +935,19 @@ impl MetricsAccumulator {
 
     /// Ingest a terminal (completed/cancelled/errored) request result, updating
     /// the window bounds and the appropriate status bucket.
+    ///
+    /// Cancelled requests that never started and non-terminal statuses are
+    /// ignored, matching Python's routing in `update_estimate`.
     pub fn update(&mut self, result: &RequestResult) {
         let completed = result.info.status == RequestStatus::Completed;
+        let eligible = match result.info.status {
+            RequestStatus::Completed | RequestStatus::Errored => true,
+            RequestStatus::Cancelled => result.info.timings.resolve_start.is_some(),
+            _ => false,
+        };
+        if !eligible {
+            return;
+        }
         let resolved = match &result.response {
             Some(resp) => {
                 let policy = if resp.audio.as_ref().is_some_and(|audio| audio.audio_only) {
@@ -1005,12 +1006,10 @@ impl MetricsAccumulator {
             self.end = Some(self.end.map_or(t, |e| e.max(t)));
         }
 
-        let stats = GenerativeRequestStats::from_resolved(result, resolved.clone());
-        // Metrics only need measurements; never retain media on every terminal
-        // request. Sampled report buckets keep their own copy below.
-        let mut terminal_stats = stats.clone();
-        terminal_stats.output_media = None;
-        self.terminal.push(terminal_stats);
+        // Every measurement record is retained lightweight for aggregation;
+        // only reservoir-retained report records keep payloads.
+        let lightweight =
+            GenerativeRequestStats::from_resolved_with_payloads(result, resolved.clone(), false);
         match result.info.status {
             RequestStatus::Completed => {
                 self.successful.update(
@@ -1019,16 +1018,28 @@ impl MetricsAccumulator {
                     &result.info,
                     resolved.output_text_tokens,
                 );
-                Self::maybe_keep(self.sample_size, &mut self.successful_requests, stats);
+                self.successful_requests.offer(&lightweight, || {
+                    GenerativeRequestStats::from_resolved_with_payloads(
+                        result,
+                        resolved.clone(),
+                        true,
+                    )
+                });
             }
-            RequestStatus::Cancelled if result.info.timings.resolve_start.is_some() => {
+            RequestStatus::Cancelled => {
                 self.incomplete.update(
                     &resolved.input,
                     &resolved.output,
                     &result.info,
                     resolved.output_text_tokens,
                 );
-                Self::maybe_keep(self.sample_size, &mut self.incomplete_requests, stats);
+                self.incomplete_requests.offer(&lightweight, || {
+                    GenerativeRequestStats::from_resolved_with_payloads(
+                        result,
+                        resolved.clone(),
+                        true,
+                    )
+                });
             }
             RequestStatus::Errored => {
                 self.errored.update(
@@ -1037,10 +1048,17 @@ impl MetricsAccumulator {
                     &result.info,
                     resolved.output_text_tokens,
                 );
-                Self::maybe_keep(self.sample_size, &mut self.errored_requests, stats);
+                self.errored_requests.offer(&lightweight, || {
+                    GenerativeRequestStats::from_resolved_with_payloads(
+                        result,
+                        resolved.clone(),
+                        true,
+                    )
+                });
             }
             _ => {}
         }
+        self.terminal.push(lightweight);
     }
 
     pub fn spans(&self) -> Vec<RequestSpan> {
@@ -1263,9 +1281,9 @@ impl MetricsAccumulator {
                 Some(status_dist(&samples, confidence, |s| s.scheduling));
         }
         let requests = BenchmarkRequests {
-            successful: successful_requests,
-            errored: errored_requests,
-            incomplete: incomplete_requests,
+            successful: successful_requests.items,
+            errored: errored_requests.items,
+            incomplete: incomplete_requests.items,
             total: None,
         };
         CompiledWindow {
@@ -1280,9 +1298,10 @@ impl MetricsAccumulator {
     }
 }
 
-/// Build a [`StatusMetrics`] for one status, but with ttft/ttfot/itl samples
-/// restricted to requests whose *event* (not whole lifetime) overlaps the
-/// measurement window, since those events can fall outside the request span.
+/// Build a [`StatusMetrics`] for one status from the complete measurement
+/// records. TTFT/TTFOT/ITL samples are restricted to requests whose *event*
+/// (not whole lifetime) overlaps the measurement window; counts, token
+/// distributions, latency, and TPOT use every in-window request.
 fn bucket_from<'a>(
     requests: &[GenerativeRequestStats],
     ttft: impl Iterator<Item = &'a GenerativeRequestStats>,
@@ -1290,45 +1309,86 @@ fn bucket_from<'a>(
     itl: impl Iterator<Item = &'a GenerativeRequestStats>,
     confidence: Option<f64>,
 ) -> StatusMetrics {
-    let mut bucket = BucketAcc::default();
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut input_token_samples = Vec::with_capacity(requests.len());
+    let mut output_token_samples = Vec::with_capacity(requests.len());
+    let mut total_token_samples = Vec::with_capacity(requests.len());
+    let mut latencies_ms = Vec::with_capacity(requests.len());
+    let mut tpot_ms = Vec::with_capacity(requests.len());
+    let mut input_words = Vec::new();
+    let mut output_words = Vec::new();
+    let mut input_chars = Vec::new();
+    let mut output_chars = Vec::new();
     for stats in requests {
-        bucket.update(
-            &stats.input_metrics.measured,
-            &stats.output_metrics.measured,
-            &stats.info,
-            stats.output_text_tokens,
-        );
-    }
-    bucket.ttft_ms.clear();
-    bucket.ttft_sum_ms = 0.0;
-    bucket.ttft_n = 0;
-    bucket.ttfo_ms.clear();
-    bucket.itl_ms.clear();
-    bucket.itl_sum_ms = 0.0;
-    bucket.itl_n = 0;
-    bucket.tpot_ms.clear();
-    for stats in ttft {
-        if let Some(ms) = stats.time_to_first_token_ms {
-            bucket.ttft_ms.push(ms);
-            bucket.ttft_sum_ms += ms;
-            bucket.ttft_n += 1;
+        let input = &stats.input_metrics.measured;
+        let output = &stats.output_metrics.measured;
+        let input_known = input.known_total_tokens();
+        let output_known = output.known_total_tokens();
+        if let Some(tokens) = input_known {
+            input_tokens += tokens;
+            input_token_samples.push(tokens as f64);
+        }
+        if let Some(tokens) = output_known {
+            output_tokens += tokens;
+            output_token_samples.push(tokens as f64);
+        }
+        if let (Some(input_tokens), Some(output_tokens)) = (input_known, output_known) {
+            total_token_samples.push((input_tokens + output_tokens) as f64);
+        }
+        if let Some(words) = input.text_words {
+            input_words.push(words as f64);
+        }
+        if let Some(words) = output.text_words {
+            output_words.push(words as f64);
+        }
+        if let Some(chars) = input.text_characters {
+            input_chars.push(chars as f64);
+        }
+        if let Some(chars) = output.text_characters {
+            output_chars.push(chars as f64);
+        }
+        if let Some(seconds) = stats.request_latency {
+            latencies_ms.push(seconds * 1000.0);
+        }
+        // TPOT includes single-token and non-streaming responses; ITL below is
+        // streamed-only.
+        if let Some(tpot) = stats.time_per_output_token_ms {
+            tpot_ms.push(tpot);
         }
     }
-    for stats in ttfot {
-        if let Some(ms) = stats.time_to_first_output_token_ms {
-            bucket.ttfo_ms.push(ms);
-        }
+    let ttft_ms: Vec<f64> = ttft.filter_map(|s| s.time_to_first_token_ms).collect();
+    let ttfo_ms: Vec<f64> = ttfot
+        .filter_map(|s| s.time_to_first_output_token_ms)
+        .collect();
+    let itl_ms: Vec<f64> = itl.filter_map(|s| s.inter_token_latency_ms).collect();
+
+    StatusMetrics {
+        request_count: requests.len() as u64,
+        input_tokens,
+        output_tokens,
+        input_tokens_per_request: DistributionStats::from_samples_ci(
+            input_token_samples,
+            confidence,
+        ),
+        output_tokens_per_request: DistributionStats::from_samples_ci(
+            output_token_samples,
+            confidence,
+        ),
+        total_tokens_per_request: DistributionStats::from_samples_ci(
+            total_token_samples,
+            confidence,
+        ),
+        request_latency_ms: DistributionStats::from_samples_ci(latencies_ms, confidence),
+        time_to_first_token_ms: DistributionStats::from_samples_ci(ttft_ms, confidence),
+        time_to_first_output_token_ms: DistributionStats::from_samples(ttfo_ms),
+        time_per_output_token_ms: DistributionStats::from_samples(tpot_ms),
+        inter_token_latency_ms: DistributionStats::from_samples(itl_ms),
+        input_words_per_request: DistributionStats::from_samples(input_words),
+        output_words_per_request: DistributionStats::from_samples(output_words),
+        input_characters_per_request: DistributionStats::from_samples(input_chars),
+        output_characters_per_request: DistributionStats::from_samples(output_chars),
     }
-    for stats in itl {
-        if let Some(ms) = stats.inter_token_latency_ms {
-            bucket.itl_ms.push(ms);
-            bucket.itl_sum_ms += ms;
-            bucket.itl_n += 1;
-            // Python's console TPOT column for this port follows inter-token latency.
-            bucket.tpot_ms.push(ms);
-        }
-    }
-    bucket.into_metrics(confidence)
 }
 
 /// Sum prompt or output tokens attributable to the portion of each request

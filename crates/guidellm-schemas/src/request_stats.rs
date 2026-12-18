@@ -281,6 +281,18 @@ impl GenerativeRequestStats {
     /// `None` rather than being zero-filled. The only fallback is stream
     /// iterations for completed requests whose policy allows request estimates.
     pub fn from_resolved(result: &RequestResult, resolved: ResolvedUsage) -> Self {
+        Self::from_resolved_with_payloads(result, resolved, true)
+    }
+
+    /// Like [`Self::from_resolved`], but optionally omits the heavyweight
+    /// payload fields (`request_args`, output text, reasoning, tool calls, and
+    /// media). Metrics aggregation and non-sampled report records pass `false`
+    /// so rejected samples never retain payload copies.
+    pub fn from_resolved_with_payloads(
+        result: &RequestResult,
+        resolved: ResolvedUsage,
+        include_payloads: bool,
+    ) -> Self {
         let mut info = result.info.clone();
         info.started_at = info.timings.request_start.or(info.timings.resolve_start);
         info.completed_at = info.timings.request_end.or(info.timings.resolve_end);
@@ -421,22 +433,36 @@ impl GenerativeRequestStats {
             type_: "generative_request_stats".into(),
             request_id: result.request.request_id.clone(),
             response_id,
-            request_args: result.request_args.clone().or_else(|| {
-                // Fallback: serialize stored request arguments if backend didn't set args.
-                serde_json::to_string(&result.request.arguments).ok()
-            }),
-            output: response.and_then(|r| r.text.clone()),
-            reasoning_output: response.and_then(|r| r.reasoning_text.clone()),
-            tool_calls: response.and_then(|response| {
-                response.tool_calls.as_ref().and_then(|calls| {
-                    if calls.is_empty() {
-                        None
-                    } else {
-                        serde_json::to_value(calls).ok()
-                    }
+            request_args: include_payloads
+                .then(|| {
+                    result.request_args.clone().or_else(|| {
+                        // Fallback: serialize stored request arguments if backend didn't set args.
+                        serde_json::to_string(&result.request.arguments).ok()
+                    })
                 })
-            }),
-            output_media: response.and_then(|r| r.output_media.clone()),
+                .flatten(),
+            output: include_payloads
+                .then(|| response.and_then(|r| r.text.clone()))
+                .flatten(),
+            reasoning_output: include_payloads
+                .then(|| response.and_then(|r| r.reasoning_text.clone()))
+                .flatten(),
+            tool_calls: include_payloads
+                .then(|| {
+                    response.and_then(|response| {
+                        response.tool_calls.as_ref().and_then(|calls| {
+                            if calls.is_empty() {
+                                None
+                            } else {
+                                serde_json::to_value(calls).ok()
+                            }
+                        })
+                    })
+                })
+                .flatten(),
+            output_media: include_payloads
+                .then(|| response.and_then(|r| r.output_media.clone()))
+                .flatten(),
             info,
             input_metrics: ReportUsageMetrics::measured_only(resolved.input),
             output_metrics: output_report,
@@ -464,6 +490,16 @@ impl GenerativeRequestStats {
             request_scheduled_latency,
             output_text_tokens,
         }
+    }
+
+    /// Drop payload fields that metrics and non-sampled report records do not
+    /// need, keeping identifiers, timings, usage, metrics, and metadata.
+    pub fn clear_payload(&mut self) {
+        self.request_args = None;
+        self.output = None;
+        self.reasoning_output = None;
+        self.tool_calls = None;
+        self.output_media = None;
     }
 
     /// `(timestamp, token_count)` for prompt processing, or `None` when no

@@ -339,17 +339,7 @@ impl GenerativeBenchmarksReport {
         if let Some(warning) = output_suffix_warning(&file_path, type_) {
             eprintln!("Warning: {warning}");
         }
-
-        let text = match type_ {
-            "json" => {
-                serde_json::to_string_pretty(self).map_err(|e| ReportError::Serde(e.to_string()))?
-            }
-            "yaml" | "yml" => {
-                serde_yaml::to_string(self).map_err(|e| ReportError::Serde(e.to_string()))?
-            }
-            other => return Err(ReportError::UnsupportedType(other.into())),
-        };
-        std::fs::write(&file_path, text)?;
+        write_report_file(self, &file_path, type_)?;
         Ok(file_path)
     }
 
@@ -460,63 +450,103 @@ fn write_outputs_inner(
         print_console_report(report).map_err(ReportError::Io)?;
     }
 
-    let mut written = Vec::new();
-    let mut generated = Vec::new();
-    let mut wrote_file = false;
-    let mut errors: Vec<(String, String)> = Vec::new();
-    for out in outputs {
-        match write_output(report, out) {
-            Ok(Some(saved)) => {
-                generated.push(GeneratedOutput {
-                    kind: output_kind(out).to_string(),
-                    value: saved.display().to_string(),
-                });
-                written.push(saved);
-                wrote_file = true;
-            }
-            Ok(None) => {
-                // Already printed above; keep for CLI parity with kind=console.
-                generated.push(GeneratedOutput {
-                    kind: "console".into(),
-                    value: "printed to console".into(),
-                });
-            }
-            Err(err) => {
-                let kind = output_kind(out).to_string();
-                eprintln!("Output '{kind}' failed to finalize: {err}");
-                errors.push((kind, err.to_string()));
-            }
-        }
-    }
+    // One lazy JSON view shared by HTML and CSV outputs.
+    let mut json_cache: Option<serde_json::Value> = None;
+    let mut dispatched =
+        dispatch_outputs(outputs, |out| write_output(report, out, &mut json_cache));
     let only_console = !outputs.is_empty()
         && outputs
             .iter()
             .all(|o| matches!(o, guidellm_config::OutputArgs::Console));
     // Only fall back to the default JSON when no requested output failed.
     // After a failure the caller should see the error, not an unexpected file.
-    if !only_console && !wrote_file && errors.is_empty() {
+    if !only_console && !dispatched.wrote_file && dispatched.errors.is_empty() {
         match report.save_file(GenerativeBenchmarksReport::DEFAULT_FILE, "json") {
-            Ok(saved) => {
-                generated.push(GeneratedOutput {
-                    kind: "json".into(),
-                    value: saved.display().to_string(),
-                });
-                written.push(saved);
-            }
-            Err(err) => {
-                eprintln!("Output 'json' failed to finalize: {err}");
-                errors.push(("json".into(), err.to_string()));
-            }
+            Ok(saved) => dispatched.record("json", saved),
+            Err(err) => dispatched.record_error("json", &err),
         }
     }
     if print_console {
         let count = run_complete_banner.then_some(report.benchmarks.len());
-        print_generated_outputs(count, &generated).map_err(ReportError::Io)?;
+        print_generated_outputs(count, &dispatched.generated).map_err(ReportError::Io)?;
     }
-    if !errors.is_empty() {
-        return Err(output_errors(errors));
+    dispatched.finish()
+}
+
+/// Tracks per-output bookkeeping shared by typed and raw dispatch.
+struct OutputDispatch {
+    written: Vec<PathBuf>,
+    generated: Vec<GeneratedOutput>,
+    wrote_file: bool,
+    errors: Vec<(String, String)>,
+}
+
+impl OutputDispatch {
+    fn record(&mut self, kind: &str, path: PathBuf) {
+        self.generated.push(GeneratedOutput {
+            kind: kind.to_string(),
+            value: path.display().to_string(),
+        });
+        self.written.push(path);
+        self.wrote_file = true;
     }
-    Ok(written)
+
+    fn record_console(&mut self) {
+        // Already printed; keep for CLI parity with kind=console.
+        self.generated.push(GeneratedOutput {
+            kind: "console".into(),
+            value: "printed to console".into(),
+        });
+    }
+
+    fn record_error(&mut self, kind: &str, err: &ReportError) {
+        eprintln!("Output '{kind}' failed to finalize: {err}");
+        self.errors.push((kind.to_string(), err.to_string()));
+    }
+
+    fn finish(self) -> Result<Vec<PathBuf>, ReportError> {
+        if !self.errors.is_empty() {
+            return Err(output_errors(self.errors));
+        }
+        Ok(self.written)
+    }
+}
+
+/// Run every requested output through `write`, sharing file tracking and
+/// error aggregation between typed and raw reports.
+fn dispatch_outputs(
+    outputs: &[guidellm_config::OutputArgs],
+    mut write: impl FnMut(&guidellm_config::OutputArgs) -> Result<Option<PathBuf>, ReportError>,
+) -> OutputDispatch {
+    let mut dispatched = OutputDispatch {
+        written: Vec::new(),
+        generated: Vec::new(),
+        wrote_file: false,
+        errors: Vec::new(),
+    };
+    for out in outputs {
+        let kind = output_kind(out);
+        match write(out) {
+            Ok(Some(saved)) => dispatched.record(kind, saved),
+            Ok(None) => dispatched.record_console(),
+            Err(err) => dispatched.record_error(kind, &err),
+        }
+    }
+    dispatched
+}
+
+/// Lazily build (once) the JSON view of a typed report for HTML and CSV.
+fn report_json<'a>(
+    report: &GenerativeBenchmarksReport,
+    cache: &'a mut Option<serde_json::Value>,
+) -> Result<&'a serde_json::Value, ReportError> {
+    if cache.is_none() {
+        let value = serde_json::to_value(report).map_err(|e| ReportError::Serde(e.to_string()))?;
+        *cache = Some(value);
+    }
+    cache
+        .as_ref()
+        .ok_or_else(|| ReportError::Serde("report JSON cache missing".into()))
 }
 
 /// Build the aggregate error raised after every output was attempted.
@@ -551,20 +581,19 @@ fn output_kind(out: &guidellm_config::OutputArgs) -> &'static str {
 fn write_output(
     report: &GenerativeBenchmarksReport,
     out: &guidellm_config::OutputArgs,
+    json_cache: &mut Option<serde_json::Value>,
 ) -> Result<Option<PathBuf>, ReportError> {
     match out {
         guidellm_config::OutputArgs::Console => Ok(None),
         guidellm_config::OutputArgs::Json { path } => report.save_file(path, "json").map(Some),
         guidellm_config::OutputArgs::Yaml { path } => report.save_file(path, "yaml").map(Some),
         guidellm_config::OutputArgs::Html { path } => {
-            let value =
-                serde_json::to_value(report).map_err(|e| ReportError::Serde(e.to_string()))?;
-            html::write_html_file(&value, Path::new(path)).map(Some)
+            let value = report_json(report, json_cache)?;
+            html::write_html_file(value, Path::new(path)).map(Some)
         }
         guidellm_config::OutputArgs::Csv { path } => {
-            let value =
-                serde_json::to_value(report).map_err(|e| ReportError::Serde(e.to_string()))?;
-            write_csv_file(&value, Path::new(path)).map(Some)
+            let value = report_json(report, json_cache)?;
+            write_csv_file(value, Path::new(path)).map(Some)
         }
         guidellm_config::OutputArgs::Plot { .. } => Err(ReportError::UnsupportedType(
             "plot output is not implemented".into(),
@@ -581,14 +610,12 @@ fn write_raw_output(
         guidellm_config::OutputArgs::Console => Ok(None),
         guidellm_config::OutputArgs::Json { path } => {
             let file_path = resolve_save_path(Path::new(path), "json");
-            let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string());
-            write_serialized(&file_path, "json", text)?;
+            write_raw_report(value, &file_path, "json")?;
             Ok(Some(file_path))
         }
         guidellm_config::OutputArgs::Yaml { path } => {
             let file_path = resolve_save_path(Path::new(path), "yaml");
-            let text = serde_yaml::to_string(value).map_err(|e| e.to_string());
-            write_serialized(&file_path, "yaml", text)?;
+            write_raw_report(value, &file_path, "yaml")?;
             Ok(Some(file_path))
         }
         guidellm_config::OutputArgs::Html { path } => {
@@ -603,12 +630,45 @@ fn write_raw_output(
     }
 }
 
-/// Write raw JSON/YAML text, creating parents and warning on a suffix mismatch.
-fn write_serialized(
+/// Serialize `value` with a streaming writer into a memory buffer.
+///
+/// Buffering before touching the destination protects an existing file from a
+/// serialization failure.
+fn serialize_report<T: Serialize + ?Sized>(value: &T, type_: &str) -> Result<Vec<u8>, ReportError> {
+    let mut buffer = Vec::new();
+    match type_ {
+        "json" => serde_json::to_writer_pretty(&mut buffer, value)
+            .map_err(|e| ReportError::Serde(e.to_string()))?,
+        "yaml" | "yml" => serde_yaml::to_writer(&mut buffer, value)
+            .map_err(|e| ReportError::Serde(e.to_string()))?,
+        other => return Err(ReportError::UnsupportedType(other.into())),
+    }
+    Ok(buffer)
+}
+
+/// Serialize then write in one step.
+///
+/// `std::fs::write` truncates in place, which preserves the file's permissions
+/// and follows symlinks exactly as before.
+fn write_report_file<T: Serialize + ?Sized>(
+    value: &T,
     file_path: &Path,
     type_: &str,
-    text: Result<String, String>,
 ) -> Result<(), ReportError> {
+    let buffer = serialize_report(value, type_)?;
+    std::fs::write(file_path, buffer)?;
+    Ok(())
+}
+
+/// Create parents, warn on a suffix mismatch, and write a raw report.
+fn write_raw_report(
+    value: &serde_json::Value,
+    file_path: &Path,
+    type_: &str,
+) -> Result<(), ReportError> {
+    // Preserve the raw path's original order: serialize, then warn, then create
+    // parents, then write.
+    let buffer = serialize_report(value, type_)?;
     if let Some(warning) = output_suffix_warning(file_path, type_) {
         eprintln!("Warning: {warning}");
     }
@@ -617,8 +677,7 @@ fn write_serialized(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let text = text.map_err(ReportError::Serde)?;
-    std::fs::write(file_path, text)?;
+    std::fs::write(file_path, buffer)?;
     Ok(())
 }
 
@@ -1100,34 +1159,11 @@ impl ExportReport {
             Self::RawJson(value) => {
                 // Always print console from Python (or unknown) JSON shape.
                 print_console_from_json_value(value).map_err(ReportError::Io)?;
-                let mut written = Vec::new();
-                let mut generated = Vec::new();
-                let mut errors: Vec<(String, String)> = Vec::new();
-                for out in outputs {
-                    match write_raw_output(value, out) {
-                        Ok(Some(saved)) => {
-                            generated.push(GeneratedOutput {
-                                kind: output_kind(out).to_string(),
-                                value: saved.display().to_string(),
-                            });
-                            written.push(saved);
-                        }
-                        Ok(None) => generated.push(GeneratedOutput {
-                            kind: "console".into(),
-                            value: "printed to console".into(),
-                        }),
-                        Err(err) => {
-                            let kind = output_kind(out).to_string();
-                            eprintln!("Output '{kind}' failed to finalize: {err}");
-                            errors.push((kind, err.to_string()));
-                        }
-                    }
-                }
-                print_generated_outputs(None, &generated).map_err(ReportError::Io)?;
-                if !errors.is_empty() {
-                    return Err(output_errors(errors));
-                }
-                Ok(written)
+                let dispatched = dispatch_outputs(outputs, |out| write_raw_output(value, out));
+                print_generated_outputs(None, &dispatched.generated).map_err(ReportError::Io)?;
+                // Raw reports have no default-JSON fallback: a failed output
+                // surfaces its error instead.
+                dispatched.finish()
             }
         }
     }

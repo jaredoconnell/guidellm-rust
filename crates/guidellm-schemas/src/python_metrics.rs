@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 
 use crate::metrics::rate_distribution;
 use crate::{
-    evaluate_goodput, GenerativeRequestStats, GoodputOutcome, GoodputSlo, PyDistribution,
-    SloAttainmentSummary, StatusDistribution, TurnMetrics, TurnTotals,
+    evaluate_goodput, event_overlaps, GenerativeRequestStats, GoodputOutcome, GoodputSlo,
+    PyDistribution, SloAttainmentSummary, StatusDistribution, TurnMetrics, TurnTotals,
 };
 
 /// Input / output / total distributions inside a modality summary.
@@ -161,7 +161,6 @@ impl Default for PythonGenerativeMetrics {
             slo: None,
             defines_arrival_schedule: false,
             root_dispatch_delay: None,
-            turns: None,
             schedule: None,
         })
     }
@@ -206,7 +205,6 @@ pub struct PythonMetricSources<'a> {
     pub slo: Option<&'a GoodputSlo>,
     pub defines_arrival_schedule: bool,
     pub root_dispatch_delay: Option<PyDistribution>,
-    pub turns: Option<Vec<TurnMetrics>>,
     pub schedule: Option<ScheduleDists>,
 }
 
@@ -235,7 +233,6 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
         slo,
         defines_arrival_schedule,
         root_dispatch_delay,
-        turns,
         schedule,
     } = src;
     let request_totals = TurnTotals {
@@ -268,16 +265,55 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
     let pick = |f: fn(&GenerativeRequestStats) -> Option<f64>| {
         status_from(successful, incomplete, errored, confidence, f)
     };
+    // Event-filtered sets mirror Python's first-token / after-first-token /
+    // first-output selections. They are shared by aggregate and per-turn
+    // metrics so a turn partitions the aggregate exactly.
+    let first_ok = first_token_requests(successful, measure_start, measure_end);
+    let first_inc = first_token_requests(incomplete, measure_start, measure_end);
+    let first_err = first_token_requests(errored, measure_start, measure_end);
+    let output_ok = first_output_requests(successful, measure_start, measure_end);
+    let output_inc = first_output_requests(incomplete, measure_start, measure_end);
+    let output_err = first_output_requests(errored, measure_start, measure_end);
+    let after_ok = after_first_token_requests(successful, measure_start, measure_end);
+    let after_inc = after_first_token_requests(incomplete, measure_start, measure_end);
+    let after_err = after_first_token_requests(errored, measure_start, measure_end);
     // Missing token counts are omitted, not recorded as invented zeros.
     let prompt_token_count = pick(|s| s.prompt_tokens.map(|n| n as f64));
     let output_token_count = pick(|s| s.output_tokens.map(|n| n as f64));
     let total_token_count = pick(|s| s.total_tokens.map(|n| n as f64));
     let cached_token_count = pick(|s| s.cached_tokens.map(|n| n as f64));
     let prefix_cache_hit_rate = pick(|s| s.prefix_cache_hit_rate);
-    // E2E, TPOT, and ITL omit missing measurements rather than recording an
-    // invented zero. This is narrower than upstream's `or 0.0` coalescing and
-    // keeps counts honest when a request has no timing.
-    let request_latency = pick(|s| s.request_latency);
+    // E2E latency records a zero for a request whose timings are incomplete,
+    // matching Python's `request_latency or 0.0`.
+    let request_latency = pick(|s| Some(s.request_latency.unwrap_or(0.0)));
+    let time_to_first_token_ms =
+        status_from_refs(&first_ok, &first_inc, &first_err, confidence, |s| {
+            s.time_to_first_token_ms
+        });
+    let time_to_first_output_token_ms =
+        status_from_refs(&output_ok, &output_inc, &output_err, confidence, |s| {
+            Some(s.time_to_first_output_token_ms.unwrap_or(0.0))
+        });
+    // TPOT is weighted by output text tokens; a missing TPOT becomes a zero
+    // observation, which drops when the weight is zero, as upstream does.
+    let time_per_output_token_ms = weighted_status(successful, incomplete, errored, |s| {
+        Some((
+            s.time_per_output_token_ms.unwrap_or(0.0),
+            s.output_text_tokens.unwrap_or(0) as f64,
+        ))
+    });
+    // ITL requires streamed token timings and is weighted by output text
+    // tokens minus one, over the first-token → end selection.
+    let inter_token_latency_ms = weighted_status_refs(&after_ok, &after_inc, &after_err, |s| {
+        s.inter_token_latency_ms
+            .zip(s.output_text_tokens)
+            .map(|(itl, tokens)| (itl, (tokens as f64 - 1.0).max(0.0)))
+    });
+    let turns = compile_turns_metrics(
+        (successful, incomplete, errored),
+        (&first_ok, &first_inc, &first_err),
+        (&after_ok, &after_inc, &after_err),
+    );
     let prompt_tokens_per_second = rate_status(
         successful.iter(),
         incomplete.iter(),
@@ -397,18 +433,10 @@ pub fn compile_python_metrics(src: PythonMetricSources<'_>) -> PythonGenerativeM
         total_token_count,
         cached_token_count,
         prefix_cache_hit_rate,
-        time_to_first_token_ms: pick(|s| s.time_to_first_token_ms),
-        time_to_first_output_token_ms: pick(|s| s.time_to_first_output_token_ms),
-        time_per_output_token_ms: weighted_status(successful, incomplete, errored, |s| {
-            s.time_per_output_token_ms
-                .zip(s.output_text_tokens)
-                .map(|(tpot, tokens)| (tpot, tokens as f64))
-        }),
-        inter_token_latency_ms: weighted_status(successful, incomplete, errored, |s| {
-            s.inter_token_latency_ms
-                .zip(s.output_text_tokens)
-                .map(|(itl, tokens)| (itl, (tokens as f64 - 1.0).max(0.0)))
-        }),
+        time_to_first_token_ms,
+        time_to_first_output_token_ms,
+        time_per_output_token_ms,
+        inter_token_latency_ms,
         // Websocket RTT is unused. The keys are still required, so they are empty.
         time_to_last_round_trip_ms: zero_status(),
         avg_round_trip_time_ms: zero_status(),
@@ -580,6 +608,106 @@ fn values(
     pick: &impl Fn(&GenerativeRequestStats) -> Option<f64>,
 ) -> Vec<f64> {
     items.iter().filter_map(pick).collect()
+}
+
+/// Requests whose request-start → first-token interval overlaps the window,
+/// matching Python `get_within_range(..., end_func=first_token_iteration)`.
+fn first_token_requests(
+    items: &[GenerativeRequestStats],
+    start: f64,
+    end: f64,
+) -> Vec<&GenerativeRequestStats> {
+    items
+        .iter()
+        .filter(|stats| {
+            event_overlaps(
+                stats.request_start_time,
+                stats.info.timings.first_token_iteration,
+                start,
+                end,
+            )
+        })
+        .collect()
+}
+
+/// Requests whose request-start → first-output-token interval overlaps the
+/// window.
+fn first_output_requests(
+    items: &[GenerativeRequestStats],
+    start: f64,
+    end: f64,
+) -> Vec<&GenerativeRequestStats> {
+    items
+        .iter()
+        .filter(|stats| {
+            event_overlaps(
+                stats.request_start_time,
+                stats.info.timings.first_output_token_iteration,
+                start,
+                end,
+            )
+        })
+        .collect()
+}
+
+/// Requests whose first-token → request-end interval overlaps the window,
+/// matching Python `get_within_range(..., start_func=first_token_iteration)`.
+fn after_first_token_requests(
+    items: &[GenerativeRequestStats],
+    start: f64,
+    end: f64,
+) -> Vec<&GenerativeRequestStats> {
+    items
+        .iter()
+        .filter(|stats| {
+            event_overlaps(
+                stats.info.timings.first_token_iteration,
+                stats.request_end_time,
+                start,
+                end,
+            )
+        })
+        .collect()
+}
+
+/// Status distribution over already-filtered request references.
+fn status_from_refs(
+    successful: &[&GenerativeRequestStats],
+    incomplete: &[&GenerativeRequestStats],
+    errored: &[&GenerativeRequestStats],
+    confidence: Option<f64>,
+    pick: impl Fn(&GenerativeRequestStats) -> Option<f64>,
+) -> StatusDistribution {
+    let collect = |items: &[&GenerativeRequestStats]| -> Vec<f64> {
+        items.iter().filter_map(|stats| pick(stats)).collect()
+    };
+    from_groups(
+        &collect(successful),
+        &collect(incomplete),
+        &collect(errored),
+        confidence,
+    )
+}
+
+/// Weighted status distribution over already-filtered request references.
+fn weighted_status_refs(
+    successful: &[&GenerativeRequestStats],
+    incomplete: &[&GenerativeRequestStats],
+    errored: &[&GenerativeRequestStats],
+    pick: impl Fn(&GenerativeRequestStats) -> Option<(f64, f64)>,
+) -> StatusDistribution {
+    let collect = |items: &[&GenerativeRequestStats]| -> Vec<(f64, f64)> {
+        items
+            .iter()
+            .filter_map(|stats| pick(stats))
+            .filter(|(_, weight)| *weight > 0.0)
+            .collect()
+    };
+    from_groups_weighted(
+        &collect(successful),
+        &collect(incomplete),
+        &collect(errored),
+    )
 }
 
 fn from_groups(s: &[f64], i: &[f64], e: &[f64], confidence: Option<f64>) -> StatusDistribution {
@@ -1036,6 +1164,121 @@ fn audio_summary(
         "audio_throughput": audio_throughput,
         "aggregate_rtf": aggregate_rtf,
     })
+}
+
+fn at_turn(group: &[GenerativeRequestStats], turn: u64) -> Vec<&GenerativeRequestStats> {
+    group
+        .iter()
+        .filter(|stats| stats.info.turn_index == turn)
+        .collect()
+}
+
+fn at_turn_refs<'a>(
+    group: &'a [&'a GenerativeRequestStats],
+    turn: u64,
+) -> Vec<&'a GenerativeRequestStats> {
+    group
+        .iter()
+        .copied()
+        .filter(|stats| stats.info.turn_index == turn)
+        .collect()
+}
+
+/// Per-turn metrics using the same event selections as the aggregates.
+///
+/// Returns `None` when every observed turn is 0, mirroring Python
+/// `GenerativeTurnMetrics.compile_by_turn` so single-turn runs omit the field.
+fn compile_turns_metrics(
+    requests: (
+        &[GenerativeRequestStats],
+        &[GenerativeRequestStats],
+        &[GenerativeRequestStats],
+    ),
+    first: (
+        &[&GenerativeRequestStats],
+        &[&GenerativeRequestStats],
+        &[&GenerativeRequestStats],
+    ),
+    after: (
+        &[&GenerativeRequestStats],
+        &[&GenerativeRequestStats],
+        &[&GenerativeRequestStats],
+    ),
+) -> Option<Vec<TurnMetrics>> {
+    use std::collections::BTreeSet;
+
+    let mut indexes = BTreeSet::new();
+    for group in [requests.0, requests.1, requests.2] {
+        for stats in group {
+            indexes.insert(stats.info.turn_index);
+        }
+    }
+    for group in [first.0, first.1, first.2, after.0, after.1, after.2] {
+        for stats in group {
+            indexes.insert(stats.info.turn_index);
+        }
+    }
+    if indexes.is_empty() || (indexes.len() == 1 && indexes.contains(&0)) {
+        return None;
+    }
+
+    let at_owned = at_turn;
+    let at_refs = at_turn_refs;
+
+    Some(
+        indexes
+            .into_iter()
+            .map(|turn_index| {
+                let ok = at_owned(requests.0, turn_index);
+                let inc = at_owned(requests.1, turn_index);
+                let err = at_owned(requests.2, turn_index);
+                let ttft_ok = at_refs(first.0, turn_index);
+                let ttft_inc = at_refs(first.1, turn_index);
+                let ttft_err = at_refs(first.2, turn_index);
+                let itl_ok = at_refs(after.0, turn_index);
+                let itl_inc = at_refs(after.1, turn_index);
+                let itl_err = at_refs(after.2, turn_index);
+                TurnMetrics {
+                    turn_index,
+                    request_totals: TurnTotals {
+                        successful: ok.len() as u64,
+                        incomplete: inc.len() as u64,
+                        errored: err.len() as u64,
+                        total: (ok.len() + inc.len() + err.len()) as u64,
+                    },
+                    request_latency: status_from_refs(&ok, &inc, &err, None, |s| {
+                        Some(s.request_latency.unwrap_or(0.0))
+                    }),
+                    prompt_token_count: status_from_refs(&ok, &inc, &err, None, |s| {
+                        Some(s.prompt_tokens.unwrap_or(0) as f64)
+                    }),
+                    time_to_first_token_ms: status_from_refs(
+                        &ttft_ok,
+                        &ttft_inc,
+                        &ttft_err,
+                        None,
+                        |s| Some(s.time_to_first_token_ms.unwrap_or(0.0)),
+                    ),
+                    inter_token_latency_ms: weighted_status_refs(
+                        &itl_ok,
+                        &itl_inc,
+                        &itl_err,
+                        |s| {
+                            s.inter_token_latency_ms
+                                .zip(s.output_text_tokens)
+                                .map(|(itl, tokens)| (itl, (tokens as f64 - 1.0).max(0.0)))
+                        },
+                    ),
+                    cached_token_count: status_from_refs(&ok, &inc, &err, None, |s| {
+                        s.cached_tokens.map(|n| n as f64)
+                    }),
+                    prefix_cache_hit_rate: status_from_refs(&ok, &inc, &err, None, |s| {
+                        s.prefix_cache_hit_rate
+                    }),
+                }
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

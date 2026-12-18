@@ -145,11 +145,12 @@ fn accumulator_buckets_and_latency() {
     assert_eq!(metrics.successful.output_tokens, 5);
     let ttft = metrics.successful.time_to_first_token_ms.mean.unwrap();
     assert!((ttft - 200.0).abs() < 1e-6);
-    // out_tokens == 1 does not produce a TPOT sample; the other request does.
-    assert_eq!(metrics.successful.time_per_output_token_ms.count, 1);
+    // TPOT spans request start to the last token for every output token count,
+    // including single-token responses (Python's `time_per_output_token_ms`).
+    assert_eq!(metrics.successful.time_per_output_token_ms.count, 2);
     let tpot = metrics.successful.time_per_output_token_ms.mean.unwrap();
-    // (11.2 - 10.2) / (4 - 1) seconds → 1000/3 ms
-    assert!((tpot - (1000.0 / 3.0)).abs() < 1e-6);
+    // 4 tokens: (11.2 - 10.0) / 4 s → 300 ms; 1 token: 1200 ms; mean 750 ms.
+    assert!((tpot - 750.0).abs() < 1e-6);
     // Incomplete ignores planned output tokens from the request (9) when not completed.
     assert_eq!(metrics.incomplete.output_tokens, 0);
     assert!((metrics.requests_per_second - 4.0 / 2.0).abs() < 1e-6);
@@ -280,7 +281,6 @@ fn python_metrics_cache_and_weighted_itl() {
         slo: None,
         defines_arrival_schedule: false,
         root_dispatch_delay: None,
-        turns: None,
         schedule: None,
     });
 
@@ -305,7 +305,10 @@ fn python_metrics_cache_and_weighted_itl() {
     assert!((itl.mean - 250.0).abs() < 1e-9);
 
     let latency = metrics.request_latency.errored.expect("errored latency");
-    assert_eq!(latency.count, 0);
+    // Python records `request_latency or 0.0`, so a request without timings
+    // still contributes a zero observation.
+    assert_eq!(latency.count, 1);
+    assert_eq!(latency.mean, 0.0);
     assert_eq!(
         metrics
             .time_per_output_token_ms
@@ -325,7 +328,7 @@ fn python_metrics_cache_and_weighted_itl() {
 
     let rps = metrics.requests_per_second.total.expect("total rps");
     // The errored request still has a resolve_end timestamp, so it counts in
-    // the rate distribution even though its latency sample was excluded.
+    // the rate distribution.
     assert_eq!(rps.count, 3);
     assert!((rps.mean - 1.5).abs() < 1e-9);
 
@@ -447,7 +450,6 @@ fn python_metrics_goodput_and_slo() {
         slo: Some(&slo),
         defines_arrival_schedule: false,
         root_dispatch_delay: None,
-        turns: None,
         schedule: None,
     });
 
@@ -470,4 +472,80 @@ fn python_metrics_goodput_and_slo() {
     assert_eq!(by_metric.len(), 3);
     assert_eq!(by_metric["ttft_ms"].determined_requests, 2);
     assert!((by_metric["e2el_ms"].attainment.expect("e2el") - 0.5).abs() < 1e-9);
+}
+
+/// `sample_size = 0` exports every record with payloads cleared while leaving
+/// aggregate metrics and metric request sets complete.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn zero_sample_size_exports_lightweight_records() {
+    let mut acc = MetricsAccumulator::new(true).with_sample_size(Some(0));
+    let mut first = completed(8, 4, RequestStatus::Completed);
+    first.request_args = Some("{\"stream\": true}".into());
+    acc.update(&first);
+    acc.update(&completed(6, 2, RequestStatus::Completed));
+
+    let compiled = acc.compile();
+    let requests = compiled.requests;
+    assert_eq!(requests.successful.len(), 2);
+    for stats in &requests.successful {
+        assert!(stats.request_args.is_none());
+        assert!(stats.output.is_none());
+        assert!(stats.reasoning_output.is_none());
+        assert!(stats.tool_calls.is_none());
+        assert!(stats.output_media.is_none());
+        // Identifiers, timings, and usage survive.
+        assert!(!stats.request_id.is_empty());
+        assert_eq!(stats.request_start_time, Some(10.0));
+        assert!(stats.output_tokens.is_some());
+    }
+    assert_eq!(compiled.metric_requests.successful.len(), 2);
+    assert_eq!(compiled.metrics.successful.request_count, 2);
+}
+
+/// Positive `sample_size` reservoir-samples per status while aggregate metrics
+/// still see every measurement record.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn positive_sample_size_reservoirs_per_status() {
+    let mut acc = MetricsAccumulator::new(true).with_sample_size(Some(3));
+    for index in 0..12 {
+        let mut result = completed(4, 2, RequestStatus::Completed);
+        result.request.request_id = format!("req-{index}");
+        acc.update(&result);
+    }
+    let mut errored = completed(4, 2, RequestStatus::Errored);
+    errored.request.request_id = "err-0".into();
+    acc.update(&errored);
+
+    let compiled = acc.compile();
+    assert_eq!(compiled.requests.successful.len(), 3);
+    assert_eq!(compiled.requests.errored.len(), 1);
+    // Every retained successful record keeps its payload.
+    assert!(compiled
+        .requests
+        .successful
+        .iter()
+        .all(|stats| stats.output.as_deref() == Some("hello world")));
+    // Aggregate counts are unaffected by sampling.
+    assert_eq!(compiled.metrics.successful.request_count, 12);
+    assert_eq!(compiled.metrics.errored.request_count, 1);
+    assert_eq!(compiled.metric_requests.successful.len(), 12);
+}
+
+/// Live ITL means are weighted by token intervals, matching Python's running
+/// metric weighting.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn live_itl_is_token_weighted() {
+    let mut acc = MetricsAccumulator::new(true);
+    // 4 tokens → ITL 1000/3 ms weighted by 3; 2 tokens → ITL 1000 ms weighted by 1.
+    acc.update(&completed(4, 4, RequestStatus::Completed));
+    acc.update(&completed(4, 2, RequestStatus::Completed));
+    let snap = acc.snapshot(12.0);
+    let itl = snap.itl_ms.expect("live ITL");
+    assert!((itl - 500.0).abs() < 1e-6, "itl={itl}");
 }

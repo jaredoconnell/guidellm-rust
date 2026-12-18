@@ -82,6 +82,8 @@ pub struct DAGExecutionState {
     in_progress: HashSet<String>,
     aborted: bool,
     apply_requeue_delay: bool,
+    /// Path-depth turn index per node, computed once at construction.
+    turn_depths: HashMap<String, u64>,
 }
 
 impl DAGExecutionState {
@@ -121,6 +123,26 @@ impl DAGExecutionState {
             *parent_count.entry(edge.target_node_id.clone()).or_default() += 1;
         }
 
+        // Turn depth is a pure function of the validated acyclic graph, so
+        // compute it once in topological order instead of walking parents per
+        // request. A new edge contributes nothing, last adds one, and full
+        // adds the parent's depth plus one, taking the maximum with zero.
+        let mut turn_depths: HashMap<String, u64> = HashMap::with_capacity(graph.nodes.len());
+        for node_id in graph.topological_order() {
+            let mut depth = 0u64;
+            for edge in incoming.get(&node_id).into_iter().flatten() {
+                match edge.history_context {
+                    HistoryContext::New => {}
+                    HistoryContext::Last => depth = depth.max(1),
+                    HistoryContext::Full => {
+                        let parent = turn_depths.get(&edge.source_node_id).copied().unwrap_or(0);
+                        depth = depth.max(parent + 1);
+                    }
+                }
+            }
+            turn_depths.insert(node_id, depth);
+        }
+
         let available_after = graph.nodes.keys().map(|k| (k.clone(), 0.0)).collect();
         Ok(Self {
             remaining_parents: parent_count,
@@ -132,6 +154,7 @@ impl DAGExecutionState {
             in_progress: HashSet::new(),
             aborted: false,
             apply_requeue_delay,
+            turn_depths,
         })
     }
 
@@ -257,29 +280,7 @@ impl DAGExecutionState {
     /// Assemble chat history for a node using edge history_context semantics.
     /// Path-depth turn index matching Python `DAGExecutionState.compute_turn_index`.
     pub fn compute_turn_index(&self, node_id: &str) -> u64 {
-        use std::collections::HashMap;
-        let mut memo: HashMap<String, u64> = HashMap::new();
-
-        fn depth(state: &DAGExecutionState, nid: &str, memo: &mut HashMap<String, u64>) -> u64 {
-            if let Some(v) = memo.get(nid) {
-                return *v;
-            }
-            let mut contributions = Vec::new();
-            for edge in state.incoming.get(nid).into_iter().flatten() {
-                match edge.history_context {
-                    HistoryContext::New => {}
-                    HistoryContext::Last => contributions.push(1),
-                    HistoryContext::Full => {
-                        contributions.push(depth(state, &edge.source_node_id, memo) + 1)
-                    }
-                }
-            }
-            let result = contributions.into_iter().max().unwrap_or(0);
-            memo.insert(nid.to_string(), result);
-            result
-        }
-
-        depth(self, node_id, &mut memo)
+        self.turn_depths.get(node_id).copied().unwrap_or(0)
     }
 
     /// Build the chat history to send with `node_id`'s request, by walking

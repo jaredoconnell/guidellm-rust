@@ -606,9 +606,19 @@ impl Scheduler {
         self.generation_delays.lock().clone()
     }
 
+    /// Drain the generation-delay samples once producers have stopped.
+    pub fn take_generation_delays(&self) -> Vec<f64> {
+        std::mem::take(&mut *self.generation_delays.lock())
+    }
+
     /// How late the periodic constraint timer woke, one sample per tick.
     pub fn runtime_scheduling_lags(&self) -> Vec<f64> {
         self.runtime_scheduling_lags.lock().clone()
+    }
+
+    /// Drain the scheduling-lag samples once producers have stopped.
+    pub fn take_runtime_scheduling_lags(&self) -> Vec<f64> {
+        std::mem::take(&mut *self.runtime_scheduling_lags.lock())
     }
 
     /// Per-worker busy fraction sampled on each constraint tick.
@@ -616,9 +626,19 @@ impl Scheduler {
         self.runtime_worker_busy_ratios.lock().clone()
     }
 
+    /// Drain the worker-busy-ratio samples once producers have stopped.
+    pub fn take_runtime_worker_busy_ratios(&self) -> Vec<f64> {
+        std::mem::take(&mut *self.runtime_worker_busy_ratios.lock())
+    }
+
     /// Global runtime queue depth sampled on each constraint tick.
     pub fn runtime_global_queue_depths(&self) -> Vec<f64> {
         self.runtime_global_queue_depths.lock().clone()
+    }
+
+    /// Drain the queue-depth samples once producers have stopped.
+    pub fn take_runtime_global_queue_depths(&self) -> Vec<f64> {
+        std::mem::take(&mut *self.runtime_global_queue_depths.lock())
     }
 
     /// Clock start and the time queuing stopped, both unix seconds.
@@ -662,11 +682,6 @@ impl Scheduler {
             None => request_permits.max(GRAPH_ADMISSION_PERMITS),
         }));
         let request_index = Arc::new(AtomicU64::new(0));
-        // Completion lookups need a per-graph-copy identity: dataset copies
-        // reuse `graph_id` and node ids, so a shared key would cross-link them.
-        let graph_instances = Arc::new(AtomicU64::new(0));
-        let completions: Arc<Mutex<HashMap<(u64, String), TraceCompletion>>> =
-            Arc::new(Mutex::new(HashMap::new()));
         let bench_start = now();
         *self.run_start.lock() = bench_start;
         let open_clock = OpenLoopClock::from_arrival(self.arrival, bench_start);
@@ -883,10 +898,8 @@ impl Scheduler {
             let processing = Arc::clone(&processing_requests);
             let request_sem_task = Arc::clone(&request_sem);
             let arrival = self.arrival;
-            let completions = Arc::clone(&completions);
             let open_clock = open_clock.clone();
             let history_reasoning = self.history_reasoning.clone();
-            let graph_instance = graph_instances.fetch_add(1, Ordering::SeqCst);
             let graph_id = graph.graph_id.clone();
 
             join_set.spawn(async move {
@@ -907,8 +920,6 @@ impl Scheduler {
                     request_sem_task,
                     graph_start,
                     bench_start,
-                    graph_instance,
-                    completions,
                     open_clock,
                     history_reasoning,
                 ))
@@ -1047,13 +1058,16 @@ async fn execute_graph(
     request_sem: Arc<Semaphore>,
     graph_start: GraphStart,
     bench_start: f64,
-    graph_instance: u64,
-    completions: Arc<Mutex<HashMap<(u64, String), TraceCompletion>>>,
     open_clock: Option<Arc<OpenLoopClock>>,
     history_reasoning: MultiturnReasoning,
 ) -> Result<(), SchedulerError> {
     let ramp_root = ramp_root(&graph);
     let graph_id = graph.graph_id.clone();
+    // Idle-gap completions belong to this execution instance only, keyed by
+    // node id. Graph copies therefore cannot cross-link and no global cleanup
+    // or instance key is needed.
+    let completions: Arc<Mutex<HashMap<String, TraceCompletion>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let state = Arc::new(Mutex::new(DAGExecutionState::with_requeue_delay(
         graph,
         arrival.uses_dataset_requeue_delay(),
@@ -1235,7 +1249,7 @@ async fn execute_graph(
                 let target = if let Some(target) = open_target {
                     target
                 } else if matches!(arrival, ArrivalPlan::Scheduled { .. }) {
-                    scheduled_target(&arrival, bench_start, &info, graph_instance, &completions_c)
+                    scheduled_target(&arrival, bench_start, &info, &completions_c)
                 } else {
                     node_target
                 };
@@ -1326,7 +1340,7 @@ async fn execute_graph(
                         let mut info = outcome.info;
                         info.timings.finalized = Some(now());
                         let response = outcome.response;
-                        record_trace_completion(&arrival, graph_instance, &completions_c, &info);
+                        record_trace_completion(&arrival, &completions_c, &info);
                         {
                             let mut guard = state_c.lock();
                             if info.status == RequestStatus::Errored
@@ -1393,10 +1407,6 @@ async fn execute_graph(
     while let Some(joined) = tasks.join_next().await {
         observe_node_join(Some(joined), &graph_id, &mut first_error, &state, &cancel);
     }
-    // This copy can no longer be a parent for anything; drop its bookkeeping.
-    completions
-        .lock()
-        .retain(|(instance, _), _| *instance != graph_instance);
     if let Some(error) = first_error {
         return Err(error);
     }
@@ -1547,8 +1557,7 @@ fn scheduled_target(
     arrival: &ArrivalPlan,
     bench_start: f64,
     info: &guidellm_schemas::RequestInfo,
-    graph_instance: u64,
-    completions: &Mutex<HashMap<(u64, String), TraceCompletion>>,
+    completions: &Mutex<HashMap<String, TraceCompletion>>,
 ) -> f64 {
     let ArrivalPlan::Scheduled {
         time_scale,
@@ -1565,37 +1574,35 @@ fn scheduled_target(
         return absolute;
     }
     let recorded = completions.lock();
-    let mut targets = Vec::new();
+    let mut target = absolute;
     for parent_id in &info.parent_node_ids {
-        // Instance id distinguishes concurrent copies of the same trace graph.
-        let Some(parent) = recorded.get(&(graph_instance, parent_id.clone())) else {
-            targets.push(absolute);
+        let Some(parent) = recorded.get(parent_id) else {
+            target = target.max(absolute);
             continue;
         };
         let idle = if let Some(think) = info.settings.think_time {
             think.max(0.0)
         } else {
             let Some(child_ts) = info.settings.relative_timestamp else {
-                targets.push(absolute);
+                target = target.max(absolute);
                 continue;
             };
             let Some(parent_ts) = parent.relative_timestamp else {
-                targets.push(absolute);
+                target = target.max(absolute);
                 continue;
             };
             (child_ts - parent_ts - parent.duration).max(0.0)
         };
-        targets.push(parent.actual_end + time_scale * idle);
+        target = target.max(parent.actual_end + time_scale * idle);
     }
-    targets.into_iter().reduce(f64::max).unwrap_or(absolute)
+    target
 }
 
 /// Record a finished trace node's actual completion time (idle-gap mode only)
 /// so its children's [`scheduled_target`] can anchor on it.
 fn record_trace_completion(
     arrival: &ArrivalPlan,
-    graph_instance: u64,
-    completions: &Mutex<HashMap<(u64, String), TraceCompletion>>,
+    completions: &Mutex<HashMap<String, TraceCompletion>>,
     info: &guidellm_schemas::RequestInfo,
 ) {
     let ArrivalPlan::Scheduled {
@@ -1612,7 +1619,7 @@ fn record_trace_completion(
         return;
     };
     completions.lock().insert(
-        (graph_instance, node_id),
+        node_id,
         TraceCompletion {
             relative_timestamp: info.settings.relative_timestamp,
             duration: info.settings.trace_duration.unwrap_or(0.0),
@@ -1665,14 +1672,14 @@ mod arrival_tests {
         info.parent_node_ids = vec!["parent".into()];
         info.settings.relative_timestamp = Some(10.0);
         let completions = Mutex::new(HashMap::from([(
-            (0, "parent".into()),
+            "parent".into(),
             TraceCompletion {
                 relative_timestamp: Some(4.0),
                 duration: 1.0,
                 actual_end: 100.0,
             },
         )]));
-        let target = scheduled_target(&plan, 50.0, &info, 0, &completions);
+        let target = scheduled_target(&plan, 50.0, &info, &completions);
         // gap = 10 - 4 - 1 = 5; target = 100 + 2 * 5
         assert!((target - 110.0).abs() < 1e-9);
     }
@@ -1702,7 +1709,7 @@ mod arrival_tests {
         info.parent_node_ids = vec!["parent".into()];
         info.settings.relative_timestamp = Some(10.0);
         let completions = Mutex::new(HashMap::new());
-        let target = scheduled_target(&plan, 50.0, &info, 0, &completions);
+        let target = scheduled_target(&plan, 50.0, &info, &completions);
         assert!((target - 70.0).abs() < 1e-9);
     }
 
@@ -1721,14 +1728,14 @@ mod arrival_tests {
         info.settings.relative_timestamp = Some(10.0);
         info.settings.think_time = Some(0.25);
         let completions = Mutex::new(HashMap::from([(
-            (0, "parent".into()),
+            "parent".into(),
             TraceCompletion {
                 relative_timestamp: Some(4.0),
                 duration: 1.0,
                 actual_end: 100.0,
             },
         )]));
-        let target = scheduled_target(&plan, 50.0, &info, 0, &completions);
+        let target = scheduled_target(&plan, 50.0, &info, &completions);
         assert!((target - 100.25).abs() < 1e-9);
     }
 
