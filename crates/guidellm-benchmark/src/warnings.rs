@@ -1090,4 +1090,379 @@ mod tests {
             "{loud:?}"
         );
     }
+
+    fn default_rule(code: &str) -> WarningRuleArgs {
+        guidellm_schemas::default_warning_rules()
+            .into_iter()
+            .find(|rule| rule.code == code)
+            .unwrap_or_else(|| panic!("missing default rule {code}"))
+    }
+
+    /// Scheduler metrics for a trace replay with one generation-delay sample.
+    fn trace_scheduler(generation_mean: f64, count: u64) -> Value {
+        json!({
+            "strategy_type": "trace",
+            "generation_delay": distribution(
+                generation_mean,
+                generation_mean,
+                generation_mean,
+                count
+            ),
+            "runtime_scheduling_lag": distribution(0.0, 0.0, 0.0, 0),
+            "dataset_incomplete": false
+        })
+    }
+
+    /// Metrics for a trace replay with the given first-turn dispatch delay.
+    fn trace_metrics(root_mean: f64, root_p95: f64, count: u64) -> Value {
+        json!({
+            "request_totals": {"errored": 0, "total": count},
+            "time_to_first_token_ms": {
+                "successful": Value::Null,
+                "incomplete": Value::Null,
+                "errored": Value::Null,
+                "total": distribution(100.0, 100.0, 100.0, count)
+            },
+            "root_dispatch_delay": distribution(root_mean, root_p95, root_p95, count)
+        })
+    }
+
+    /// A trace replay reports the attribution rule and `root_late`, never the
+    /// non-trace TTFT rule.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn default_trace_rules_report_both_nested_warnings() {
+        let analyzer = BenchmarkWarningAnalyzer::new(guidellm_schemas::default_warning_rules());
+        let warnings =
+            analyzer.analyze_values(&trace_scheduler(0.002, 1), &trace_metrics(1.0, 1.0, 1));
+
+        let codes: Vec<&str> = warnings
+            .iter()
+            .map(|warning| warning.code.as_str())
+            .collect();
+        assert_eq!(
+            codes,
+            vec!["trace_generation_delay_root_late", "root_late"],
+            "{warnings:?}"
+        );
+        let attribution = &warnings[0];
+        assert_eq!(attribution.unit, WarningUnit::Ratio);
+        assert!((attribution.observed - 0.02).abs() < 1e-12);
+        assert_eq!(attribution.target, 0.01);
+        assert_eq!(attribution.sample_count, 1);
+        assert!(
+            attribution
+                .message
+                .contains("mean root dispatch delay was 1.000s"),
+            "{}",
+            attribution.message
+        );
+        assert!(
+            attribution
+                .message
+                .contains("p95 root dispatch delay was 1.000s"),
+            "{}",
+            attribution.message
+        );
+    }
+
+    /// The trace attribution rule requires both high generation delay and a
+    /// late root dispatch.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn trace_attribution_requires_both_conditions() {
+        let rule = default_rule("trace_generation_delay_root_late");
+
+        let generation_only = analyze(
+            rule.clone(),
+            trace_scheduler(0.002, 1),
+            trace_metrics(0.01, 0.01, 1),
+        );
+        assert!(generation_only.is_empty(), "{generation_only:?}");
+
+        let root_only = analyze(
+            rule.clone(),
+            trace_scheduler(0.0001, 1),
+            trace_metrics(1.0, 1.0, 1),
+        );
+        assert!(root_only.is_empty(), "{root_only:?}");
+
+        let both = analyze(rule, trace_scheduler(0.002, 1), trace_metrics(1.0, 1.0, 1));
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert_eq!(both[0].code, "trace_generation_delay_root_late");
+    }
+
+    /// The root-late any group lists only the statistic that passed.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn root_late_reports_only_the_passing_statistic() {
+        let rule = default_rule("root_late");
+        let metrics = json!({
+            "root_dispatch_delay": distribution(0.1, 1.0, 1.0, 20)
+        });
+        let warnings = analyze(rule, json!({}), metrics);
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        assert_eq!(warning.unit, WarningUnit::Seconds);
+        assert!((warning.observed - 1.0).abs() < 1e-12);
+        assert_eq!(warning.target, 0.75);
+        assert_eq!(warning.sample_count, 20);
+        assert!(
+            warning.message.contains("p95 root dispatch delay"),
+            "{}",
+            warning.message
+        );
+        assert!(
+            !warning.message.contains("mean root dispatch delay"),
+            "{}",
+            warning.message
+        );
+    }
+
+    /// A checks tree produces the same warning as the top-level shorthand.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn checks_based_ratio_matches_shorthand() {
+        let metric = MetricRef {
+            name: "request_totals.errored".into(),
+            statistic: WarningStatistic::Mean,
+            scale: 1.0,
+        };
+        let relative_to = MetricRef {
+            name: "request_totals.total".into(),
+            statistic: WarningStatistic::Mean,
+            scale: 1.0,
+        };
+        let shorthand = WarningRuleArgs {
+            enabled: true,
+            code: "error_rate".into(),
+            metric: Some(metric.clone()),
+            relative_to: Some(relative_to.clone()),
+            operator: None,
+            target: Some(0.05),
+            checks: None,
+            note: String::new(),
+            when: None,
+        };
+        let explicit = WarningRuleArgs {
+            enabled: true,
+            code: "error_rate".into(),
+            metric: None,
+            relative_to: None,
+            operator: None,
+            target: None,
+            checks: Some(WarningCheckNode::Comparison(WarningCheckComparison {
+                metric,
+                relative_to: Some(relative_to),
+                operator: WarningOperator::Gt,
+                target: 0.05,
+            })),
+            note: String::new(),
+            when: None,
+        };
+        let metrics = json!({"request_totals": {"errored": 10, "total": 10}});
+
+        let shorthand_warnings = analyze(shorthand, json!({}), metrics.clone());
+        let checks_warnings = analyze(explicit, json!({}), metrics);
+
+        assert_eq!(checks_warnings.len(), 1, "{checks_warnings:?}");
+        assert_eq!(checks_warnings, shorthand_warnings);
+        assert_eq!(
+            checks_warnings[0].message,
+            "request totals.errored was 100% of request totals.total (10 / 10; target 5%)."
+        );
+    }
+
+    /// Every passing leaf is described, but the record follows the first leaf.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn mixed_units_follow_the_first_passing_leaf() {
+        let ratio = WarningCheckComparison {
+            metric: MetricRef {
+                name: "generation_delay".into(),
+                statistic: WarningStatistic::Mean,
+                scale: 1.0,
+            },
+            relative_to: Some(MetricRef {
+                name: "request_latency.total".into(),
+                statistic: WarningStatistic::Mean,
+                scale: 1.0,
+            }),
+            operator: WarningOperator::Gt,
+            target: 0.25,
+        };
+        let count = WarningCheckComparison {
+            metric: MetricRef {
+                name: "request_totals.errored".into(),
+                statistic: WarningStatistic::Mean,
+                scale: 1.0,
+            },
+            relative_to: None,
+            operator: WarningOperator::Gt,
+            target: 2.0,
+        };
+        let rule = WarningRuleArgs {
+            enabled: true,
+            code: "mixed".into(),
+            metric: None,
+            relative_to: None,
+            operator: None,
+            target: None,
+            checks: Some(WarningCheckNode::Group(WarningCheckGroup {
+                match_: WarningCheckMatch::Any,
+                checks: vec![
+                    WarningCheckNode::Comparison(ratio),
+                    WarningCheckNode::Comparison(count),
+                ],
+            })),
+            note: String::new(),
+            when: None,
+        };
+        let scheduler = json!({
+            "generation_delay": distribution(0.04, 0.04, 0.04, 2)
+        });
+        let metrics = json!({
+            "request_latency": {"total": distribution(0.10, 0.10, 0.10, 2)},
+            "request_totals": {"errored": 3, "total": 10}
+        });
+
+        let warnings = analyze(rule, scheduler, metrics);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        assert_eq!(warning.unit, WarningUnit::Ratio);
+        assert!((warning.observed - 0.4).abs() < 1e-12);
+        assert_eq!(warning.sample_count, 2);
+        assert!(warning.message.contains("40%"), "{}", warning.message);
+        assert!(
+            warning.message.contains("request totals.errored was 3"),
+            "{}",
+            warning.message
+        );
+    }
+
+    /// An unknown branch fails an all group and is reported on its own.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn unknown_metric_in_all_group_does_not_fire_rule() {
+        let known = WarningCheckComparison {
+            metric: MetricRef {
+                name: "root_dispatch_delay".into(),
+                statistic: WarningStatistic::Mean,
+                scale: 1.0,
+            },
+            relative_to: None,
+            operator: WarningOperator::Gt,
+            target: 0.1,
+        };
+        let missing = WarningCheckComparison {
+            metric: MetricRef {
+                name: "generation_dealy".into(),
+                statistic: WarningStatistic::Mean,
+                scale: 1.0,
+            },
+            relative_to: None,
+            operator: WarningOperator::Gt,
+            target: 0.1,
+        };
+        let rule = WarningRuleArgs {
+            enabled: true,
+            code: "compound".into(),
+            metric: None,
+            relative_to: None,
+            operator: None,
+            target: None,
+            checks: Some(WarningCheckNode::Group(WarningCheckGroup {
+                match_: WarningCheckMatch::All,
+                checks: vec![
+                    WarningCheckNode::Comparison(known),
+                    WarningCheckNode::Comparison(missing),
+                ],
+            })),
+            note: String::new(),
+            when: None,
+        };
+        let metrics = json!({
+            "root_dispatch_delay": distribution(1.0, 1.0, 1.0, 1)
+        });
+
+        let warnings = analyze(rule, json!({}), metrics);
+        assert_eq!(
+            warnings
+                .iter()
+                .map(|warning| warning.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["unknown_metric"],
+            "{warnings:?}"
+        );
+    }
+
+    /// A zero count is skipped even when the target is zero.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn zero_count_integer_leaf_is_skipped() {
+        let rule = comparison_rule("request_totals.errored", None, 0.0);
+        let metrics = json!({"request_totals": {"errored": 0, "total": 10}});
+        let warnings = analyze(rule, json!({}), metrics);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// A metric scale applies to the resolved denominator.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn metric_scale_applies_before_comparison() {
+        let rule = WarningRuleArgs {
+            enabled: true,
+            code: "generation_delay_ttft".into(),
+            metric: Some(MetricRef {
+                name: "generation_delay".into(),
+                statistic: WarningStatistic::Mean,
+                scale: 1.0,
+            }),
+            relative_to: Some(MetricRef {
+                name: "time_to_first_token_ms.total".into(),
+                statistic: WarningStatistic::Mean,
+                scale: 0.001,
+            }),
+            operator: None,
+            target: Some(0.01),
+            checks: None,
+            note: String::new(),
+            when: None,
+        };
+        let scheduler = json!({
+            "generation_delay": distribution(0.002, 0.002, 0.002, 1)
+        });
+        let metrics = json!({
+            "time_to_first_token_ms": {
+                "successful": Value::Null,
+                "incomplete": Value::Null,
+                "errored": Value::Null,
+                "total": distribution(100.0, 100.0, 100.0, 1)
+            }
+        });
+
+        let warnings = analyze(rule, scheduler, metrics);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].unit, WarningUnit::Ratio);
+        assert!((warnings[0].observed - 0.02).abs() < 1e-12);
+        assert!(
+            warnings[0].message.contains("2%"),
+            "{}",
+            warnings[0].message
+        );
+        assert!(
+            warnings[0].message.contains("0.002s / 0.100s"),
+            "{}",
+            warnings[0].message
+        );
+    }
 }

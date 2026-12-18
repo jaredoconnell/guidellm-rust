@@ -1,6 +1,7 @@
 //! Warning rule configuration and override behavior.
 
 use guidellm_config::{build_run_scenario, RunSpec};
+use guidellm_schemas::{WarningCheckMatch, WarningCheckNode};
 
 fn base_spec(metrics: Option<&str>, overrides: Vec<(String, String)>) -> RunSpec {
     RunSpec {
@@ -121,4 +122,64 @@ fn override_updates_warning_target_and_operator() {
         scenario.spec.metrics.warnings[0].operator,
         Some(guidellm_schemas::WarningOperator::Le)
     );
+}
+
+/// A nested checks tree parses through `--metrics` and round-trips.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn checks_tree_parses_and_round_trips() {
+    let metrics = r#"{"kind":"generative","warnings":[{"code":"compound","checks":{"match":"all","checks":[{"metric":{"name":"generation_delay"},"relative_to":{"name":"time_to_first_token_ms.total","statistic":"mean","scale":0.001},"target":0.01},{"match":"any","checks":[{"metric":{"name":"root_dispatch_delay","statistic":"mean"},"target":0.25},{"metric":{"name":"root_dispatch_delay","statistic":"p95"},"target":0.75}]}]}}]}"#;
+    let scenario = build_run_scenario(&base_spec(Some(metrics), Vec::new())).unwrap();
+    let rule = &scenario.spec.metrics.warnings[0];
+    assert_eq!(rule.code, "compound");
+    assert!(rule.metric.is_none());
+    assert!(rule.operator.is_none());
+    assert!(rule.target.is_none());
+
+    let Some(WarningCheckNode::Group(outer)) = &rule.checks else {
+        panic!("expected an outer group");
+    };
+    assert_eq!(outer.match_, WarningCheckMatch::All);
+    assert!(matches!(outer.checks[0], WarningCheckNode::Comparison(_)));
+    let WarningCheckNode::Group(inner) = &outer.checks[1] else {
+        panic!("expected a nested group");
+    };
+    assert_eq!(inner.match_, WarningCheckMatch::Any);
+
+    let value = serde_json::to_value(&scenario).unwrap();
+    let serialized = &value["spec"]["metrics"]["warnings"][0];
+    assert!(serialized["metric"].is_null());
+    assert!(serialized["relative_to"].is_null());
+    assert!(serialized["target"].is_null());
+    assert!(serialized.get("operator").is_none());
+    assert!(serialized["checks"]["checks"][1]["match"].is_string());
+
+    let reloaded: guidellm_schemas::WarningRuleArgs =
+        serde_json::from_value(serialized.clone()).unwrap();
+    assert_eq!(&reloaded, rule);
+}
+
+/// An override can reach a target nested inside the checks tree.
+///
+/// ## WRITTEN BY AI ##
+#[test]
+fn override_updates_a_nested_check_target() {
+    let metrics = r#"{"kind":"generative","warnings":[{"code":"compound","checks":{"match":"any","checks":[{"metric":{"name":"root_dispatch_delay","statistic":"mean"},"target":0.25},{"metric":{"name":"root_dispatch_delay","statistic":"p95"},"target":0.75}]}}]}"#;
+    let scenario = build_run_scenario(&base_spec(
+        Some(metrics),
+        vec![(
+            "metrics.warnings[0].checks.checks[0].target".into(),
+            "0.5".into(),
+        )],
+    ))
+    .unwrap();
+
+    let Some(WarningCheckNode::Group(group)) = &scenario.spec.metrics.warnings[0].checks else {
+        panic!("expected a group");
+    };
+    let WarningCheckNode::Comparison(first) = &group.checks[0] else {
+        panic!("expected a comparison");
+    };
+    assert_eq!(first.target, 0.5);
 }

@@ -105,6 +105,8 @@ pub enum WarningConditionOperator {
 }
 
 /// A dotted path into the compiled metric schemas, and which summary to read.
+///
+/// Unknown keys are rejected, matching the nested check models.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricRef {
@@ -368,6 +370,7 @@ impl WarningRuleArgs {
 
 /// One post-benchmark warning, with the measurement that triggered it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BenchmarkWarning {
     /// Stable identifier for this warning.
     pub code: String,
@@ -480,7 +483,7 @@ fn group_rule(
 /// 6. `error_rate` — errored share exceeds 5%.
 ///
 /// Each rule's `when` gates on scenario metadata; `scaled_metric` expresses
-/// "metric exceeds `threshold` × other_metric".
+/// "metric exceeds `target` × other_metric".
 pub fn default_warning_rules() -> Vec<WarningRuleArgs> {
     vec![
         shorthand(
@@ -798,7 +801,8 @@ mod tests {
         .is_err());
     }
 
-    /// A rule and a metric reference reject unknown keys, as upstream does.
+    /// A rule and a metric reference reject unknown keys, as do the nested
+    /// check models.
     ///
     /// ## WRITTEN BY AI ##
     #[test]
@@ -811,6 +815,13 @@ mod tests {
 
         assert!(serde_json::from_value::<WarningRuleArgs>(json!({
             "code": "slow",
+            "metric": {"name": "generation_delay"},
+            "target": 1.0,
+            "threshold": 1.0
+        }))
+        .is_err());
+
+        assert!(serde_json::from_value::<WarningCheckComparison>(json!({
             "metric": {"name": "generation_delay"},
             "target": 1.0,
             "threshold": 1.0
@@ -980,6 +991,9 @@ mod tests {
         let attribution = serde_json::to_value(&rules[1]).unwrap();
         assert!(attribution["when"].get("operator").is_none());
         assert_eq!(attribution["when"]["value"], json!("trace"));
+        assert!(attribution["metric"].is_null());
+        assert!(attribution["relative_to"].is_null());
+        assert!(attribution["target"].is_null());
         assert!(attribution["checks"]["checks"][0].get("operator").is_none());
 
         let incomplete = serde_json::to_value(&rules[4]).unwrap();
@@ -1020,5 +1034,16 @@ mod tests {
         assert_eq!(default.operator, WarningOperator::Gt);
         let serialized = serde_json::to_value(&default).unwrap();
         assert_eq!(serialized["operator"], json!("gt"));
+
+        assert!(serde_json::from_value::<BenchmarkWarning>(json!({
+            "code": "slow",
+            "message": "message",
+            "observed": 2.0,
+            "target": 1.0,
+            "unit": "seconds",
+            "sample_count": 1,
+            "threshold": 1.0
+        }))
+        .is_err());
     }
 }
