@@ -4,11 +4,17 @@ Agent/contributor constraints: see [`AGENTS.md`](AGENTS.md).
 
 High-performance Rust reimplementation of [GuideLLM](https://github.com/vllm-project/guidellm) benchmarking for OpenAI-compatible inference servers.
 
+This is a mainly AI generated prototype to inform the direction of the Python implementation of GuideLLM.
+
+The goal is that you should be able to run the exact command (minus the differing prefix) for a large subset of the commands found in GuideLLM Python.
+
 ## Documentation
 
 - [Getting Started](docs/getting-started.md)
 - [Python and Rust Behavior Comparison](docs/python-comparison.md)
 - [Choosing a Synthetic Prompt Filler](docs/synthetic-fillers.md)
+
+For the most part you can use the Python docs for this version, as parity is one of the top goals. If you find a discrepancy, file a new issue in this repo.
 
 ## Status
 
@@ -29,6 +35,8 @@ cargo build --release -p guidellm-cli
 ```
 
 Binary: `target/release/guidellm`
+
+Note: I recommend using `cargo run` when developing because it guarantees that the binary you're using is up to date and not stale.
 
 ## Tests
 
@@ -59,60 +67,6 @@ cargo run --release --bin guidellm -- run \
 
 Logs use the `RUST_LOG` / `tracing` filter (default `info`). During a run, status lines are emitted about once per second at **info** level with cumulative and recent-window **req/s**, **out tok/s**, and **in tok/s**.
 
-### Users profile
-
-`--profile kind=users,users=N` simulates `N` users, each holding one dataset
-conversation (session) at a time. A user's slot stays bound to its session: it
-waits out the dataset's `requeue_delay` between turns and only starts a new
-conversation when the current one finishes. Use it to answer "how many
-concurrent users can this server support?".
-
-Think time comes from the data, not the profile. With synthetic data, the
-`delay*` options define it:
-
-```bash
-cargo run --release --bin guidellm -- run \
-  --backend "kind=openai_http,target=http://localhost:8000,request_format=/v1/chat/completions,validate_backend=false" \
-  --profile "kind=users,users=10,rampup_duration=10" \
-  --constraint "kind=max_requests,count=100" \
-  --data "kind=synthetic_text,prompt_tokens=256,output_tokens=128,turns=5,delay=5"
-```
-
-- `rampup_duration` staggers only the first turn of each new session; follow-up
-  turns are not ramped.
-- Delay gates turns *within* a conversation. Single-turn data has no between-turn
-  gap, so users behaves like `concurrent`. Multi-turn trace formats derive each
-  parent turn's `requeue_delay` from the recorded timestamps and durations by
-  default, so a users run over a multi-turn trace is paced by the trace's gaps;
-  disable derivation with `calculate_requeue_delay=false` in `--data`. The
-  `replay` profile ignores the derived delay and uses its own trace-timestamp
-  scheduling.
-- Request slots are shared among sessions; a branched conversation can occupy
-  several request slots while holding one user slot.
-- Multiple counts use the same form as Python: `--profile kind=users` plus
-  `--override profile.users 10,20,30` runs one strategy per user count. A
-  `stopping_scope=all` constraint skips the remaining counts, so list them in
-  ascending order.
-- Aggregate dispatch-delay/scheduled-latency distributions are not applicable
-  to users (requests target the benchmark start), so they are omitted; think
-  time shows up as the gap between a response and the next turn's dispatch.
-
-### Console output (Python comparison)
-
-By default `run` prints console tables and writes **JSON + CSV** files. Tables use the same titles as Python GuideLLM:
-
-- `Run Summary Info`
-- `Request Token Statistics (Completed Requests)`
-- `Request Latency Statistics (Completed Requests)`
-- `Server Throughput Statistics (All Requests)`
-
-Re-print a saved report and re-export it (Python or Rust JSON/YAML). Like
-upstream Python, `export` defaults to console, JSON, HTML, and CSV outputs:
-
-```bash
-./target/release/guidellm export benchmarks.json
-# console only:
-./target/release/guidellm export benchmarks.json --output kind=console
 ```
 
 ### Developer tools
