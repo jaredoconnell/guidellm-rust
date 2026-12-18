@@ -8,6 +8,8 @@ This is a mainly AI generated prototype to inform the direction of the Python im
 
 The goal is that you should be able to run the exact command (minus the differing prefix) for a large subset of the commands found in GuideLLM Python.
 
+This project is currently experimental and unsupported.
+
 ## Documentation
 
 - [Getting Started](docs/getting-started.md)
@@ -27,6 +29,11 @@ Prototype focused on:
 - Data: `synthetic_text` conversation DAGs (including branches), `json_file`, `parquet_file`, `text_file`, `csv_file`, `arrow_file`, `tar_file`, `db_file`, `huggingface`, `trace_synthetic`
 - Outputs: JSON, YAML, CSV, and HTML (Python schema v2 compatible)
 - Cancel-safe streaming token accounting via vLLM `continuous_usage_stats`
+
+## Performance
+
+This project is much snappier than the Python version, with very quick startup times, and much faster synthetic data generation.
+However, the performance hasn't been validated on a large cluster as of the time of this message.
 
 ## Build
 
