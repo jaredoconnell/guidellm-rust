@@ -4,6 +4,11 @@ Agent/contributor constraints: see [`AGENTS.md`](AGENTS.md).
 
 High-performance Rust reimplementation of [GuideLLM](https://github.com/vllm-project/guidellm) benchmarking for OpenAI-compatible inference servers.
 
+## Documentation
+
+- [Getting Started](docs/getting-started.md)
+- [Python and Rust Behavior Comparison](docs/python-comparison.md)
+
 ## Status
 
 Prototype focused on:
