@@ -97,7 +97,12 @@ fn write_status_line(
 /// Print the same core tables Python emits (summary, text, tokens, latency, throughput).
 pub fn print_console_report(report: &GenerativeBenchmarksReport) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    render_console_report(&mut out, report, stdout_wants_color())?;
+    render_console_report(
+        &mut out,
+        report,
+        stdout_wants_color(),
+        TableLayout::stdout(),
+    )?;
     out.flush()
 }
 
@@ -106,30 +111,36 @@ pub fn print_console_report_to(
     out: &mut impl Write,
     report: &GenerativeBenchmarksReport,
 ) -> io::Result<()> {
-    render_console_report(out, report, false)
+    render_console_report(out, report, false, TableLayout::unbounded())
 }
 
 fn render_console_report(
     out: &mut impl Write,
     report: &GenerativeBenchmarksReport,
     color: bool,
+    layout: TableLayout,
 ) -> io::Result<()> {
     let value = serde_json::to_value(report).unwrap_or(Value::Null);
-    render_python_console(out, &value, color)
+    render_python_console(out, &value, color, layout)
 }
 
 /// Print console tables from a raw JSON report (Rust or Python GuideLLM shape).
 pub fn print_console_from_json_value(root: &Value) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    render_console_from_json(&mut out, root, stdout_wants_color())?;
+    render_console_from_json(&mut out, root, stdout_wants_color(), TableLayout::stdout())?;
     out.flush()
 }
 
 pub fn print_console_from_json_value_to(out: &mut impl Write, root: &Value) -> io::Result<()> {
-    render_console_from_json(out, root, false)
+    render_console_from_json(out, root, false, TableLayout::unbounded())
 }
 
-fn render_console_from_json(out: &mut impl Write, root: &Value, color: bool) -> io::Result<()> {
+fn render_console_from_json(
+    out: &mut impl Write,
+    root: &Value,
+    color: bool,
+    layout: TableLayout,
+) -> io::Result<()> {
     let benches = root
         .get("benchmarks")
         .and_then(|v| v.as_array())
@@ -144,12 +155,12 @@ fn render_console_from_json(out: &mut impl Write, root: &Value, color: bool) -> 
     // files share the metric-first tree.
     if benches.iter().all(is_rust_shaped_benchmark) {
         let flat = flat_benches(&benches);
-        render_flat_console(out, &flat, color)?;
+        render_flat_console(out, &flat, color, layout)?;
         print_python_knee_results(out, root, color)?;
         return print_python_warnings(out, &benches, color);
     }
 
-    render_python_console(out, root, color)
+    render_python_console(out, root, color, layout)
 }
 
 fn print_python_warnings(out: &mut impl Write, benches: &[Value], color: bool) -> io::Result<()> {
@@ -197,7 +208,12 @@ fn print_python_warnings(out: &mut impl Write, benches: &[Value], color: bool) -
     Ok(())
 }
 
-fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io::Result<()> {
+fn render_python_console(
+    out: &mut impl Write,
+    root: &Value,
+    color: bool,
+    layout: TableLayout,
+) -> io::Result<()> {
     // Borrow the array in-place instead of cloning it; nothing below mutates it.
     let empty = Vec::new();
     let benches: &[Value] = root
@@ -209,20 +225,20 @@ fn render_python_console(out: &mut impl Write, root: &Value, color: bool) -> io:
         return Ok(());
     }
     writeln!(out)?;
-    print_python_run_summary(out, benches, color)?;
+    print_python_run_summary(out, benches, color, layout)?;
     writeln!(out)?;
-    print_python_text_metrics(out, benches, color)?;
+    print_python_text_metrics(out, benches, color, layout)?;
     writeln!(out)?;
-    print_python_audio_metrics(out, benches, color)?;
+    print_python_audio_metrics(out, benches, color, layout)?;
     writeln!(out)?;
-    print_python_request_counts(out, benches, color)?;
+    print_python_request_counts(out, benches, color, layout)?;
     writeln!(out)?;
-    print_python_latency(out, benches, color)?;
+    print_python_latency(out, benches, color, layout)?;
     writeln!(out)?;
-    print_python_throughput(out, benches, color)?;
+    print_python_throughput(out, benches, color, layout)?;
     if python_has_slo(benches) {
         writeln!(out)?;
-        print_python_slo_attainment(out, benches, color)?;
+        print_python_slo_attainment(out, benches, color, layout)?;
     }
     print_python_knee_results(out, root, color)?;
     print_python_warnings(out, benches, color)
@@ -294,23 +310,28 @@ fn flat_benches(benches: &[Value]) -> Vec<FlatBench> {
         .collect()
 }
 
-fn render_flat_console(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
+fn render_flat_console(
+    out: &mut impl Write,
+    benches: &[FlatBench],
+    color: bool,
+    layout: TableLayout,
+) -> io::Result<()> {
     writeln!(out)?;
-    print_run_summary(out, benches, color)?;
+    print_run_summary(out, benches, color, layout)?;
     writeln!(out)?;
-    print_text_metrics(out, benches, color)?;
+    print_text_metrics(out, benches, color, layout)?;
     writeln!(out)?;
-    print_request_counts(out, benches, color)?;
+    print_request_counts(out, benches, color, layout)?;
     writeln!(out)?;
-    print_latency(out, benches, color)?;
+    print_latency(out, benches, color, layout)?;
     writeln!(out)?;
-    print_throughput(out, benches, color)?;
+    print_throughput(out, benches, color, layout)?;
     if benches
         .iter()
         .any(|bench| !bench.metrics.tool_call.is_empty())
     {
         writeln!(out)?;
-        print_tool_call_metrics(out, benches, color)?;
+        print_tool_call_metrics(out, benches, color, layout)?;
     }
     writeln!(out)?;
     Ok(())
@@ -361,35 +382,383 @@ fn p95(stats: &DistributionStats) -> Option<f64> {
     stats.p95()
 }
 
-/// Render a boxed ASCII table with up to 3 header rows (allowing merged
-/// multi-column group labels, like `Timings | Start | End | Dur`) and
-/// right-aligned data rows, matching Python's Rich table layout.
+/// Narrowest table column, keeping at least one space of cell padding.
+const MIN_COLUMN_WIDTH: usize = 4;
+/// Narrowest numeric column, so a clipped value still carries significant digits.
+const MIN_VALUE_WIDTH: usize = 6;
+/// Characters a numeric cell may lose to `…` before a table overflows.
+const MAX_ELLIPSIS_CHARS: usize = 2;
+
+/// Width budget for console tables.
+///
+/// [`TableLayout::stdout`] carries the terminal width so wide tables wrap,
+/// clip, or stack their column groups instead of running past the right edge;
+/// [`TableLayout::unbounded`] keeps the natural width for captured writers.
+#[derive(Clone, Copy)]
+struct TableLayout {
+    max_width: Option<usize>,
+}
+
+impl TableLayout {
+    fn unbounded() -> Self {
+        Self { max_width: None }
+    }
+
+    fn stdout() -> Self {
+        Self {
+            max_width: stdout_terminal_width(),
+        }
+    }
+}
+
+/// Rich's `Console.width`: `COLUMNS` overrides the terminal size, and piped
+/// output is not width-limited because scripts read it, not people.
+fn stdout_terminal_width() -> Option<usize> {
+    if !io::stdout().is_terminal() {
+        return None;
+    }
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|width| *width > 0)
+        .or_else(terminal_columns)
+}
+
+/// Width of the stdout terminal, queried with `TIOCGWINSZ`.
+#[cfg(unix)]
+fn terminal_columns() -> Option<usize> {
+    use std::os::fd::AsRawFd;
+
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: TIOCGWINSZ only writes the `winsize` it is handed, for stdout's fd.
+    let status = unsafe { libc::ioctl(io::stdout().as_raw_fd(), libc::TIOCGWINSZ, &mut size) };
+    (status == 0 && size.ws_col > 0).then_some(size.ws_col as usize)
+}
+
+#[cfg(not(unix))]
+fn terminal_columns() -> Option<usize> {
+    None
+}
+
+/// Number of characters a cell occupies. Cells are ASCII today; counting
+/// characters keeps `…` clipping honest.
+fn display_width(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// Printed width of a table with these column widths: the leading border plus
+/// a one-space gutter, the cell, and a divider for every column.
+fn table_width(widths: &[usize]) -> usize {
+    1 + widths.iter().map(|width| width + 3).sum::<usize>()
+}
+
+/// Widest printed width of a header label kept on one line.
+fn longest_word(text: &str) -> usize {
+    text.split(' ').map(display_width).max().unwrap_or(0)
+}
+
+/// Grow the columns in `start..start + span` until a label of `label_width`
+/// fits across them, spreading the extra width evenly. A group label spanning
+/// several columns must not widen its first column alone.
+fn ensure_span(widths: &mut [usize], start: usize, span: usize, label_width: usize) {
+    let end = (start + span).min(widths.len());
+    if end <= start {
+        return;
+    }
+    let gutters = (end - start - 1) * 3;
+    let mut deficit =
+        label_width.saturating_sub(widths[start..end].iter().sum::<usize>() + gutters);
+    let mut col = start;
+    while deficit > 0 {
+        widths[col] += 1;
+        deficit -= 1;
+        col += 1;
+        if col == end {
+            col = start;
+        }
+    }
+}
+
+/// Header cells of one logical row as `(start column, span, label)`, where a
+/// label spans every following column whose cell in this row is empty.
+fn header_row_cells<'a>(headers: &'a [Vec<&'a str>], row: usize) -> Vec<(usize, usize, &'a str)> {
+    let mut cells = Vec::new();
+    let mut col = 0;
+    while col < headers.len() {
+        let label = headers[col].get(row).copied().unwrap_or("");
+        let mut span = 1;
+        if !label.is_empty() {
+            while col + span < headers.len()
+                && headers[col + span]
+                    .get(row)
+                    .copied()
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                span += 1;
+            }
+        }
+        cells.push((col, span, label));
+        col += span;
+    }
+    cells
+}
+
+/// Logical header rows; tables always print three (group, name, units).
+fn header_row_count(headers: &[Vec<&str>]) -> usize {
+    headers.iter().map(Vec::len).max().unwrap_or(0).max(3)
+}
+
+/// Printed width of a label spanning `span` columns.
+fn span_width(widths: &[usize], start: usize, span: usize) -> usize {
+    let end = (start + span).min(widths.len());
+    if end <= start {
+        return 0;
+    }
+    widths[start..end].iter().sum::<usize>() + (end - start - 1) * 3
+}
+
+/// Clip `text` to `width` characters, marking the cut with `…`.
+fn ellipsize(text: &str, width: usize) -> String {
+    if display_width(text) <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut clipped: String = text.chars().take(width - 1).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Break `text` into lines no wider than `width`, splitting at spaces. A word
+/// wider than `width` is clipped with `…`.
+fn wrap_cell(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split(' ') {
+        let word = ellipsize(word, width);
+        let word_width = display_width(&word);
+        if current.is_empty() {
+            current = word;
+        } else if display_width(&current) + 1 + word_width <= width {
+            current.push(' ');
+            current.push_str(&word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current = word;
+        }
+    }
+    lines.push(current);
+    lines
+}
+
+/// True for cells holding a measured value; strategy labels and timestamps
+/// keep their text intact because their meaning is in the characters.
+fn is_numeric_cell(cell: &str) -> bool {
+    let cell = cell.trim();
+    cell.is_empty() || cell == "-" || cell.parse::<f64>().is_ok()
+}
+
+/// Column widths for one table, narrowest last.
+struct WidthPlans {
+    /// Every cell on one line.
+    natural: Vec<usize>,
+    /// Header labels wrapped at spaces; values intact.
+    wrapped: Vec<usize>,
+    /// Numeric values may also lose up to [`MAX_ELLIPSIS_CHARS`] characters.
+    clipped: Vec<usize>,
+}
+
+fn width_plans(headers: &[Vec<&str>], rows: &[Vec<&str>]) -> WidthPlans {
+    let ncols = headers.len();
+    let mut data = vec![0usize; ncols];
+    let mut numeric = vec![true; ncols];
+    for row in rows {
+        for (col, cell) in row.iter().enumerate().take(ncols) {
+            data[col] = data[col].max(display_width(cell));
+            numeric[col] &= is_numeric_cell(cell);
+        }
+    }
+    let mut natural = vec![MIN_COLUMN_WIDTH; ncols];
+    let mut header_words = vec![MIN_COLUMN_WIDTH; ncols];
+    for row in 0..header_row_count(headers) {
+        for (start, span, label) in header_row_cells(headers, row) {
+            ensure_span(&mut natural, start, span, display_width(label));
+            ensure_span(&mut header_words, start, span, longest_word(label));
+        }
+    }
+    let natural: Vec<usize> = (0..ncols).map(|col| natural[col].max(data[col])).collect();
+    let wrapped: Vec<usize> = (0..ncols)
+        .map(|col| header_words[col].max(data[col]))
+        .collect();
+    let clipped: Vec<usize> = (0..ncols)
+        .map(|col| {
+            if numeric[col] {
+                header_words[col]
+                    .max(data[col].saturating_sub(MAX_ELLIPSIS_CHARS))
+                    .max(MIN_VALUE_WIDTH)
+            } else {
+                wrapped[col]
+            }
+        })
+        .collect();
+    WidthPlans {
+        natural,
+        wrapped,
+        clipped,
+    }
+}
+
+/// Column widths for one table: natural when it fits, else header labels
+/// wrapped, else numeric cells clipped with `…`, else the narrowest plan (the
+/// caller then stacks column groups so each table fits).
+fn plan_table_widths(
+    headers: &[Vec<&str>],
+    rows: &[Vec<&str>],
+    max_width: Option<usize>,
+) -> Vec<usize> {
+    let plans = width_plans(headers, rows);
+    let Some(max_width) = max_width else {
+        return plans.natural;
+    };
+    if table_width(&plans.natural) <= max_width {
+        return plans.natural;
+    }
+    let budget = max_width.saturating_sub(1 + 3 * headers.len());
+    if plans.wrapped.iter().sum::<usize>() <= budget {
+        return shrink_widths(&plans.natural, &plans.wrapped, budget);
+    }
+    if plans.clipped.iter().sum::<usize>() <= budget {
+        return shrink_widths(&plans.wrapped, &plans.clipped, budget);
+    }
+    // Even clipping cannot fit; the caller splits the table.
+    shrink_widths(&plans.wrapped, &plans.clipped, budget)
+}
+
+/// Reduce columns from `natural` toward `floor` until their total fits
+/// `budget`, always taking width from the widest column.
+fn shrink_widths(natural: &[usize], floor: &[usize], budget: usize) -> Vec<usize> {
+    let mut widths = natural.to_vec();
+    let mut total: usize = widths.iter().sum();
+    while total > budget {
+        let mut widest = None;
+        for col in 0..widths.len() {
+            if widths[col] <= floor[col] {
+                continue;
+            }
+            if widest.is_none_or(|best| widths[best] < widths[col]) {
+                widest = Some(col);
+            }
+        }
+        let Some(col) = widest else { break };
+        widths[col] -= 1;
+        total -= 1;
+    }
+    widths
+}
+
+/// Column ranges of the table's row-0 groups, in header order.
+fn group_ranges(headers: &[Vec<&str>]) -> Vec<std::ops::Range<usize>> {
+    let starts: Vec<usize> = header_row_cells(headers, 0)
+        .into_iter()
+        .filter(|(_, _, label)| !label.is_empty())
+        .map(|(start, _, _)| start)
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(index, &start)| {
+            let end = starts.get(index + 1).copied().unwrap_or(headers.len());
+            start..end
+        })
+        .collect()
+}
+
+/// Select `columns` out of a table, keeping the original cell borrows.
+fn slice_columns<'a>(
+    headers: &'a [Vec<&'a str>],
+    rows: &'a [Vec<&'a str>],
+    columns: &[usize],
+) -> (Vec<Vec<&'a str>>, Vec<Vec<&'a str>>) {
+    let chunk_headers = columns.iter().map(|&col| headers[col].to_vec()).collect();
+    let chunk_rows = rows
+        .iter()
+        .map(|row| {
+            columns
+                .iter()
+                .map(|&col| row.get(col).copied().unwrap_or(""))
+                .collect()
+        })
+        .collect();
+    (chunk_headers, chunk_rows)
+}
+
+/// Column sets to print, one per stacked table. A table that fits once its
+/// headers wrap stays whole; otherwise its groups are split across tables that
+/// repeat the leading label columns, so values keep their digits. A single
+/// group that cannot fit is left to the width planner.
+fn table_chunks(
+    headers: &[Vec<&str>],
+    rows: &[Vec<&str>],
+    max_width: Option<usize>,
+) -> Vec<Vec<usize>> {
+    let all: Vec<usize> = (0..headers.len()).collect();
+    let Some(max_width) = max_width else {
+        return vec![all];
+    };
+    let plans = width_plans(headers, rows);
+    if table_width(&plans.natural) <= max_width || table_width(&plans.wrapped) <= max_width {
+        return vec![all];
+    }
+    let groups = group_ranges(headers);
+    if groups.len() < 3 {
+        // A label group plus at least two metric groups are needed to split.
+        return vec![all];
+    }
+    let prefix: Vec<usize> = (0..groups[1].start).collect();
+    let mut chunks: Vec<Vec<usize>> = Vec::new();
+    let mut current = prefix.clone();
+    for group in &groups[1..] {
+        let mut candidate = current.clone();
+        candidate.extend(group.clone());
+        let (chunk_headers, chunk_rows) = slice_columns(headers, rows, &candidate);
+        let fits = table_width(&width_plans(&chunk_headers, &chunk_rows).wrapped) <= max_width;
+        if !fits && current.len() > prefix.len() {
+            // Start the next table with this group rather than widening this one.
+            let mut next = prefix.clone();
+            next.extend(group.clone());
+            chunks.push(std::mem::replace(&mut current, next));
+        } else {
+            current = candidate;
+        }
+    }
+    if current.len() > prefix.len() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        vec![all]
+    } else {
+        chunks
+    }
+}
+
+/// Render a boxed ASCII table with merged multi-column group labels (like
+/// `Timings | Start | End | Dur`) and right-aligned data rows, matching
+/// Python's Rich table layout. Tables wider than the layout budget wrap their
+/// headers, clip numeric cells, or stack column groups into several tables.
 fn print_table(
     out: &mut impl Write,
     title: &str,
     headers: &[Vec<&str>],
     rows: &[Vec<String>],
     color: bool,
+    layout: TableLayout,
 ) -> io::Result<()> {
-    let ncols = headers.len();
-    if ncols == 0 {
+    if headers.is_empty() {
         return Ok(());
     }
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|h| h.iter().map(|s| s.len()).max().unwrap_or(0))
-        .collect();
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            if i < widths.len() {
-                widths[i] = widths[i].max(cell.len());
-            }
-        }
-    }
-    for w in &mut widths {
-        *w = (*w).max(4);
-    }
-
     let title_line = if color {
         // Icon stays unstyled, matching `Text.assemble(icon, (title, info style))`.
         format!("ℹ {INFO_TITLE}{title}{RESET}")
@@ -397,45 +766,83 @@ fn print_table(
         format!("ℹ {title}")
     };
     writeln!(out, "{title_line}")?;
-    write_divider(out, &widths, '=', color)?;
-    for row_idx in 0..3 {
-        let mut line = String::from("|");
-        let mut col = 0;
-        while col < ncols {
-            let label = headers[col].get(row_idx).copied().unwrap_or("");
-            let mut span = 1;
-            if !label.is_empty() {
-                while col + span < ncols
-                    && headers[col + span]
-                        .get(row_idx)
-                        .copied()
-                        .unwrap_or("")
-                        .is_empty()
-                {
-                    span += 1;
-                }
-            }
-            let width: usize = widths[col..col + span].iter().sum::<usize>() + (span - 1) * 3;
-            if label.is_empty() && span == 1 {
-                line.push_str(&format!(" {:width$} |", "", width = widths[col]));
-                col += 1;
-            } else {
-                line.push_str(&format!(" {label:<width$} |", width = width));
-                col += span;
-            }
+
+    // Borrow the data cells once; chunking and width planning only read them.
+    let borrowed_rows: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.iter().map(String::as_str).collect())
+        .collect();
+    let chunks = table_chunks(headers, &borrowed_rows, layout.max_width);
+    for (index, columns) in chunks.iter().enumerate() {
+        if index > 0 {
+            // Stacked tables can differ in width; a blank line keeps their
+            // borders from reading as one table's double rule.
+            writeln!(out)?;
         }
-        write_bold_line(out, &line, color)?;
+        let (chunk_headers, chunk_rows) = slice_columns(headers, &borrowed_rows, columns);
+        let widths = plan_table_widths(&chunk_headers, &chunk_rows, layout.max_width);
+        write_table_body(out, &chunk_headers, &chunk_rows, &widths, color)?;
     }
-    write_divider(out, &widths, '-', color)?;
+    Ok(())
+}
+
+/// One table: dividers, wrapped header rows, and data rows clipped to their
+/// column width, matching Python's table layout. Stacked tables each get their
+/// own bottom border, since they can be different widths.
+fn write_table_body(
+    out: &mut impl Write,
+    headers: &[Vec<&str>],
+    rows: &[Vec<&str>],
+    widths: &[usize],
+    color: bool,
+) -> io::Result<()> {
+    write_divider(out, widths, '=', color)?;
+    for row in 0..header_row_count(headers) {
+        let cells: Vec<(Vec<String>, usize)> = header_row_cells(headers, row)
+            .into_iter()
+            .map(|(start, span, label)| {
+                let width = span_width(widths, start, span);
+                (wrap_cell(label, width), width)
+            })
+            .collect();
+        let lines = cells
+            .iter()
+            .map(|(lines, _)| lines.len())
+            .max()
+            .unwrap_or(1);
+        for line in 0..lines {
+            let mut text = String::from("|");
+            for (wrapped, width) in &cells {
+                let content = wrapped.get(line).map(String::as_str).unwrap_or("");
+                push_padded(&mut text, content, *width, false);
+            }
+            write_bold_line(out, &text, color)?;
+        }
+    }
+    write_divider(out, widths, '-', color)?;
     for row in rows {
         let mut line = String::from("|");
-        for (i, cell) in row.iter().enumerate() {
-            line.push_str(&format!(" {cell:>width$} |", width = widths[i]));
+        for (col, width) in widths.iter().enumerate() {
+            let cell = row.get(col).copied().unwrap_or("");
+            push_padded(&mut line, &ellipsize(cell, *width), *width, true);
         }
         write_value_line(out, &line, color)?;
     }
-    write_divider(out, &widths, '=', color)?;
-    Ok(())
+    write_divider(out, widths, '=', color)
+}
+
+/// Append `content` as a padded cell (one space of gutter on each side).
+fn push_padded(line: &mut String, content: &str, width: usize, align_right: bool) {
+    let padding = width.saturating_sub(display_width(content));
+    line.push(' ');
+    if align_right {
+        line.extend(std::iter::repeat_n(' ', padding));
+    }
+    line.push_str(content);
+    if !align_right {
+        line.extend(std::iter::repeat_n(' ', padding));
+    }
+    line.push_str(" |");
 }
 
 fn write_divider(out: &mut impl Write, widths: &[usize], ch: char, color: bool) -> io::Result<()> {
@@ -564,7 +971,12 @@ fn is_word(ch: char) -> bool {
 // --- Rust typed tables -------------------------------------------------------
 
 /// `Run Summary Info` table (timings + per-status request/token totals).
-fn print_run_summary(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
+fn print_run_summary(
+    out: &mut impl Write,
+    benches: &[FlatBench],
+    color: bool,
+    layout: TableLayout,
+) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
         vec!["Timings", "Start", ""],
@@ -603,7 +1015,7 @@ fn print_run_summary(out: &mut impl Write, benches: &[FlatBench], color: bool) -
             fmt_num(Some(m.errored.output_tokens as f64), 1),
         ]);
     }
-    print_table(out, "Run Summary Info", &headers, &rows, color)
+    print_table(out, "Run Summary Info", &headers, &rows, color, layout)
 }
 
 fn dist_mdn_p95(d: &DistributionStats) -> (Option<f64>, Option<f64>) {
@@ -622,7 +1034,12 @@ fn rate_from_mdn(mdn: Option<f64>, duration: f64, count: u64) -> Option<f64> {
 }
 
 /// `Text Metrics Statistics` table (tokens/words/characters per request & sec).
-fn print_text_metrics(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
+fn print_text_metrics(
+    out: &mut impl Write,
+    benches: &[FlatBench],
+    color: bool,
+    layout: TableLayout,
+) -> io::Result<()> {
     // Subset of Python's Text Metrics table (tokens / words / characters).
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -680,6 +1097,7 @@ fn print_text_metrics(out: &mut impl Write, benches: &[FlatBench], color: bool) 
         &headers,
         &rows,
         color,
+        layout,
     )
 }
 
@@ -688,6 +1106,7 @@ fn print_tool_call_metrics(
     out: &mut impl Write,
     benches: &[FlatBench],
     color: bool,
+    layout: TableLayout,
 ) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -720,6 +1139,7 @@ fn print_tool_call_metrics(
         &headers,
         &rows,
         color,
+        layout,
     )
 }
 
@@ -729,6 +1149,7 @@ fn print_request_counts(
     out: &mut impl Write,
     benches: &[FlatBench],
     color: bool,
+    layout: TableLayout,
 ) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -773,6 +1194,7 @@ fn print_request_counts(
         &headers,
         &rows,
         color,
+        layout,
     )
 }
 
@@ -785,7 +1207,12 @@ fn avg_tokens(tokens: u64, requests: u64) -> Option<f64> {
 }
 
 /// `Request Latency Statistics` table (end-to-end latency, TTFT/TTFOT/ITL/TPOT).
-fn print_latency(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
+fn print_latency(
+    out: &mut impl Write,
+    benches: &[FlatBench],
+    color: bool,
+    layout: TableLayout,
+) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
         vec!["Request Latency", "Sec", "Mdn"],
@@ -822,11 +1249,17 @@ fn print_latency(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io
         &headers,
         &rows,
         color,
+        layout,
     )
 }
 
 /// `Server Throughput Statistics` table (all requests, not just completed).
-fn print_throughput(out: &mut impl Write, benches: &[FlatBench], color: bool) -> io::Result<()> {
+fn print_throughput(
+    out: &mut impl Write,
+    benches: &[FlatBench],
+    color: bool,
+    layout: TableLayout,
+) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
         vec!["Requests", "Per Sec", "Mean"],
@@ -856,6 +1289,7 @@ fn print_throughput(out: &mut impl Write, benches: &[FlatBench], color: bool) ->
         &headers,
         &rows,
         color,
+        layout,
     )
 }
 
@@ -928,6 +1362,7 @@ fn print_python_run_summary(
     out: &mut impl Write,
     benches: &[Value],
     color: bool,
+    layout: TableLayout,
 ) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -985,7 +1420,7 @@ fn print_python_run_summary(
             ),
         ]);
     }
-    print_table(out, "Run Summary Info", &headers, &rows, color)
+    print_table(out, "Run Summary Info", &headers, &rows, color, layout)
 }
 
 /// `Text Metrics Statistics` table from raw Python-shaped JSON.
@@ -995,6 +1430,7 @@ fn print_python_text_metrics(
     out: &mut impl Write,
     benches: &[Value],
     color: bool,
+    layout: TableLayout,
 ) -> io::Result<()> {
     let groups = ["tokens", "words", "characters"];
     let selected: Vec<(&str, &str)> = groups
@@ -1063,6 +1499,7 @@ fn print_python_text_metrics(
         &headers,
         &rows,
         color,
+        layout,
     )
 }
 
@@ -1071,6 +1508,7 @@ fn print_python_audio_metrics(
     out: &mut impl Write,
     benches: &[Value],
     color: bool,
+    layout: TableLayout,
 ) -> io::Result<()> {
     let groups = [
         ("tokens", "Tokens"),
@@ -1144,6 +1582,7 @@ fn print_python_audio_metrics(
             &headers,
             &rows,
             color,
+            layout,
         )?;
     }
 
@@ -1194,6 +1633,7 @@ fn print_python_audio_metrics(
         &headers,
         &rows,
         color,
+        layout,
     )?;
 
     let mut summary_rows = Vec::new();
@@ -1250,6 +1690,7 @@ fn print_python_audio_metrics(
             &headers,
             &summary_rows,
             color,
+            layout,
         )?;
     }
     Ok(())
@@ -1261,12 +1702,13 @@ fn print_owned_table(
     headers: &[Vec<String>],
     rows: &[Vec<String>],
     color: bool,
+    layout: TableLayout,
 ) -> io::Result<()> {
     let borrowed: Vec<Vec<&str>> = headers
         .iter()
         .map(|header| header.iter().map(String::as_str).collect())
         .collect();
-    print_table(out, title, &borrowed, rows, color)
+    print_table(out, title, &borrowed, rows, color, layout)
 }
 
 fn title_case(side: &str) -> &'static str {
@@ -1281,6 +1723,7 @@ fn print_python_request_counts(
     out: &mut impl Write,
     benches: &[Value],
     color: bool,
+    layout: TableLayout,
 ) -> io::Result<()> {
     let show_cache = python_has_cache_stats(benches);
     let mut headers = vec![
@@ -1335,11 +1778,17 @@ fn print_python_request_counts(
         &headers,
         &rows,
         color,
+        layout,
     )
 }
 
 /// `Request Latency Statistics` table from raw Python-shaped JSON.
-fn print_python_latency(out: &mut impl Write, benches: &[Value], color: bool) -> io::Result<()> {
+fn print_python_latency(
+    out: &mut impl Write,
+    benches: &[Value],
+    color: bool,
+    layout: TableLayout,
+) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
         vec!["Request Latency", "Sec", "Mdn"],
@@ -1381,11 +1830,17 @@ fn print_python_latency(out: &mut impl Write, benches: &[Value], color: bool) ->
         &headers,
         &rows,
         color,
+        layout,
     )
 }
 
 /// `Server Throughput Statistics` table from raw Python-shaped JSON.
-fn print_python_throughput(out: &mut impl Write, benches: &[Value], color: bool) -> io::Result<()> {
+fn print_python_throughput(
+    out: &mut impl Write,
+    benches: &[Value],
+    color: bool,
+    layout: TableLayout,
+) -> io::Result<()> {
     let show_goodput = python_has_slo(benches);
     let mut headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -1444,6 +1899,7 @@ fn print_python_throughput(out: &mut impl Write, benches: &[Value], color: bool)
         &headers,
         &rows,
         color,
+        layout,
     )
 }
 
@@ -1452,6 +1908,7 @@ fn print_python_slo_attainment(
     out: &mut impl Write,
     benches: &[Value],
     color: bool,
+    layout: TableLayout,
 ) -> io::Result<()> {
     let headers = vec![
         vec!["Benchmark", "Strategy", ""],
@@ -1507,7 +1964,14 @@ fn print_python_slo_attainment(
     if rows.is_empty() {
         return Ok(());
     }
-    print_table(out, "Per-Objective SLO Attainment", &headers, &rows, color)
+    print_table(
+        out,
+        "Per-Objective SLO Attainment",
+        &headers,
+        &rows,
+        color,
+        layout,
+    )
 }
 
 /// Knee conclusion block emitted after the SLO table, matching Python's
@@ -1634,6 +2098,7 @@ mod tests {
             &headers,
             &rows,
             true,
+            TableLayout::unbounded(),
         )
         .unwrap();
         let text = String::from_utf8(colored).unwrap();
@@ -1651,6 +2116,7 @@ mod tests {
             &headers,
             &rows,
             false,
+            TableLayout::unbounded(),
         )
         .unwrap();
         let plain_text = String::from_utf8(plain).unwrap();
@@ -1671,5 +2137,173 @@ mod tests {
         assert!(!wants_color(false, None, true, true));
         assert!(wants_color(false, None, false, true));
         assert!(!wants_color(false, None, false, false));
+    }
+
+    /// A group label spanning columns is spread across them instead of
+    /// widening the first column on its own.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn spanning_group_labels_do_not_widen_the_first_column() {
+        let headers = vec![
+            vec!["Benchmark", "Strategy", ""],
+            vec!["Input Characters", "Per Request", "Mdn"],
+            vec!["", "", "p95"],
+        ];
+        let rows = [vec!["concurrent@8".to_string(), "1.0".into(), "2.0".into()]];
+        let borrowed: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|row| row.iter().map(String::as_str).collect())
+            .collect();
+        let widths = plan_table_widths(&headers, &borrowed, None);
+        // The 16-character group label is shared by both value columns, so the
+        // first one is not widened to 16 on its own. "Per Request" also spans
+        // both columns, so 7 + 6 + 3 divider characters hold it.
+        assert_eq!(widths, vec![12, 7, 6]);
+        assert_eq!(widths[1] + widths[2] + 3, 16);
+    }
+
+    /// A table longer than the width budget wraps its header labels and keeps
+    /// every value intact when that is enough to fit.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn narrow_layout_wraps_headers_before_clipping_values() {
+        let headers = vec![
+            vec!["Benchmark", "Strategy", ""],
+            vec!["Input Tokens Statistics", "Per Request", "Mdn"],
+            vec!["", "", "p95"],
+        ];
+        let rows = vec![vec![
+            "concurrent@8".to_string(),
+            "1812.0".into(),
+            "1823.0".into(),
+        ]];
+        let mut out = Vec::new();
+        print_table(
+            &mut out,
+            "Text Metrics Statistics (Completed Requests)",
+            &headers,
+            &rows,
+            false,
+            TableLayout {
+                max_width: Some(38),
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let table_lines: Vec<&str> = text.lines().filter(|line| line.starts_with('|')).collect();
+        assert!(
+            table_lines.iter().all(|line| line.chars().count() <= 38),
+            "table overflowed the width:\n{text}"
+        );
+        assert!(!text.contains('…'), "values were clipped:\n{text}");
+        assert!(text.contains("1812.0"));
+        // The group label no longer fits one line, so it wraps at the space.
+        assert!(
+            text.contains("Statistics"),
+            "label was not wrapped:\n{text}"
+        );
+    }
+
+    /// A table too wide for its groups to share one table stacks them, repeats
+    /// the label column, and keeps every value intact.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn wide_tables_stack_column_groups_to_fit() {
+        let group_headers = |label: &'static str| {
+            vec![
+                vec![label, "Per Request", "Mdn"],
+                vec!["", "", "p95"],
+                vec!["", "Per Second", "Mdn"],
+                vec!["", "", "Mean"],
+            ]
+        };
+        let mut headers = vec![vec!["Benchmark", "Strategy", ""]];
+        headers.extend(group_headers("Input Tokens"));
+        headers.extend(group_headers("Output Tokens"));
+        let rows = vec![vec![
+            "concurrent@8".to_string(),
+            "1812.0".into(),
+            "1823.0".into(),
+            "2696.8".into(),
+            "648645.7".into(),
+            "128.0".into(),
+            "128.0".into(),
+            "4038.8".into(),
+            "45823.9".into(),
+        ]];
+        let mut out = Vec::new();
+        print_table(
+            &mut out,
+            "Text Metrics Statistics (Completed Requests)",
+            &headers,
+            &rows,
+            false,
+            TableLayout {
+                max_width: Some(70),
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let table_lines: Vec<&str> = text.lines().filter(|line| line.starts_with('|')).collect();
+        assert!(table_lines.iter().all(|line| line.chars().count() <= 70));
+        assert_eq!(
+            table_lines
+                .iter()
+                .filter(|line| line.contains("Benchmark"))
+                .count(),
+            2,
+            "groups were not stacked:\n{text}"
+        );
+        // Each stacked table is closed by its own top and bottom rule.
+        assert_eq!(
+            table_lines
+                .iter()
+                .filter(|line| line.starts_with("|==="))
+                .count(),
+            4,
+            "stacked tables are missing a bottom border:\n{text}"
+        );
+        assert!(!text.contains('…'), "values were clipped:\n{text}");
+        assert!(text.contains("648645.7"));
+        assert!(text.contains("45823.9"));
+        assert_eq!(text.matches("concurrent@8").count(), 2);
+    }
+
+    /// A table that cannot be split clips numeric values with `…` so the
+    /// remaining columns stay inside the width budget.
+    ///
+    /// ## WRITTEN BY AI ##
+    #[test]
+    fn unsplittable_tables_clip_numeric_values_to_fit() {
+        let headers = vec![
+            vec!["Benchmark", "Strategy", ""],
+            vec!["Input Tokens", "Per Request", "Mdn"],
+            vec!["", "", "p95"],
+        ];
+        let rows = vec![vec![
+            "concurrent@8".to_string(),
+            "2374371.4".into(),
+            "12345678.9".into(),
+        ]];
+        let mut out = Vec::new();
+        print_table(
+            &mut out,
+            "Request Token Statistics (Completed Requests)",
+            &headers,
+            &rows,
+            false,
+            TableLayout {
+                max_width: Some(40),
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let table_lines: Vec<&str> = text.lines().filter(|line| line.starts_with('|')).collect();
+        assert!(table_lines.iter().all(|line| line.chars().count() <= 40));
+        assert!(text.contains('…'), "values were not clipped:\n{text}");
+        assert!(text.contains("concurrent@8"), "labels must not be clipped");
     }
 }

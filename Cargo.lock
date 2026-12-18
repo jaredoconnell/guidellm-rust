@@ -1195,6 +1195,7 @@ dependencies = [
  "chrono",
  "guidellm-config",
  "guidellm-schemas",
+ "libc",
  "serde",
  "serde_json",
  "serde_yaml",
