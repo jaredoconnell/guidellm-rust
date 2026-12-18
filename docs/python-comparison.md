@@ -159,8 +159,16 @@ Other data-pipeline differences:
   Rust-specific extensions; Python's synthetic text schema does not have those
   fields. The defaults also differ: Python fills prompts with seeded Faker
   lorem text, while Rust defaults to `filler=zipf` (English words sampled from a
-  Zipf distribution). Use `filler=faker` for Python-like prompt text; the Rust
-  Faker implementation targets the same `en_US` `Faker.text()` budgets.
+  Zipf distribution). **If the goal is a performance comparison with Python
+  GuideLLM, set `filler=faker`:** Python always uses seeded Faker lorem, and the
+  default Zipf text produces a different workload, so results from the two
+  implementations are not otherwise comparable. The Rust Faker implementation
+  targets the same `en_US` `Faker.text()` budgets. Seed derivation and
+  tokenization can still differ, so match the model, tokenizer, seed, and data
+  parameters, and treat the result as the same workload class rather than
+  byte-identical input. See
+  [Choosing a Synthetic Prompt Filler](synthetic-fillers.md) for the full
+  tradeoffs.
 - **Preprocessors:** Python runs `encode_media`, `generative_column_mapper`,
   `pooling_column_mapper`, `tool_calling_message_extractor`, and `turn_pivot`.
   Rust only implements the column-mapper behavior; other preprocessor kinds are

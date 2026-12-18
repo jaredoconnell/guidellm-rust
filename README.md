@@ -8,6 +8,7 @@ High-performance Rust reimplementation of [GuideLLM](https://github.com/vllm-pro
 
 - [Getting Started](docs/getting-started.md)
 - [Python and Rust Behavior Comparison](docs/python-comparison.md)
+- [Choosing a Synthetic Prompt Filler](docs/synthetic-fillers.md)
 
 ## Status
 
